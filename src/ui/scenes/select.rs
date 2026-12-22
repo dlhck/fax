@@ -2,6 +2,35 @@
 
 use super::search::AllMail;
 use super::*;
+use crate::jev::Category;
+use crate::ui::View as Page;
+use crate::ui::select::Whole;
+
+/// Open the view "Promotion", with this many promotions in the inbox below its first page.
+struct Promotions(usize);
+
+impl Act for Promotions {
+    fn play(&self, fax: &mut Fax, _: &mut Window, cx: &mut Context<Fax>) {
+        let label = fax.labels[&Category::Promotion.label()].clone();
+        if let Some(fixture) = &mut fax.fixture {
+            fixture.extend(demo::older(self.0).into_iter().map(|mut thread| {
+                thread.messages[0].label_ids.push(label.clone());
+                thread
+            }));
+        }
+        fax.set_view(Page::Category(Category::Promotion), cx);
+    }
+}
+
+/// Gmail lists the messages of the view, and this many arrived.
+struct Finding(usize);
+
+impl Act for Finding {
+    fn play(&self, fax: &mut Fax, _: &mut Window, cx: &mut Context<Fax>) {
+        fax.selection.whole = Some(Whole::Finding { count: self.0, _task: Task::ready(()) });
+        cx.notify();
+    }
+}
 
 pub const SCENES: &[Scene] = &[
     Scene {
@@ -33,5 +62,25 @@ pub const SCENES: &[Scene] = &[
         name: "select-all-mail",
         about: "All Mail with each row selected with `⌘A`, and actions off with their reason",
         steps: &[Do(&AllMail), Press("cmd-a")],
+    },
+    Scene {
+        name: "select-whole-offer",
+        about: "The loaded promotions selected with `⌘A`, and the row that selects the whole view",
+        steps: &[Do(&Promotions(140)), Press("cmd-a")],
+    },
+    Scene {
+        name: "select-whole-finding",
+        about: "Gmail lists the messages of the whole view: the count so far",
+        steps: &[Do(&Promotions(140)), Press("cmd-a"), Do(&Finding(3500))],
+    },
+    Scene {
+        name: "select-whole",
+        about: "Each promotion of the inbox selected with a second `⌘A`: Archive and Delete",
+        steps: &[Do(&Promotions(140)), Press("cmd-a"), Press("cmd-a")],
+    },
+    Scene {
+        name: "select-whole-delete",
+        about: "Each promotion of the inbox moved to Trash with `#`, and the notice with Undo",
+        steps: &[Do(&Promotions(140)), Press("cmd-a"), Press("cmd-a"), Press("#")],
     },
 ];

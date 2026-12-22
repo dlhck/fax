@@ -10,6 +10,8 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use super::actions::{Done, Kind, kbd, plan};
+use super::select::Whole;
+use super::sweep::Found;
 use super::{Fax, icon};
 use crate::gmail::{Gmail, Op, SPAM, Thread};
 use crate::net::{self, Tally};
@@ -102,7 +104,7 @@ pub(super) fn applied(thread: &Thread, ops: &[Op]) -> bool {
 }
 
 /// The name of the action for the status line, and the notice for `n` threads.
-fn texts(kind: &Kind, adds: bool, label: &str, n: usize) -> (&'static str, String) {
+pub(super) fn texts(kind: &Kind, adds: bool, label: &str, n: usize) -> (&'static str, String) {
     let noun = if n == 1 { "conversation" } else { "conversations" };
     let done = |verb: &str| format!("{n} {noun} {verb}");
     match kind {
@@ -178,6 +180,16 @@ pub(super) fn choices(selected: &[&Thread], labels: bool) -> Vec<Choice> {
     ]
 }
 
+/// The actions for a whole view.
+fn whole_choices(found: &Found) -> Vec<Choice> {
+    let choice = |kind, icon, name, key, off| Choice { kind: Some(kind), icon, name, key, off };
+    let off = found.in_inbox.is_empty().then_some("Not in the Inbox");
+    vec![
+        choice(Kind::Archive, "archive", "Archive", "E", off),
+        choice(Kind::Delete, "trash", "Delete", "#", None),
+    ]
+}
+
 impl Fax {
     /// The action of a key on the selection. The result is false for a key that is not
     /// an action. Keys that answer the open thread do nothing while a selection exists,
@@ -197,11 +209,11 @@ impl Fax {
             ("u", true) => Kind::MarkUnread,
             ("i", true) => Kind::MarkRead,
             ("s", false) => Kind::Star,
-            ("l", false) => {
+            ("l", false) if self.selection.whole.is_none() => {
                 self.open_labels(window, cx);
                 return true;
             }
-            ("r" | "a" | "f" | "v", false) => return true,
+            ("r" | "a" | "f" | "v" | "l", false) => return true,
             _ => return false,
         };
         self.bulk_act(kind, window, cx);
@@ -210,6 +222,9 @@ impl Fax {
 
     /// Do `kind` on the selected threads that it changes.
     pub(super) fn bulk_act(&mut self, kind: Kind, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selection.whole.is_some() {
+            return self.sweep(kind, cx);
+        }
         let source = self.loaded.clone();
         let label = self.label_name(&kind);
         let selected = self.selected_threads();
@@ -455,7 +470,7 @@ impl Fax {
         // A sync can have loaded the thread before Gmail made the change.
         self.stale(id);
         if result.is_ok() && super::local_mail::throws_away(ops) {
-            self.thrown_on_disk(id);
+            self.thrown_on_disk(&[id.to_string()]);
         }
         let Some(bulk) = self.bulks.get_mut(&action) else {
             return;
@@ -616,10 +631,45 @@ impl Fax {
             return None;
         }
         let selected = self.selected_threads();
-        let count = self.selection.len();
+        let more = self.whole_source().is_some();
+        let title = self.view_title(&self.view);
+        let (count, about, choices) = match &self.selection.whole {
+            Some(Whole::Finding { count, .. }) => {
+                (self.selection.len(), format!("Finding all in {title}… {count} messages so far"), Vec::new())
+            }
+            Some(Whole::Found(found)) => {
+                (found.threads.len(), format!("All in {title}, also those that did not load."), whole_choices(found))
+            }
+            None => {
+                let about = match self.selection.len() {
+                    _ if more => "Only the loaded rows. There can be more.",
+                    1 => "Each key acts on it.",
+                    _ => "Each key acts on all of them.",
+                };
+                (self.selection.len(), about.into(), choices(&selected, !self.user_labels.is_empty()))
+            }
+        };
         let noun = if count == 1 { "conversation" } else { "conversations" };
-        let more = self.next_page.is_some();
-        let rows = choices(&selected, !self.user_labels.is_empty())
+        // `⌘A` selects the loaded rows first, so the key shows when it does the same.
+        let loaded = self.order().iter().all(|id| self.selection.contains(id));
+        let whole = (more && self.selection.whole.is_none()).then(|| {
+            div()
+                .id("bulk-whole")
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .h(px(32.))
+                .px(px(12.))
+                .rounded(theme::RADIUS_6)
+                .cursor_pointer()
+                .hover(|style| style.bg(p.hover))
+                .on_click(cx.listener(|this, _, _, cx| this.find_all(cx)))
+                .child(icon("list-checks", p.primary))
+                .child(div().flex_1().min_w_0().truncate().child(format!("Select all in {title}")))
+                .when(loaded, |row| row.child(kbd("⌘A", p)))
+                .test_support()
+        });
+        let rows = choices
             .into_iter()
             .map(|choice| {
                 let off = choice.off.is_some();
@@ -702,14 +752,9 @@ impl Fax {
                                 .px(px(12.))
                                 .pb(px(12.))
                                 .text_color(p.text_tertiary)
-                                .child(if more {
-                                    "Only the loaded rows. The view has more conversations."
-                                } else if count == 1 {
-                                    "Each key acts on it."
-                                } else {
-                                    "Each key acts on all of them."
-                                }),
+                                .child(about),
                         )
+                        .children(whole)
                         .children(rows)
                         .child(div().h_px().my(px(6.)).mx(px(12.)).bg(p.border))
                         .child(clear),

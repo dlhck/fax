@@ -75,6 +75,7 @@ mod smart;
 mod smart_log;
 mod smart_sync;
 mod sound;
+mod sweep;
 pub(crate) mod templates;
 #[cfg(test)]
 mod test_support;
@@ -380,6 +381,9 @@ pub struct Fax {
     /// The bulk actions whose requests run, and the one that the notice can undo. They
     /// share the ids of `actions`.
     bulks: HashMap<u64, bulk::Bulk>,
+    /// The actions on a whole view whose requests run, and the one that the notice can
+    /// undo. They share the ids of `actions`. See `sweep`.
+    sweeps: HashMap<u64, sweep::Sweep>,
     /// The selected threads of the open view, for a bulk action.
     selection: select::Selection,
     notice: Option<actions::Notice>,
@@ -526,6 +530,7 @@ impl Fax {
             actions: HashMap::new(),
             next_action: 0,
             bulks: HashMap::new(),
+            sweeps: HashMap::new(),
             selection: select::Selection::default(),
             notice: None,
             picker: None,
@@ -807,6 +812,7 @@ impl Fax {
         self.signature = None;
         self.actions.clear();
         self.bulks.clear();
+        self.sweeps.clear();
         self.selection.clear();
         self.notice = None;
         self.picker = None;
@@ -1529,8 +1535,8 @@ impl Fax {
         for id in ids {
             self.meta.remove(id);
             self.store.remove(id);
-            self.thrown_on_disk(id);
         }
+        self.thrown_on_disk(ids);
     }
 
     /// Mark a thread as stale, in the view or in the store, so that the next sync
@@ -3585,7 +3591,7 @@ impl Fax {
         };
         let id = thread.id.clone();
         let hovered = self.hovered.as_ref() == Some(&thread.id);
-        let checked = self.selection.contains(&thread.id);
+        let checked = self.selection.checked(&thread.id);
         // The checkbox shows on hover, and on each row while a selection exists. It
         // takes the place of the unread dot.
         let selecting = !self.selection.is_empty();
@@ -3823,6 +3829,7 @@ impl Fax {
                     .border_color(p.border)
                     .children(self.render_back(p, cx))
                     .child(self.render_title(p))
+                    .children(self.render_select_all(p, cx))
                     .children(self.render_search_button(p, cx))
                     .child(
                         icon_button("sync", "refresh-cw", p)
