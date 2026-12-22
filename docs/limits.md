@@ -10,7 +10,7 @@
 - The search palette finds locally only the threads in memory. Gmail web searches its full index at once, and suggests contacts and operators while you type. Fax has no search index on disk, and it does not search the local mail store.
 - Gmail matches whole words, and the local search of the palette matches the start of a word. So `invo` can show a thread from memory that Gmail does not list for `invo`.
 - Fax has no snooze and no mute. The Gmail API documents no way to snooze or mute a thread. A search for `in:snoozed` or `is:muted` goes to Gmail unchanged, but the API does not say that it supports these operators.
-- `⌘A` selects the loaded rows only, not each thread of the view in Gmail.
+- On a [whole view](mail.md#selection-and-bulk-actions), Fax can only archive and delete. It changes the messages that match the view and those in the inbox, not each message of the conversations.
 - Fax does not change or delete Gmail filters. It creates a Gmail filter only for the sender of a smart filter (`⌘⇧G`).
 - Fax has no label settings of Gmail web: "Show in label list", "Show in message list", and "Show if unread". It creates each label as shown. Gmail web collapses nested labels. Fax always shows them open.
 - Fax shows an attachment only in the Quick Look panel of macOS, not in the app. It does not attach a file as a Google Drive link.

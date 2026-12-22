@@ -294,12 +294,13 @@ impl Fax {
         }
     }
 
-    /// Gmail confirmed that the thread went to Trash or Spam. It leaves the store, and a
-    /// fetch that began before cannot put it back.
-    pub(super) fn thrown_on_disk(&mut self, id: &str) {
+    /// Gmail confirmed that the threads went to Trash or Spam. They leave the store, and a
+    /// fetch that began before cannot put one back.
+    pub(super) fn thrown_on_disk(&mut self, ids: &[String]) {
         self.local.tick += 1;
-        self.local.gone.insert(id.to_string(), self.local.tick);
-        self.forget_on_disk(&[id.to_string()]);
+        let tick = self.local.tick;
+        self.local.gone.extend(ids.iter().map(|id| (id.clone(), tick)));
+        self.forget_on_disk(ids);
     }
 
     /// The user opens `id`. When it has no bodies in memory, the bodies of the store show
@@ -707,7 +708,7 @@ mod tests {
                 // Gmail confirmed a move to Trash. The thread leaves the store, and an
                 // answer that began before cannot put it back.
                 let ticket = fax.ticket();
-                fax.thrown_on_disk("a");
+                fax.thrown_on_disk(&["a".into()]);
                 assert!(fax.local.store.get(ME, "a").is_none());
                 fax.keep_on_disk(&[fetched("a", "5", true)], ticket);
                 assert!(fax.local.store.get(ME, "a").is_none());

@@ -498,7 +498,7 @@ impl Fax {
                 // A sync can have loaded the thread before Gmail made the change.
                 self.stale(id);
                 if super::local_mail::throws_away(&queued.ops) {
-                    self.thrown_on_disk(id);
+                    self.thrown_on_disk(&[id.to_string()]);
                 }
                 if undone {
                     self.send_ops(id, undo_of(&queued.ops), None, cx);

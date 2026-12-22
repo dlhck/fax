@@ -56,7 +56,7 @@ const LIST_HEADERS: [&str; 8] = [
 const THREADS_LIST: u32 = 10;
 const THREAD_METADATA: u32 = 40;
 const THREAD_FULL: u32 = 120;
-const MESSAGES_LIST: u32 = 5;
+pub const MESSAGES_LIST: u32 = 5;
 const MESSAGE_METADATA: u32 = 20;
 const MESSAGE_FULL: u32 = 60;
 const ATTACHMENT_GET: u32 = 20;
@@ -73,6 +73,9 @@ const THREAD_MODIFY: u32 = 10;
 const THREAD_TRASH: u32 = 20;
 const THREAD_UNTRASH: u32 = 10;
 const MESSAGE_MODIFY: u32 = 5;
+pub const BATCH_MODIFY: u32 = 50;
+/// The most messages of one `messages.batchModify`.
+pub const BATCH_MESSAGES: usize = 1000;
 const SEND: u32 = 100;
 const PROFILE_GET: u32 = 1;
 const HISTORY_LIST: u32 = 2;
@@ -590,6 +593,28 @@ pub struct ThreadRef {
     pub id: String,
     /// Changes when the thread changes.
     pub history_id: String,
+}
+
+/// One entry of `messages.list`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MessageRef {
+    pub id: String,
+    /// The id of its thread.
+    pub thread: String,
+}
+
+fn parse_message_refs(list: &Value) -> Vec<MessageRef> {
+    list["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|message| {
+            Some(MessageRef {
+                id: message["id"].as_str()?.to_string(),
+                thread: message["threadId"].as_str()?.to_string(),
+            })
+        })
+        .collect()
 }
 
 fn parse_refs(list: &Value) -> Vec<ThreadRef> {
@@ -1815,6 +1840,30 @@ impl Gmail {
         Ok(())
     }
 
+    /// One page of `messages.list` for `source`, with the token of the page after it, as a
+    /// request of a bulk action.
+    pub fn message_refs(&self, source: &Source, page: Option<&str>) -> Result<(Vec<MessageRef>, Option<String>)> {
+        let size = MAX_RESULTS.to_string();
+        let query = list_query(source, &size, page);
+        let list: Value = self.get_with(Call::bulk(MESSAGES_LIST), "/messages", &query, &Tally::default())?;
+        let next = list["nextPageToken"].as_str().map(str::to_string);
+        Ok((parse_message_refs(&list), next))
+    }
+
+    /// `messages.batchModify`: change the labels of at most `BATCH_MESSAGES` messages. The
+    /// same change again changes nothing, so it is repeated after a server error. The
+    /// answer has no body.
+    pub fn change_messages(&self, ids: &[String], add: &[String], remove: &[String]) -> Result<()> {
+        let body = json!({ "ids": ids, "addLabelIds": add, "removeLabelIds": remove });
+        self.send_request(Call::bulk(BATCH_MODIFY), true, &Tally::default(), |token| {
+            let request = net::agent()
+                .post(format!("{API}/messages/batchModify"))
+                .header("Authorization", format!("Bearer {token}"));
+            net::reply(request.send_json(&body))
+        })?;
+        Ok(())
+    }
+
     /// The send-as addresses, with their signatures.
     pub fn aliases(&self) -> Result<Vec<Alias>> {
         let send_as: Value = self.get(1, "/settings/sendAs", &[])?;
@@ -2521,6 +2570,13 @@ mod tests {
         assert!(message.unread);
         assert!(thread.has_label("INBOX"));
         assert_eq!((message.body.as_str(), message.html.as_deref()), ("", None));
+    }
+
+    #[test]
+    fn parses_the_message_list() {
+        let list = json!({ "messages": [{ "id": "m1", "threadId": "t1" }, { "id": "m2" }] });
+        assert_eq!(parse_message_refs(&list), [MessageRef { id: "m1".into(), thread: "t1".into() }]);
+        assert!(parse_message_refs(&json!({ "resultSizeEstimate": 0 })).is_empty());
     }
 
     #[test]

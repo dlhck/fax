@@ -71,7 +71,7 @@ impl Fax {
         if self.view == super::drafts::view() || self.view == super::View::Scheduled {
             return;
         }
-        let thread = if self.selection.contains(id) {
+        let thread = if self.selection.checked(id) {
             None
         } else {
             if !self.selection.is_empty() {
@@ -99,6 +99,12 @@ impl Fax {
             return Vec::new();
         };
         let labels = item(Do::Labels, "tag", "Labels…", "L");
+        if menu.thread.is_none() && self.selection.whole.is_some() {
+            return vec![
+                item(Do::Act(Kind::Archive), "archive", "Archive", "E"),
+                item(Do::Act(Kind::Delete), "trash", "Delete", "#"),
+            ];
+        }
         let Some(id) = &menu.thread else {
             return vec![
                 item(Do::Act(Kind::Archive), "archive", "Archive", "E"),

@@ -1,14 +1,25 @@
 //! The selection of several conversations in the list. `x` toggles the open row,
 //! Shift with `j`/`k` or the arrows extends a range, Shift-click selects a range,
 //! ⌘-click toggles one row, `⌘A` selects each row of the view that has data, and
-//! Escape clears it. The selection is a set of thread ids of the open view. A sync and
+//! Escape clears it. A second `⌘A` selects the whole view, also the threads that did not
+//! load (see `sweep`). The selection is a set of thread ids of the open view. A sync and
 //! a page keep it, an id that leaves the view leaves it, and a view change clears it.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use gpui_kit::*;
 
-use super::{Fax, Row};
+use super::sweep::Found;
+use super::{Fax, Row, View, icon_button, with_tip};
+use crate::theme::Palette;
+
+/// The selection of each conversation of the view in Gmail.
+pub(super) enum Whole {
+    /// Gmail lists the messages. `count` arrived so far.
+    Finding { count: usize, _task: Task<()> },
+    Found(Arc<Found>),
+}
 
 #[derive(Default)]
 pub(super) struct Selection {
@@ -19,11 +30,13 @@ pub(super) struct Selection {
     base: HashSet<String>,
     /// The other end of the range: the row that Shift with `j` or `k` moves.
     head: Option<String>,
+    /// The whole view is selected. A change of the rows ends it.
+    pub(super) whole: Option<Whole>,
 }
 
 impl Selection {
     pub(super) fn is_empty(&self) -> bool {
-        self.ids.is_empty()
+        self.ids.is_empty() && self.whole.is_none()
     }
 
     pub(super) fn len(&self) -> usize {
@@ -34,8 +47,17 @@ impl Selection {
         self.ids.contains(id)
     }
 
+    /// The row of `id` shows as selected.
+    pub(super) fn checked(&self, id: &str) -> bool {
+        match &self.whole {
+            Some(Whole::Found(found)) => found.threads.contains(id),
+            _ => self.contains(id),
+        }
+    }
+
     /// Select or deselect one row. A range starts there.
     fn toggle(&mut self, id: &str) {
+        self.whole = None;
         if !self.ids.remove(id) {
             self.ids.insert(id.to_string());
         }
@@ -62,6 +84,7 @@ impl Selection {
                 start
             }
         };
+        self.whole = None;
         self.head = Some(id.to_string());
         self.ids = self.base.clone();
         let (low, high) = (anchor.min(end), anchor.max(end));
@@ -179,12 +202,28 @@ impl Fax {
         self.select(id, window, cx);
     }
 
-    /// `⌘A`: each row of the view that has data. Rows of pages that did not load are
-    /// not selected.
+    /// `⌘A`: each row of the view that has data. When each one is selected already, the
+    /// whole view, with the conversations that did not load.
     pub(super) fn select_all(&mut self, cx: &mut Context<Self>) {
+        if self.selection.whole.is_some() {
+            return;
+        }
         let order = self.order();
+        if order.iter().all(|id| self.selection.contains(id)) && self.whole_source().is_some() {
+            return self.find_all(cx);
+        }
         self.selection.all(&order);
         cx.notify();
+    }
+
+    /// The button of the list header that does `⌘A`.
+    pub(super) fn render_select_all(&self, p: Palette, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        if self.view == View::Scheduled || self.search.is_open() {
+            return None;
+        }
+        let button = icon_button("select-all", "list-checks", p)
+            .on_click(cx.listener(|this, _, _, cx| this.select_all(cx)));
+        Some(with_tip(button, "Select all", "⌘A"))
     }
 
     pub(super) fn clear_selection(&mut self, cx: &mut Context<Self>) {

@@ -323,7 +323,12 @@ impl Fax {
             let thread = self.threads.iter().find(|t| t.id == id).or(stored);
             waiting.contains(id) && thread.is_some_and(|t| !in_view(t, &self.loaded))
         };
-        listed.into_iter().filter(|r| !out(&r.id)).collect()
+        let swept = |id: &str| {
+            let stored = || self.store.get(id).map(|stored| &stored.thread);
+            let thread = || self.threads.iter().find(|t| t.id == id).or_else(stored);
+            self.sweeps.values().any(|sweep| sweep.holds_out(id, thread(), &self.loaded))
+        };
+        listed.into_iter().filter(|r| !out(&r.id) && !swept(&r.id)).collect()
     }
 
     /// The threads of the actions that run, and of the action that the notice can undo.
@@ -424,7 +429,7 @@ impl Fax {
             Ok(()) => {
                 let (id, undo, undone) = (done.thread.clone(), done.undo.clone(), done.undone);
                 if done.throws_away {
-                    self.thrown_on_disk(&id);
+                    self.thrown_on_disk(std::slice::from_ref(&id));
                 }
                 if undone {
                     self.actions.remove(&action);
@@ -537,6 +542,9 @@ impl Fax {
         let Some(action) = self.notice.as_ref().and_then(|notice| notice.undo) else {
             return;
         };
+        if self.sweeps.contains_key(&action) {
+            return self.undo_sweep(action, cx);
+        }
         if self.bulks.contains_key(&action) {
             return self.undo_bulk(action, window, cx);
         }

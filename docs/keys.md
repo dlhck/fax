@@ -5,7 +5,7 @@
 | `j` / `k`, `↓` / `↑` | Next or previous thread |
 | `x` | Select or deselect the open row |
 | `⇧J` / `⇧K`, `⇧↓` / `⇧↑` | Extend the selection |
-| `⌘A` | Select each loaded row of the view. In the mail view, after a click into the mail: select the text of the mail |
+| `⌘A` | Select each loaded row of the view. Again: select the [whole view](mail.md#selection-and-bulk-actions). In the mail view, after a click into the mail: select the text of the mail |
 | `e` | Archive |
 | `⇧E` | Move to inbox |
 | `#` | Delete. In Trash: move to inbox. In Drafts: discard |
@@ -71,7 +71,7 @@ The menu **Edit** has the edit keys. They work in each text field, in the body o
 | `⌘X` / `⌘C` | Cut or copy the selected text |
 | `⌘V` | Paste. In a message or a reply, the paste loses its styles, its scripts and other unsafe parts |
 | `⌥⇧⌘V` | Paste and Match Style: paste the text without its format |
-| `⌘A` | Select all text. On the list: select each loaded row |
+| `⌘A` | Select all text. On the list: select each loaded row, then the whole view |
 
 In a new message:
 
