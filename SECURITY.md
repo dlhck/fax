@@ -4,7 +4,7 @@
 
 Do not report a security problem in a public issue.
 
-Send the report to **SECURITY-CONTACT-PLACEHOLDER**, or use "Report a vulnerability" on the Security tab of the repository (GitHub private vulnerability reporting). Include:
+Use [Report a vulnerability](https://github.com/dlhck/fax/security/advisories/new) on the Security tab of the repository (GitHub private vulnerability reporting). Include:
 
 - The version or the commit of Fax.
 - The steps to reproduce the problem.
