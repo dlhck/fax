@@ -46,7 +46,7 @@ pub(super) fn render(p: Palette) -> Div {
                 .flex_col()
                 .items_center()
                 .gap_1()
-                .child(div().font_weight(theme::WEIGHT_MEDIUM).text_color(p.text).child("Inbox zero"))
+                .child(div().font_weight(theme::WEIGHT_SEMIBOLD).text_color(p.text).child("Inbox zero"))
                 .child(
                     div()
                         .text_color(p.text_tertiary)

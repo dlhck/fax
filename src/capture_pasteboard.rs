@@ -10,7 +10,7 @@ use objc2::runtime::{AnyClass, AnyObject, Bool, Imp, Sel};
 use objc2::{class, msg_send, sel};
 
 /// The name of the private pasteboard.
-const NAME: &std::ffi::CStr = c"com.vendure.fax.capture";
+const NAME: &std::ffi::CStr = c"io.github.dlhck.fax.capture";
 
 /// `NSPasteboardNameGeneral`.
 const GENERAL: &std::ffi::CStr = c"Apple CFPasteboard general";

@@ -143,7 +143,7 @@ impl Fax {
                 .min_w_0()
                 .items_center()
                 .gap_2()
-                .font_weight(theme::WEIGHT_MEDIUM)
+                .font_weight(theme::WEIGHT_SEMIBOLD)
                 .child(div().min_w_0().truncate().child(self.view_title(&self.view)))
                 .children(self.list_count().map(|count| {
                     div()

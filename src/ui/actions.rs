@@ -728,7 +728,7 @@ pub(super) fn key_hint(key: &'static str, color: Hsla) -> Div {
         .child(key)
 }
 
-/// A key hint: the `Kbd` of Vendure.
+/// A key hint.
 pub(super) fn kbd(key: &'static str, p: Palette) -> Div {
     div()
         .flex()
@@ -764,10 +764,9 @@ impl Render for Tip {
             .h(px(28.))
             .px(px(8.))
             .rounded(theme::RADIUS_6)
-            // The tooltip of Vendure: `bg-foreground text-background`.
+            // The tooltip has the text color as its fill.
             .bg(p.text)
             .font_family(theme::FONT)
-            .font_features(theme::font_features())
             .text_size(theme::TEXT_MINI)
             .font_weight(theme::WEIGHT_MEDIUM)
             .text_color(p.bg)

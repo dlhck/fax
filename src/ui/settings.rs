@@ -198,7 +198,7 @@ impl Fax {
             .border_b_1()
             .border_color(p.border)
             .child(with_tip(back, "Back", "Esc").test_support())
-            .child(div().flex_1().font_weight(theme::WEIGHT_MEDIUM).child("Settings"));
+            .child(div().flex_1().font_weight(theme::WEIGHT_SEMIBOLD).child("Settings"));
         let column = div()
             .flex()
             .flex_col()

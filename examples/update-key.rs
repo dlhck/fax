@@ -62,7 +62,7 @@ fn check(args: &[String]) -> Result<()> {
     let [version, archive, signature, key, dir, rest @ ..] = args else {
         bail!("check needs <version> <archive> <signature> <public-key> <dir> [<bundle-id>]");
     };
-    let id = rest.first().map_or("io.vendure.fax", String::as_str);
+    let id = rest.first().map_or("io.github.dlhck.fax", String::as_str);
     let key = sign::parse_key(key).context("The public key is not 64 hex characters")?;
     let data = std::fs::read(archive)?;
     let signature = std::fs::read_to_string(signature)?;

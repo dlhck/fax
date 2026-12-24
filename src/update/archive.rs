@@ -223,7 +223,7 @@ pub mod build {
     }
 
     pub const PLIST: &str = "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict>\n\
-        <key>CFBundleIdentifier</key><string>io.vendure.fax</string>\n\
+        <key>CFBundleIdentifier</key><string>io.github.dlhck.fax</string>\n\
         <key>CFBundleShortVersionString</key><string>0.2.0</string>\n</dict></plist>";
 
     /// A small app as `scripts/build-app` makes it.
@@ -278,7 +278,7 @@ mod tests {
         assert_eq!(mode(&app.join("Contents/Info.plist")), 0o644);
         assert_eq!(mode(&app.join("Contents")), 0o755);
         let info = bundle_info(&app).unwrap();
-        assert_eq!(info, ("0.2.0".into(), "io.vendure.fax".into()));
+        assert_eq!(info, ("0.2.0".into(), "io.github.dlhck.fax".into()));
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -389,10 +389,10 @@ mod tests {
             .and_then(|(_, rest)| rest.split_once("\nEOF\n"))
             .unwrap()
             .0
-            .replace("$bundle_id", "io.vendure.fax")
+            .replace("$bundle_id", "io.github.dlhck.fax")
             .replace("$version", "0.2.0");
         assert!(plist.contains("<string>faxsetup</string>"));
         assert_eq!(plist_string(&plist, "CFBundleShortVersionString").as_deref(), Some("0.2.0"));
-        assert_eq!(plist_string(&plist, "CFBundleIdentifier").as_deref(), Some("io.vendure.fax"));
+        assert_eq!(plist_string(&plist, "CFBundleIdentifier").as_deref(), Some("io.github.dlhck.fax"));
     }
 }

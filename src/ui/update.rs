@@ -95,7 +95,7 @@ impl Fax {
                 Update {
                     version,
                     signed_version: version.to_string(),
-                    page: format!("https://github.com/vendurehq/fax/releases/tag/v{version}"),
+                    page: format!("https://github.com/dlhck/fax/releases/tag/v{version}"),
                     files: None,
                 },
                 shown,
@@ -371,7 +371,7 @@ impl Fax {
                                 .flex_1()
                                 .min_w_0()
                                 .truncate()
-                                .font_weight(theme::WEIGHT_MEDIUM)
+                                .font_weight(theme::WEIGHT_SEMIBOLD)
                                 .child(title),
                         )
                         .when(!installing, |row| {

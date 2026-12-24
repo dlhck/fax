@@ -22,7 +22,7 @@ use super::actions::key_hint;
 use super::{Fax, SYSTEM_VIEWS, View, icon, primary_button};
 use crate::theme::{self, Palette};
 
-const NEW_ISSUE: &str = "https://github.com/vendurehq/fax/issues/new";
+const NEW_ISSUE: &str = "https://github.com/dlhck/fax/issues/new";
 /// The file name of the issue form in `.github/ISSUE_TEMPLATE`.
 const TEMPLATE: &str = "feedback.yml";
 /// The longest URL that the app opens, in bytes. GitHub gives no number,
@@ -418,7 +418,7 @@ impl Fax {
                     .px(px(16.))
                     .pt(px(14.))
                     .pb(px(10.))
-                    .child(div().flex_1().font_weight(theme::WEIGHT_MEDIUM).child("Send feedback"))
+                    .child(div().flex_1().font_weight(theme::WEIGHT_SEMIBOLD).child("Send feedback"))
                     .children(kinds),
             )
             .child(

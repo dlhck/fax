@@ -3006,7 +3006,7 @@ fn primary_button(id: &'static str, label: &'static str, p: Palette) -> Stateful
         .bg(p.primary)
         .shadow(p.control_shadow())
         .text_color(p.primary_text)
-        .font_weight(theme::WEIGHT_MEDIUM)
+        .font_weight(theme::WEIGHT_SEMIBOLD)
         .cursor_pointer()
         .hover(|style| style.bg(p.primary_hover))
         .child(label)
@@ -3175,7 +3175,7 @@ fn section_title(title: &'static str, p: Palette) -> Div {
         .pt_5()
         .pb_1()
         .text_size(theme::TEXT_MINI)
-        .font_weight(theme::WEIGHT_MEDIUM)
+        .font_weight(theme::WEIGHT_SEMIBOLD)
         .text_color(p.text_tertiary)
         .child(title)
 }
@@ -3348,7 +3348,7 @@ impl Fax {
             .child(
                 div()
                     .text_size(theme::TEXT_TITLE)
-                    .font_weight(theme::WEIGHT_MEDIUM)
+                    .font_weight(theme::WEIGHT_SEMIBOLD)
                     .child("Sign in to Fax"),
             );
         let column = column.child(
@@ -3571,7 +3571,7 @@ impl Fax {
                     .px_2()
                     .rounded(theme::RADIUS_6)
                     .bg(p.hover)
-                    .font_weight(theme::WEIGHT_MEDIUM)
+                    .font_weight(theme::WEIGHT_SEMIBOLD)
                     .child(group_icon(*group, p))
                     .child(group.title())
                     .child(
@@ -3693,8 +3693,7 @@ impl Fax {
             .cursor_pointer()
             .relative()
             .group("row")
-            // A checked row is the selected row of the Vendure table: the muted
-            // fill and the brand bar. Without a selection, the open row has the
+            // A checked row has the selected fill and the brand bar. Without a selection, the open row has the
             // same mark. During a selection, the open row is only the cursor, so
             // it has the hover fill.
             .when(marked, |row| row.bg(p.selected).child(selected_marker(p)))
@@ -4223,7 +4222,6 @@ impl Render for Fax {
             .size_full()
             .bg(p.bg)
             .font_family(theme::FONT)
-            .font_features(theme::font_features())
             .text_size(theme::TEXT_SMALL)
             .line_height(relative(theme::LINE_RELATIVE))
             .text_color(p.text);

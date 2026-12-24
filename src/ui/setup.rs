@@ -21,14 +21,15 @@ fn shown(path: &std::path::Path) -> String {
 }
 
 /// The section of `docs/setup.md` with the steps in Google Cloud.
-const GUIDE: &str = "https://github.com/vendurehq/fax/blob/main/docs/setup.md#google-setup";
+const GUIDE: &str = "https://github.com/dlhck/fax/blob/main/docs/setup.md#google-setup";
 
 const STEPS: [&str; 6] = [
     "In the Google Cloud console, create a project.",
-    "Enable the Gmail API.",
+    "Enable the Gmail API and the Google Calendar API.",
     "Configure the OAuth consent screen. Use Internal for a Google Workspace organization. \
      Use External in testing for a personal account, and add your address as a test user.",
-    "Add the scopes gmail.modify, gmail.settings.basic and userinfo.profile to the consent screen.",
+    "Add the scopes gmail.modify, gmail.settings.basic, userinfo.profile, calendar.events and \
+     https://mail.google.com/ to the consent screen.",
     "Create an OAuth client ID of type Desktop app.",
     "Paste its client ID and client secret here.",
 ];
@@ -158,7 +159,7 @@ impl Fax {
                     .child(
                         div()
                             .text_size(theme::TEXT_TITLE)
-                            .font_weight(theme::WEIGHT_MEDIUM)
+                            .font_weight(theme::WEIGHT_SEMIBOLD)
                             .child("Set up a Google client"),
                     )
                     .child(div().text_color(p.text_tertiary).child(format!(
@@ -362,12 +363,15 @@ mod tests {
         let text = STEPS.join(" ");
         for part in [
             "Gmail API",
+            "Google Calendar API",
             "Internal",
             "External",
             "test user",
             "gmail.modify",
             "gmail.settings.basic",
             "userinfo.profile",
+            "calendar.events",
+            "https://mail.google.com/",
             "Desktop app",
         ] {
             assert!(text.contains(part), "{part}");

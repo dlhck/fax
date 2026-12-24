@@ -1,72 +1,59 @@
-//! The tokens of the Vendure design system, version 3.
+//! The colors, sizes and shadows of Fax.
 //!
-//! Source: `packages/design-tokens/src/tokens` in `vendurehq/design`, branch
-//! `v3`, commit `6ee6cf25ea848d14ac59db84b06d5eef6b8c451b`. The design system
-//! is copyright Vendure GmbH, under GPLv3 or the Vendure Commercial License.
+//! The colors come from the app icon: warm paper, black ink and one blue. The
+//! neutral colors have the hue of paper (85) and little chroma. Only the
+//! blue marks the active and unread items.
 //!
-//! The tokens are OKLCH values. `oklch` converts each one to sRGB, as a
-//! browser does on an sRGB display: the channels that are out of gamut are
-//! clipped, and each channel is rounded to 8 bits. A slot of the form
-//! `color-mix(in oklab, X p%, transparent)` is X with alpha p, so GPUI blends
-//! it over the surface below it, as a browser does. A mix of two opaque
-//! colors is `mix`. Each value has the name of its Vendure token beside it.
-//! To update, copy the new OKLCH values into the same places.
+//! The values are OKLCH. `oklch` converts each one to sRGB, as a browser does
+//! on an sRGB display: the channels that are out of gamut are clipped, and
+//! each channel is rounded to 8 bits. `alpha` gives a color with alpha, so
+//! GPUI blends it over the surface below it. A mix of two opaque colors is
+//! `mix`. The tests check the contrast of each text on each surface.
 
 use std::borrow::Cow;
-use std::sync::Arc;
 
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::*;
 
-pub const FONT: &str = "Inter";
-/// `fontFamily.mono`. Only for code.
+/// The system font of macOS, San Francisco. The web views use `-apple-system`.
+pub const FONT: &str = ".SystemUIFont";
+/// Only for code.
 pub const MONO: &str = "Geist Mono";
 
 /// The rem of the app. GPUI helpers such as `px_8()` use it. It is not a
 /// text size, so a change of the text sizes keeps the spacing.
 pub const REM: Pixels = px(13.);
 
-// `fontSize`
-/// `2xs`: micro text, such as an initial in an avatar.
+/// Micro text, such as an initial in an avatar.
 pub const TEXT_MICRO: Pixels = px(11.);
-/// `xs`: small text and keyboard hints.
+/// Small text and keyboard hints.
 pub const TEXT_MINI: Pixels = px(12.);
-/// `sm`: the body and UI text.
+/// The body and UI text.
 pub const TEXT_SMALL: Pixels = px(14.);
-/// `text-style-body` (`sm`): the text of a message, read or written.
+/// The text of a message, read or written.
 pub const TEXT_REGULAR: Pixels = px(14.);
-/// `text-style-page-title`: the subject of an open thread or a new message.
+/// The subject of an open thread or a new message.
 pub const TEXT_TITLE: Pixels = px(22.);
 
-/// The line height of UI text, relative to its size: `sm` has a 20 px line.
+/// The line height of UI text, relative to its size: 14 px text has a 20 px line.
 pub const LINE_RELATIVE: f32 = 20. / 14.;
-/// Line height of `TEXT_REGULAR` body text: `text-style-body` has 1.5.
+/// Line height of `TEXT_REGULAR` body text.
 pub const LINE_REGULAR: Pixels = px(21.);
 
-// `radii`
-/// `lg`, the inner role: rows, small buttons, tooltips.
+/// Rows, small buttons, tooltips.
 pub const RADIUS_6: Pixels = px(6.);
-/// `xl`, the control role: buttons, fields.
+/// Buttons, fields.
 pub const RADIUS_8: Pixels = px(8.);
-/// `2xl`, the surface role: panels, dialogs, popups, notices.
+/// Panels, dialogs, popups, notices.
 pub const RADIUS_12: Pixels = px(12.);
-/// `3xl`, the palette role: the label picker.
+/// The label picker.
 pub const RADIUS_16: Pixels = px(16.);
 
-// `fontWeight`: 400, 500 and 600, the bundled static cuts of Inter.
+// GPUI finds only the regular and the bold cut of the system font. So medium
+// text shows as regular and semibold text as bold. Use semibold for headings.
 pub const WEIGHT_NORMAL: FontWeight = FontWeight::NORMAL;
 pub const WEIGHT_MEDIUM: FontWeight = FontWeight::MEDIUM;
 pub const WEIGHT_SEMIBOLD: FontWeight = FontWeight::SEMIBOLD;
-
-/// `fontFeatureSettings.sans`: `cv11`, `ss01` and `ss03`.
-pub fn font_features() -> FontFeatures {
-    FontFeatures(Arc::new(
-        ["cv11", "ss01", "ss03"]
-            .into_iter()
-            .map(|tag| (tag.to_string(), 1))
-            .collect(),
-    ))
-}
 
 /// An OKLCH color: lightness, chroma and hue in degrees.
 #[derive(Clone, Copy)]
@@ -75,34 +62,33 @@ struct Oklch(f64, f64, f64);
 const WHITE: Oklch = Oklch(1., 0., 0.);
 const BLACK: Oklch = Oklch(0., 0., 0.);
 
-// `brand`
-const BRAND_500: Oklch = Oklch(0.76, 0.15, 231.);
-const BRAND_600: Oklch = Oklch(0.65, 0.16, 231.);
-const BRAND_800: Oklch = Oklch(0.43, 0.13, 231.);
-// `neutral`
-const NEUTRAL_50: Oklch = Oklch(0.97, 0.004, 231.);
-const NEUTRAL_100: Oklch = Oklch(0.93, 0.004, 231.);
-const NEUTRAL_200: Oklch = Oklch(0.87, 0.004, 231.);
-const NEUTRAL_400: Oklch = Oklch(0.68, 0.005, 231.);
-const NEUTRAL_500: Oklch = Oklch(0.55, 0.005, 231.);
-const NEUTRAL_800: Oklch = Oklch(0.28, 0.007, 231.);
-const NEUTRAL_900: Oklch = Oklch(0.2, 0.007, 231.);
-const NEUTRAL_950: Oklch = Oklch(0.13, 0.007, 231.);
-// `surfaces`
-const SURFACE_1000: Oklch = Oklch(1., 0., 0.);
-const SURFACE_986: Oklch = Oklch(0.986, 0.004, 231.);
-const SURFACE_972: Oklch = Oklch(0.972, 0.004, 231.);
-const SURFACE_238: Oklch = Oklch(0.238, 0.007, 231.);
-const SURFACE_222: Oklch = Oklch(0.222, 0.007, 231.);
-// `destructive`
-const DESTRUCTIVE_50: Oklch = Oklch(0.97, 0.02, 25.);
-const DESTRUCTIVE_500: Oklch = Oklch(0.55, 0.2, 25.);
-// `viz`
-const VIZ_1: Oklch = Oklch(0.56, 0.12, 250.);
-const VIZ_2: Oklch = Oklch(0.64, 0.12, 145.);
-const VIZ_3: Oklch = Oklch(0.51, 0.13, 320.);
-const VIZ_4: Oklch = Oklch(0.66, 0.12, 85.);
-const VIZ_5: Oklch = Oklch(0.58, 0.13, 25.);
+// The blue of the icon.
+const BRAND_500: Oklch = Oklch(0.71, 0.17, 243.);
+const BRAND_600: Oklch = Oklch(0.6, 0.18, 247.);
+const BRAND_800: Oklch = Oklch(0.46, 0.15, 250.);
+// Ink on paper.
+const NEUTRAL_50: Oklch = Oklch(0.98, 0.006, 85.);
+const NEUTRAL_100: Oklch = Oklch(0.94, 0.008, 85.);
+const NEUTRAL_200: Oklch = Oklch(0.86, 0.007, 85.);
+const NEUTRAL_400: Oklch = Oklch(0.68, 0.008, 85.);
+const NEUTRAL_500: Oklch = Oklch(0.55, 0.007, 85.);
+const NEUTRAL_800: Oklch = Oklch(0.275, 0.005, 85.);
+const NEUTRAL_900: Oklch = Oklch(0.18, 0.004, 85.);
+const NEUTRAL_950: Oklch = Oklch(0.12, 0.003, 85.);
+// The surfaces: paper in light mode, ink in dark mode.
+const PAPER_RAISED: Oklch = Oklch(1., 0., 0.);
+const PAPER_PANEL: Oklch = Oklch(0.988, 0.005, 85.);
+const PAPER_WINDOW: Oklch = Oklch(0.965, 0.008, 85.);
+const INK_RAISED: Oklch = Oklch(0.24, 0.005, 85.);
+const INK_PANEL: Oklch = Oklch(0.21, 0.004, 85.);
+const DESTRUCTIVE_50: Oklch = Oklch(0.98, 0.015, 28.);
+const DESTRUCTIVE_500: Oklch = Oklch(0.54, 0.2, 28.);
+// The dots of the categories.
+const VIZ_1: Oklch = Oklch(0.6, 0.14, 262.);
+const VIZ_2: Oklch = Oklch(0.66, 0.14, 155.);
+const VIZ_3: Oklch = Oklch(0.57, 0.16, 300.);
+const VIZ_4: Oklch = Oklch(0.73, 0.14, 75.);
+const VIZ_5: Oklch = Oklch(0.61, 0.17, 18.);
 
 /// The sRGB color of `color`, as 8-bit channels. The matrices are those of
 /// CSS Color 4.
@@ -133,7 +119,7 @@ fn solid(color: Oklch) -> Hsla {
     oklch(color).into()
 }
 
-/// `color-mix(in oklab, color alpha, transparent)`.
+/// `color` with alpha.
 fn alpha(color: Oklch, alpha: f32) -> Hsla {
     Rgba {
         a: alpha,
@@ -142,7 +128,7 @@ fn alpha(color: Oklch, alpha: f32) -> Hsla {
     .into()
 }
 
-/// `color-mix(in oklab, a, b t)`: `a` with the part `t` of `b`.
+/// `a` with the part `t` of `b`, mixed in OKLab.
 fn mix(a: Oklch, b: Oklch, t: f64) -> Hsla {
     let lab = |Oklch(l, c, h): Oklch| (l, c * h.to_radians().cos(), c * h.to_radians().sin());
     let ((l1, a1, b1), (l2, a2, b2)) = (lab(a), lab(b));
@@ -152,73 +138,69 @@ fn mix(a: Oklch, b: Oklch, t: f64) -> Hsla {
 
 #[derive(Clone, Copy)]
 pub struct Palette {
-    /// Window and sidebar: `background`.
+    /// Window and sidebar.
     pub bg: Hsla,
-    /// Content panel: `surface`.
+    /// Content panel.
     pub panel: Hsla,
-    /// Dialogs, the composer and the reply box: `surface-raised`.
+    /// Dialogs, the composer and the reply box.
     pub elevated: Hsla,
-    /// Menus, popups, tooltips and notices: `overlay`. It has the fill of
-    /// `surface-raised`. The edge of `overlay_shadow` lifts it.
+    /// Menus, popups, tooltips and notices. It has the fill of `elevated`.
+    /// The edge of `overlay_shadow` lifts it.
     pub menu: Hsla,
-    /// A hovered row: half of `muted`, as the contrast tests of Vendure
-    /// define a hovered row.
+    /// A hovered row: half of `selected`.
     pub hover: Hsla,
-    /// A selected row, a chip, a key hint, a skeleton: `muted`.
+    /// A selected row, a chip, a key hint, a skeleton.
     pub selected: Hsla,
-    /// The hover step of a control that rests on `muted`: `accent`.
+    /// The hover step of a control that rests on `selected`.
     pub accent: Hsla,
-    /// Inline code: `code-inline` (`secondary`).
+    /// Inline code.
     pub code: Hsla,
-    /// The fill of a text field, such as the search field: `field`.
+    /// The fill of a text field, such as the search field.
     pub field: Hsla,
-    /// The active item of the sidebar: `sidebar-accent`.
+    /// The active item of the sidebar.
     pub sidebar_active: Hsla,
-    /// Dividers and the edge of fields: `border`.
+    /// Dividers and the edge of fields.
     pub border: Hsla,
-    /// The stronger edge of an outline control: `input`.
+    /// The stronger edge of an outline control.
     pub border_strong: Hsla,
-    /// An unchecked checkbox: `control-border`.
+    /// An unchecked checkbox.
     pub control_border: Hsla,
-    /// `foreground`.
     pub text: Hsla,
-    /// `foreground-secondary`.
     pub text_secondary: Hsla,
-    /// `muted-foreground`. It holds 4.5:1 on each surface and fill.
+    /// Muted text. It holds 4.5:1 on each surface and fill.
     pub text_tertiary: Hsla,
-    /// Placeholders and decoration only, below 4.5:1: `faint-foreground`.
+    /// Placeholders and decoration only, below 4.5:1.
     pub text_quaternary: Hsla,
-    /// Vendure blue as a mark: the unread dot, the active and selected
-    /// item, the focus ring: `brand-indicator`.
+    /// The blue as a mark: the unread dot, the active and selected
+    /// item, the focus ring.
     pub brand: Hsla,
-    /// Vendure blue as text, such as a link: `brand-text`.
+    /// The blue as text, such as a link.
     pub brand_text: Hsla,
-    /// Vendure blue as a fill, for the identity of the app: `brand`.
+    /// The blue as a fill, for the identity of the app.
     pub brand_fill: Hsla,
-    /// Text and icons on `brand_fill`: `brand-foreground`.
+    /// Text and icons on `brand_fill`.
     pub brand_foreground: Hsla,
-    /// The fill of a primary button and of a checked box: `primary`.
+    /// The fill of a primary button and of a checked box.
     pub primary: Hsla,
-    /// Text on `primary`: `primary-foreground`.
+    /// Text on `primary`.
     pub primary_text: Hsla,
-    /// A hovered primary button: `primary` with 14% of `background`.
+    /// A hovered primary button: `primary` with 14% of the background.
     pub primary_hover: Hsla,
-    /// The fill of a destructive button: `destructive`.
+    /// The fill of a destructive button.
     pub destructive: Hsla,
-    /// Text on `destructive`: `destructive-foreground`.
+    /// Text on `destructive`.
     pub destructive_foreground: Hsla,
-    /// Destructive text on a surface, such as an invalid address:
-    /// `destructive-text`.
+    /// Destructive text on a surface, such as an invalid address.
     pub destructive_text: Hsla,
-    /// The backdrop of a dialog: `scrim`.
+    /// The backdrop of a dialog.
     pub scrim: Hsla,
-    /// The backdrop of the label picker, a palette: `scrim-subtle`.
+    /// The backdrop of the label picker, a palette.
     pub scrim_subtle: Hsla,
-    /// The thumb of a scrollbar. Vendure has no slot. It is `border`.
+    /// The thumb of a scrollbar. It is `border`.
     pub scrollbar: Hsla,
-    /// The star and "Action required": `warning-indicator`.
+    /// The star and "Action required".
     pub yellow: Hsla,
-    // The dots of the categories: `chart-1` to `chart-5`.
+    // The dots of the categories.
     pub blue: Hsla,
     pub green: Hsla,
     pub violet: Hsla,
@@ -231,17 +213,16 @@ impl Global for Palette {}
 
 impl Palette {
     pub(crate) fn dark() -> Self {
-        let foreground = Oklch(0.956, 0.004, 231.);
+        let foreground = Oklch(0.955, 0.007, 85.);
         Self {
             bg: solid(NEUTRAL_900),
-            panel: solid(SURFACE_222),
-            elevated: solid(SURFACE_238),
-            menu: solid(SURFACE_238),
+            panel: solid(INK_PANEL),
+            elevated: solid(INK_RAISED),
+            menu: solid(INK_RAISED),
             hover: alpha(foreground, 0.03),
             selected: alpha(foreground, 0.06),
             accent: alpha(foreground, 0.095),
             code: alpha(foreground, 0.07),
-            // Dark fields keep the `muted` fill.
             field: alpha(foreground, 0.06),
             sidebar_active: solid(NEUTRAL_800),
             border: alpha(WHITE, 0.075),
@@ -249,7 +230,7 @@ impl Palette {
             control_border: alpha(foreground, 0.4),
             text: solid(foreground),
             text_secondary: solid(NEUTRAL_200),
-            text_tertiary: solid(Oklch(0.715, 0.005, 231.)),
+            text_tertiary: solid(Oklch(0.715, 0.008, 85.)),
             text_quaternary: solid(NEUTRAL_500),
             brand: solid(BRAND_500),
             brand_text: solid(BRAND_500),
@@ -260,12 +241,11 @@ impl Palette {
             primary_hover: mix(NEUTRAL_100, NEUTRAL_900, 0.14),
             destructive: solid(DESTRUCTIVE_500),
             destructive_foreground: solid(DESTRUCTIVE_50),
-            destructive_text: solid(Oklch(0.713, 0.181, 20.)),
+            destructive_text: solid(Oklch(0.72, 0.17, 25.)),
             scrim: alpha(BLACK, 0.45),
             scrim_subtle: alpha(BLACK, 0.42),
             scrollbar: alpha(WHITE, 0.075),
-            // `warning-text`, which dark `warning-indicator` points at.
-            yellow: solid(Oklch(0.845, 0.147, 79.)),
+            yellow: solid(Oklch(0.83, 0.15, 75.)),
             blue: solid(VIZ_1),
             green: solid(VIZ_2),
             violet: solid(VIZ_3),
@@ -278,10 +258,10 @@ impl Palette {
     pub(crate) fn light() -> Self {
         let foreground = NEUTRAL_900;
         Self {
-            bg: solid(SURFACE_972),
-            panel: solid(SURFACE_986),
-            elevated: solid(SURFACE_1000),
-            menu: solid(SURFACE_1000),
+            bg: solid(PAPER_WINDOW),
+            panel: solid(PAPER_PANEL),
+            elevated: solid(PAPER_RAISED),
+            menu: solid(PAPER_RAISED),
             hover: alpha(foreground, 0.0275),
             selected: alpha(foreground, 0.055),
             accent: alpha(foreground, 0.085),
@@ -290,10 +270,10 @@ impl Palette {
             sidebar_active: solid(NEUTRAL_100),
             border: alpha(foreground, 0.0975),
             border_strong: alpha(foreground, 0.18),
-            control_border: solid(Oklch(0.62, 0.005, 231.)),
+            control_border: solid(Oklch(0.62, 0.008, 85.)),
             text: solid(foreground),
-            text_secondary: solid(Oklch(0.38, 0.007, 231.)),
-            text_tertiary: solid(Oklch(0.505, 0.005, 231.)),
+            text_secondary: solid(Oklch(0.37, 0.007, 85.)),
+            text_tertiary: solid(Oklch(0.5, 0.008, 85.)),
             text_quaternary: solid(NEUTRAL_400),
             brand: solid(BRAND_600),
             brand_text: solid(BRAND_800),
@@ -301,14 +281,14 @@ impl Palette {
             brand_foreground: solid(NEUTRAL_950),
             primary: solid(NEUTRAL_900),
             primary_text: solid(NEUTRAL_50),
-            primary_hover: mix(NEUTRAL_900, SURFACE_972, 0.14),
+            primary_hover: mix(NEUTRAL_900, PAPER_WINDOW, 0.14),
             destructive: solid(DESTRUCTIVE_500),
             destructive_foreground: solid(DESTRUCTIVE_50),
-            destructive_text: solid(Oklch(0.53, 0.193, 24.)),
+            destructive_text: solid(Oklch(0.52, 0.19, 28.)),
             scrim: alpha(BLACK, 0.45),
             scrim_subtle: alpha(BLACK, 0.18),
             scrollbar: alpha(foreground, 0.0975),
-            yellow: solid(Oklch(0.767, 0.157, 72.)),
+            yellow: solid(Oklch(0.74, 0.16, 62.)),
             blue: solid(VIZ_1),
             green: solid(VIZ_2),
             violet: solid(VIZ_3),
@@ -322,7 +302,7 @@ impl Palette {
         self.dark
     }
 
-    /// `shadow-overlay`, for menus, popups, dialogs and notices: a 1 px
+    /// For menus, popups, dialogs and notices: a 1 px
     /// edge and a soft drop. The edge is the border of the popup.
     pub fn overlay_shadow(&self) -> Vec<BoxShadow> {
         let shadow = |color: Hsla, y: f32, blur: f32, spread: f32| BoxShadow {
@@ -338,7 +318,7 @@ impl Palette {
                 shadow(alpha(BLACK, 0.6), 16., 40., -8.),
             ]
         } else {
-            // The light shadows are tinted with the light `foreground`.
+            // The light shadows are tinted with the light `text`.
             vec![
                 shadow(alpha(NEUTRAL_900, 0.1), 0., 0., 1.),
                 shadow(alpha(NEUTRAL_900, 0.18), 12., 32., -8.),
@@ -347,7 +327,7 @@ impl Palette {
         }
     }
 
-    /// `shadow-control`, for a resting button: a 1 px bottom edge.
+    /// For a resting button: a 1 px bottom edge.
     pub fn control_shadow(&self) -> Vec<BoxShadow> {
         let shadow = |color: Hsla, blur: f32| BoxShadow {
             color,
@@ -418,18 +398,10 @@ pub fn palette(cx: &App) -> Palette {
 }
 
 pub fn load_fonts(cx: &App) {
-    let fonts: [&'static [u8]; 7] = [
-        include_bytes!("../assets/fonts/Inter-Regular.ttf"),
-        include_bytes!("../assets/fonts/Inter-Medium.ttf"),
-        include_bytes!("../assets/fonts/Inter-SemiBold.ttf"),
-        include_bytes!("../assets/fonts/Inter-Italic.ttf"),
-        include_bytes!("../assets/fonts/Inter-MediumItalic.ttf"),
-        include_bytes!("../assets/fonts/Inter-SemiBoldItalic.ttf"),
-        include_bytes!("../assets/fonts/GeistMono-Regular.ttf"),
-    ];
+    let mono: &'static [u8] = include_bytes!("../assets/fonts/GeistMono-Regular.ttf");
     cx.text_system()
-        .add_fonts(fonts.into_iter().map(Cow::Borrowed).collect())
-        .expect("bundled fonts load");
+        .add_fonts(vec![Cow::Borrowed(mono)])
+        .expect("the bundled font loads");
 }
 
 /// Set the palette for the appearance and give the same tokens to the
@@ -491,7 +463,7 @@ mod tests {
     use gpui_kit::{Hsla, Rgba};
 
     use super::{
-        BLACK, BRAND_500, BRAND_600, NEUTRAL_900, Oklch, Palette, SURFACE_972, WHITE, alpha, css,
+        BLACK, BRAND_500, BRAND_600, NEUTRAL_900, Oklch, Palette, PAPER_WINDOW, WHITE, alpha, css,
         dark_filter, dark_source, mix, solid,
     };
 
@@ -516,7 +488,7 @@ mod tests {
         }
         // The link color is too saturated for the filter. It gives the
         // nearest color, a light blue.
-        assert_eq!(css(dark_filter(dark_source(p.brand_text))), "#3ca5e2");
+        assert_eq!(css(dark_filter(dark_source(p.brand_text))), "#2199ee");
     }
 
     fn hex(color: Oklch) -> String {
@@ -529,12 +501,11 @@ mod tests {
         assert_eq!(hex(BLACK), "#000000");
         // The sRGB red of CSS Color 4.
         assert_eq!(hex(Oklch(0.627955, 0.257683, 29.234)), "#ff0000");
-        // The source names brand-500 `#17c1ff`.
-        assert_eq!(hex(BRAND_500), "#16c1fe");
-        assert_eq!(hex(NEUTRAL_900), "#131719");
-        assert_eq!(hex(SURFACE_972), "#f3f6f8");
+        assert_eq!(hex(BRAND_500), "#0aaaff");
+        assert_eq!(hex(NEUTRAL_900), "#121110");
+        assert_eq!(hex(PAPER_WINDOW), "#f6f3ed");
         // Out of gamut: the red channel is clipped to 0.
-        assert_eq!(hex(BRAND_600), "#009ede");
+        assert_eq!(hex(BRAND_600), "#0084e4");
     }
 
     #[test]
@@ -631,7 +602,7 @@ mod tests {
                     p.brand_foreground,
                     p.brand_fill,
                 ),
-                // The tooltip: `bg-foreground text-background`.
+                // The tooltip.
                 ("bg on text", p.bg, p.text),
             ];
             for (name, text, fill) in pairs {
@@ -641,22 +612,14 @@ mod tests {
         }
     }
 
-    /// The marks that are not text hold 3:1, as `brand-indicator` does in
-    /// the source. In light mode, the source measures 2.9:1 on `surface`,
-    /// and a selected row (`muted` on `surface`) gives 2.6:1. There the
-    /// floor is the measured value. The unread dot is never the only cue:
-    /// an unread sender is also semibold, and a selected row has its fill.
+    /// The marks that are not text hold 3:1 in light and in dark mode.
     #[test]
     fn marks_hold_contrast() {
         for p in [Palette::light(), Palette::dark()] {
-            let floors = if p.dark { [3., 3.] } else { [2.85, 2.6] };
             for surface in [p.panel, p.elevated] {
-                for (fill, floor) in [surface.to_rgb(), over(p.selected, surface)]
-                    .into_iter()
-                    .zip(floors)
-                {
+                for fill in [surface.to_rgb(), over(p.selected, surface)] {
                     let ratio = contrast(p.brand.to_rgb(), fill);
-                    assert!(ratio >= floor, "brand mark is {ratio:.2}:1");
+                    assert!(ratio >= 3., "brand mark is {ratio:.2}:1");
                 }
             }
             let ratio = contrast(over(p.control_border, p.menu), p.menu.to_rgb());

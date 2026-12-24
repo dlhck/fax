@@ -201,37 +201,25 @@ pub fn js_string(s: &str) -> String {
 }
 
 /// The page. It is the same for each editor: the content goes in with
-/// script. The fonts are data URLs, so the page loads no files.
+/// script. The code font is a data URL, so the page loads no files.
 fn page() -> &'static str {
     static PAGE: OnceLock<String> = OnceLock::new();
     PAGE.get_or_init(|| {
-        let fonts: [(&str, &[u8], u16, &str); 5] = [
-            ("Inter", include_bytes!("../assets/fonts/Inter-Regular.ttf"), 400, "normal"),
-            ("Inter", include_bytes!("../assets/fonts/Inter-Italic.ttf"), 400, "italic"),
-            ("Inter", include_bytes!("../assets/fonts/Inter-SemiBold.ttf"), 600, "normal"),
-            ("Inter", include_bytes!("../assets/fonts/Inter-SemiBoldItalic.ttf"), 600, "italic"),
-            ("Geist Mono", include_bytes!("../assets/fonts/GeistMono-Regular.ttf"), 400, "normal"),
-        ];
-        let faces: String = fonts
-            .iter()
-            .map(|(family, bytes, weight, style)| {
-                format!(
-                    "@font-face {{ font-family: '{family}'; font-weight: {weight}; font-style: {style}; \
-                     src: url(data:font/ttf;base64,{}) format('truetype'); }}\n",
-                    base64::engine::general_purpose::STANDARD.encode(bytes)
-                )
-            })
-            .collect();
+        let face = format!(
+            "@font-face {{ font-family: 'Geist Mono'; src: url(data:font/ttf;base64,{}) format('truetype'); }}\n",
+            base64::engine::general_purpose::STANDARD
+                .encode(include_bytes!("../assets/fonts/GeistMono-Regular.ttf"))
+        );
         format!(
             "<!doctype html><html><head><meta charset=\"utf-8\">\
              <meta http-equiv=\"Content-Security-Policy\" content=\"{CSP}\">\
-             <style>{faces}{STYLE}</style></head>\
+             <style>{face}{STYLE}</style></head>\
              <body><div id=\"doc\" contenteditable=\"true\" spellcheck=\"true\"></div></body></html>"
         )
     })
 }
 
-/// The custom properties of the page, from the Vendure tokens in `theme.rs`.
+/// The custom properties of the page, from the colors in `theme.rs`.
 fn properties(kind: Kind, p: Palette, dark: bool) -> String {
     let (padding, placeholder) = match kind {
         Kind::Compose => ("16px 24px 24px", "Write your message. Markdown works."),

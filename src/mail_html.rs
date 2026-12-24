@@ -29,25 +29,25 @@ pub const COLUMN_PADDING: f32 = 32.;
 /// also when it does not scroll, as `mail_row` in `ui.rs` does.
 pub const SCROLLBAR_WIDTH: f32 = 10.;
 
-/// Colors are the Vendure tokens of the panel in `theme.rs`: `--bg` is
+/// Colors are those of the panel in `theme.rs`: `--bg` is
 /// `panel`, `--muted` is `selected`. The test `style_uses_the_palette` keeps
 /// them equal. The sizes of `main` and of the scrollbar are the constants
 /// above, and the text sizes are those of `theme.rs`.
 const STYLE: &str = r#"
-:root { color-scheme: light dark; --bg: #f8fbfd; --text: #131719; --secondary: #3f4345;
-  --tertiary: #626567; --border: rgba(19, 23, 25, 0.0975); --muted: rgba(19, 23, 25, 0.055);
-  --scrollbar: rgba(19, 23, 25, 0.0975); --hover: rgba(19, 23, 25, 0.0275); --destructive: #c3232e; }
+:root { color-scheme: light dark; --bg: #fdfbf7; --text: #121110; --secondary: #413f3c;
+  --tertiary: #65635e; --border: rgba(18, 17, 16, 0.0975); --muted: rgba(18, 17, 16, 0.055);
+  --scrollbar: rgba(18, 17, 16, 0.0975); --hover: rgba(18, 17, 16, 0.0275); --destructive: #be241f; }
 @media (prefers-color-scheme: dark) {
-  :root { --bg: #181c1e; --text: #eef1f3; --secondary: #d2d5d6; --tertiary: #a0a4a6;
-    --border: rgba(255, 255, 255, 0.075); --muted: rgba(238, 241, 243, 0.06);
-    --scrollbar: rgba(255, 255, 255, 0.075); --hover: rgba(238, 241, 243, 0.03); --destructive: #ff6b72; }
+  :root { --bg: #191816; --text: #f2f0eb; --secondary: #d3d1cc; --tertiary: #a5a39d;
+    --border: rgba(255, 255, 255, 0.075); --muted: rgba(242, 240, 235, 0.06);
+    --scrollbar: rgba(255, 255, 255, 0.075); --hover: rgba(242, 240, 235, 0.03); --destructive: #fd736d; }
 }
 html { overflow-y: scroll; }
 ::-webkit-scrollbar { width: 10px; background: transparent; }
 ::-webkit-scrollbar-thumb { border: 2px solid transparent; border-radius: 5px;
   background: var(--scrollbar) padding-box; }
 body { margin: 0; background: var(--bg); color: var(--text);
-  font: 14px/20px "Inter", -apple-system, sans-serif; font-feature-settings: "cv11", "ss01", "ss03";
+  font: 14px/20px -apple-system, sans-serif;
   -webkit-font-smoothing: antialiased; }
 main { max-width: 760px; margin: 0 auto; padding: 0 32px 24px; }
 article { border-top: 1px solid var(--border); padding: 20px 0; }
@@ -87,7 +87,7 @@ header { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; }
    this text `--secondary`, so the box has no corners. With `original`, the
    mail shows its own colors. */
 @media (prefers-color-scheme: dark) {
-  body:not(.original) .html { background: #f3f8fa; color: #171b1c; border-radius: 0; }
+  body:not(.original) .html { background: #fcfbf8; color: #211e18; border-radius: 0; }
 }
 .files { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
 .file { display: flex; align-items: center; height: 32px; max-width: 100%; min-width: 0;
@@ -725,7 +725,7 @@ mod tests {
         }
         let size = |px: gpui_kit::Pixels| f32::from(px);
         assert!(STYLE.contains(&format!(
-            "font: {}px/20px \"Inter\"",
+            "font: {}px/20px -apple-system",
             size(theme::TEXT_SMALL)
         )));
         assert!(STYLE.contains(&format!(

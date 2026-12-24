@@ -795,7 +795,7 @@ impl Fax {
                 div()
                     .flex_1()
                     .text_size(theme::TEXT_MINI)
-                    .font_weight(theme::WEIGHT_MEDIUM)
+                    .font_weight(theme::WEIGHT_SEMIBOLD)
                     .text_color(p.text_tertiary)
                     .child("Smart filters"),
             )
@@ -1073,7 +1073,7 @@ impl Fax {
                 .child(
                     div()
                         .text_size(theme::TEXT_MINI)
-                        .font_weight(theme::WEIGHT_MEDIUM)
+                        .font_weight(theme::WEIGHT_SEMIBOLD)
                         .text_color(p.text_secondary)
                         .child(title),
                 )

@@ -762,7 +762,7 @@ impl Fax {
                         div()
                             .min_w_0()
                             .truncate()
-                            .font_weight(theme::WEIGHT_MEDIUM)
+                            .font_weight(theme::WEIGHT_SEMIBOLD)
                             .when(cancelled, |title| title.line_through().text_color(p.text_secondary))
                             .child(title.clone()),
                     ),
@@ -998,7 +998,7 @@ fn render_agenda(agenda: &Agenda, invite: &Invite, title: &str, span: Span, p: P
             div()
                 .px_2()
                 .pb_1()
-                .font_weight(theme::WEIGHT_MEDIUM)
+                .font_weight(theme::WEIGHT_SEMIBOLD)
                 .child(day.format("%A, %-d %B").to_string()),
         );
     match agenda {

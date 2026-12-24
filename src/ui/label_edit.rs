@@ -509,7 +509,7 @@ impl Fax {
             .pt_5()
             .pb_1()
             .text_size(theme::TEXT_MINI)
-            .font_weight(theme::WEIGHT_MEDIUM)
+            .font_weight(theme::WEIGHT_SEMIBOLD)
             .text_color(p.text_tertiary)
             .child(div().flex_1().child("Labels"))
             .child(with_tip(
@@ -778,7 +778,7 @@ impl Fax {
                     .px(px(16.))
                     .pt(px(14.))
                     .pb(px(if delete { 0. } else { 10. }))
-                    .font_weight(theme::WEIGHT_MEDIUM)
+                    .font_weight(theme::WEIGHT_SEMIBOLD)
                     .child(title),
             )
             .child(body)
