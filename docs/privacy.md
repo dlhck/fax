@@ -7,7 +7,7 @@ Fax sends data to these services only:
 - **Image hosts**: an open mail loads its remote images while **Show images in mails** is on (the default). The images of your Gmail signature load in the editor.
 - **Your browser** opens the links that you click.
 - **GitHub**: the update check, and the download of a release after you click Install. See [Updates](updates.md).
-- **Feedback** goes to GitHub only through your browser. **Open in GitHub** opens a new issue of the public repository `vendurehq/fax` with your text and this system data: the Fax version, the macOS version, the architecture, the appearance (dark or light) and the kind of the open view (such as "inbox" or "search, thread open", never a label name or a query). The dialog shows the exact line before you submit. Nothing is public until you create the issue in GitHub. See [Feedback](#feedback).
+- **Feedback** goes to GitHub only through your browser. **Open in GitHub** opens a new issue of the public repository `dlhck/fax` with your text and this system data: the Fax version, the macOS version, the architecture, the appearance (dark or light) and the kind of the open view (such as "inbox" or "search, thread open", never a label name or a query). The dialog shows the exact line before you submit. Nothing is public until you create the issue in GitHub. See [Feedback](#feedback).
 
 A remote image tells its sender that you opened the mail, and when. The request also gives the image host your IP address, which shows your approximate location, and the user agent of macOS WebKit. Fax sends no referrer and no cookie from an earlier session. Many newsletters use a tracking pixel for this. Turn off **Show images in mails** in the settings (`⌘,`) to stop it. Then the image button of a thread shows the images of that thread only.
 
@@ -57,7 +57,7 @@ When **New mail** is on in the settings (`⌘,`) and you allowed notifications f
 
 ## Feedback
 
-`⌘⇧I` opens a small dialog. Choose Bug, Idea or Other, write the feedback and press `⌘↵` or click **Open in GitHub**. Your browser opens a new issue of `vendurehq/fax` with the form "Feedback" (`.github/ISSUE_TEMPLATE/feedback.yml`). The title is the kind and the first line of the text, at most 80 characters. You create the issue there with your GitHub account, so the issue is public. Fax has no GitHub token and sends nothing itself.
+`⌘⇧I` opens a small dialog. Choose Bug, Idea or Other, write the feedback and press `⌘↵` or click **Open in GitHub**. Your browser opens a new issue of `dlhck/fax` with the form "Feedback" (`.github/ISSUE_TEMPLATE/feedback.yml`). The title is the kind and the first line of the text, at most 80 characters. You create the issue there with your GitHub account, so the issue is public. Fax has no GitHub token and sends nothing itself.
 
 - A link can be only about 4,000 bytes long. When the text is longer, the dialog says so before you submit. Fax then copies the text to the pasteboard, and the issue asks you to paste it.
 - `Esc` closes the dialog. The text stays until you quit Fax. Fax writes no file for it.

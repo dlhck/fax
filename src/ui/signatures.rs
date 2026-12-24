@@ -623,7 +623,7 @@ impl Fax {
                                 .border_b_1()
                                 .border_color(p.border)
                                 .child(icon("signature", p.text_tertiary))
-                                .child(div().font_weight(theme::WEIGHT_MEDIUM).child(title)),
+                                .child(div().font_weight(theme::WEIGHT_SEMIBOLD).child(title)),
                         )
                         .child(body)
                         .child(footer)

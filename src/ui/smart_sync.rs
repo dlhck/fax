@@ -519,7 +519,7 @@ impl Fax {
                     .flex_col()
                     .child(
                         div()
-                            .font_weight(theme::WEIGHT_MEDIUM)
+                            .font_weight(theme::WEIGHT_SEMIBOLD)
                             .child(filter.name.clone()),
                     )
                     .child(div().text_color(p.text_secondary).child(description))

@@ -11,7 +11,7 @@
 ## Build from source
 
 ```sh
-git clone https://github.com/vendurehq/fax.git
+git clone https://github.com/dlhck/fax.git
 cd fax
 cargo run --release
 ```
@@ -103,7 +103,7 @@ FAX_GOOGLE_CLIENT_ID=… FAX_GOOGLE_CLIENT_SECRET=… scripts/build-app
 | --- | --- |
 | `FAX_GOOGLE_CLIENT_ID`, `FAX_GOOGLE_CLIENT_SECRET` | The client of a private build. Set both or neither. |
 | `FAX_UPDATE_PUBLIC_KEY` | The public key of the release key, 64 hex characters. Without it, the app offers no install, only the release page. A malformed key fails the build. See [RELEASING.md](../RELEASING.md). |
-| `FAX_BUNDLE_ID` | The bundle identifier. Default `io.vendure.fax`. |
+| `FAX_BUNDLE_ID` | The bundle identifier. Default `io.github.dlhck.fax`. |
 | `FAX_VERSION` | The version in `Info.plist`. Default: the version in `Cargo.toml`. |
 | `FAX_SIGN_IDENTITY` | A "Developer ID Application" identity in your keychain. Without it, the signature is ad hoc, and Gatekeeper blocks the app on other Macs. |
 | `FAX_NOTARY_PROFILE` | A profile of `xcrun notarytool store-credentials`. With `FAX_SIGN_IDENTITY`, the script notarizes the app and staples the ticket. |

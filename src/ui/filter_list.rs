@@ -153,7 +153,7 @@ impl Fax {
                     .border_b_1()
                     .border_color(p.border)
                     .child(icon("funnel", p.text_tertiary))
-                    .child(div().flex_1().font_weight(theme::WEIGHT_MEDIUM).child("Filters"))
+                    .child(div().flex_1().font_weight(theme::WEIGHT_SEMIBOLD).child("Filters"))
                     .when_some(count, |header, count| {
                         header.child(div().text_color(p.text_tertiary).child(count.to_string()))
                     }),

@@ -83,7 +83,7 @@ The update check reads only the latest release. A user who did not install the r
 This design has no revocation. An app trusts the key of its build until the user installs a build with another key.
 
 - **Lost key** (no backup): you cannot sign an update that the apps in use accept. Make a new key pair, set the secret and the variable, and release. Each user must download that release from the release page and install it by hand. Say so in the release notes.
-- **Stolen key**: a person with the key can sign an archive. To get it onto a Mac, they must also publish it as a release of `vendurehq/fax`, because the app downloads only from `https://github.com/vendurehq/fax/releases/download/`, or break TLS. Do this at once: delete the secret `FAX_UPDATE_PRIVATE_KEY`, check the releases and the people with write access to the repository, make a new key pair, set the secret and the variable, and release. Each user must download that release and install it by hand, because an update that the stolen key signs looks valid to the old apps. Tell the users in the release notes.
+- **Stolen key**: a person with the key can sign an archive. To get it onto a Mac, they must also publish it as a release of `dlhck/fax`, because the app downloads only from `https://github.com/dlhck/fax/releases/download/`, or break TLS. Do this at once: delete the secret `FAX_UPDATE_PRIVATE_KEY`, check the releases and the people with write access to the repository, make a new key pair, set the secret and the variable, and release. Each user must download that release and install it by hand, because an update that the stolen key signs looks valid to the old apps. Tell the users in the release notes.
 
 ## The first real test with two versions
 

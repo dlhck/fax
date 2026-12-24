@@ -43,7 +43,7 @@ pub(super) fn profile(name: &str, me: &str, photo: Option<Arc<Image>>, p: Palett
                 .child(
                     div()
                         .truncate()
-                        .font_weight(theme::WEIGHT_MEDIUM)
+                        .font_weight(theme::WEIGHT_SEMIBOLD)
                         .child(first.to_string()),
                 )
                 .when_some(second, |lines, second| {

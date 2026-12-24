@@ -68,7 +68,7 @@ pub const SCENES: &[Scene] = &[
             Type("Sync & search #2"),
             Press("cmd-enter"),
             Do(&Opened(
-                "https://github.com/vendurehq/fax/issues/new?template=feedback.yml\
+                "https://github.com/dlhck/fax/issues/new?template=feedback.yml\
                  &title=Other%3A%20Sync%20%26%20search%20%232&feedback=Sync%20%26%20search%20%232\
                  &system=Fax%20",
             )),

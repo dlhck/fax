@@ -141,7 +141,7 @@ impl Fax {
         }
     }
 
-    /// A dialog in the style of the Vendure command palette. The web view is hidden while
+    /// A dialog in the style of a command palette. The web view is hidden while
     /// it shows, because GPUI cannot draw above it.
     pub(super) fn render_labels(&self, p: Palette, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
         let picker = self.picker.as_ref()?;

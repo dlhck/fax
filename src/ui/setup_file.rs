@@ -648,7 +648,7 @@ impl Fax {
                     .border_b_1()
                     .border_color(p.border)
                     .child(icon("file-key", p.text_tertiary))
-                    .child(div().font_weight(theme::WEIGHT_MEDIUM).child(title)),
+                    .child(div().font_weight(theme::WEIGHT_SEMIBOLD).child(title)),
             )
             .child(body.p(px(16.)))
             .child(footer);

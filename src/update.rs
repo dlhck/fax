@@ -19,11 +19,11 @@ use serde::Deserialize;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// The latest release that is not a draft and not a pre-release.
-const LATEST: &str = "https://api.github.com/repos/vendurehq/fax/releases/latest";
+const LATEST: &str = "https://api.github.com/repos/dlhck/fax/releases/latest";
 /// The release page of a version. The app opens only links with this prefix.
-const PAGES: &str = "https://github.com/vendurehq/fax/releases/tag/";
+const PAGES: &str = "https://github.com/dlhck/fax/releases/tag/";
 /// The files of a release. The app downloads only from this prefix.
-const DOWNLOADS: &str = "https://github.com/vendurehq/fax/releases/download/";
+const DOWNLOADS: &str = "https://github.com/dlhck/fax/releases/download/";
 pub const ARCHIVE: &str = "Fax.tar.gz";
 pub const SIGNATURE: &str = "Fax.tar.gz.sig";
 /// The maximum size of a download.
@@ -529,7 +529,7 @@ mod tests {
         assert_eq!(text(&app), "old");
 
         let staging = private_dir(&dir).unwrap();
-        fs::write(app.join("Contents/Info.plist"), build::PLIST.replace("io.vendure.fax", "io.example.other")).unwrap();
+        fs::write(app.join("Contents/Info.plist"), build::PLIST.replace("io.github.dlhck.fax", "io.example.other")).unwrap();
         let error = put_in(&app, &staging, &build::app(), "0.2.0").unwrap_err();
         assert!(error.to_string().contains("bundle id"), "{error}");
         assert_eq!(text(&app), "old");
@@ -621,10 +621,10 @@ mod tests {
     fn the_release_page_must_be_the_page_of_its_tag() {
         let running = Version(0, 1, 0);
         for url in [
-            "https://example.com/vendurehq/fax/releases/tag/v0.2.0",
+            "https://example.com/dlhck/fax/releases/tag/v0.2.0",
             "https://github.com/other/fax/releases/tag/v0.2.0",
-            "https://github.com/vendurehq/fax/releases/tag/v0.3.0",
-            "http://github.com/vendurehq/fax/releases/tag/v0.2.0",
+            "https://github.com/dlhck/fax/releases/tag/v0.3.0",
+            "http://github.com/dlhck/fax/releases/tag/v0.2.0",
             "javascript:alert(1)",
         ] {
             let release = Release {
@@ -639,7 +639,7 @@ mod tests {
     fn the_release_json_of_github_parses_without_its_text() {
         let json = r#"{
             "tag_name": "v0.2.0",
-            "html_url": "https://github.com/vendurehq/fax/releases/tag/v0.2.0",
+            "html_url": "https://github.com/dlhck/fax/releases/tag/v0.2.0",
             "draft": false,
             "prerelease": false,
             "body": "<script>alert(1)</script>",

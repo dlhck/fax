@@ -1,10 +1,10 @@
 [package]
 name = "fax-mail"
-version = "0.8.0"
+version = "0.9.0"
 edition = "2024"
 description = "A native Gmail client for macOS"
 license = "Apache-2.0"
-repository = "https://github.com/vendurehq/fax"
+repository = "https://github.com/dlhck/fax"
 
 [dependencies]
 anyhow = "1.0.105"
