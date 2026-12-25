@@ -51,7 +51,6 @@ use std::path::PathBuf;
 
 use gpui_kit::*;
 
-use accounts::Account;
 use ui::scenes::{self, Scene};
 
 /// `--demo <scene> [--light] [--screenshot <file>]` starts the app with
@@ -168,30 +167,22 @@ fn main() {
             .expect("the window opens");
         } else {
             let config = config::load();
-            let refresh_token = config
-                .as_ref()
-                .ok()
-                .and_then(|_| oauth::stored_refresh_token(Account::FIRST));
-            let (window, fax) = gpui_kit::open_window(options, cx, |window, cx| {
+            let (window, accounts) = gpui_kit::open_window(options, cx, |window, cx| {
                 cx.new(|cx| {
-                    let setup = config.is_err();
-                    let mut fax = ui::Fax::new(config, refresh_token, window, cx);
-                    fax.start_updates(cx);
-                    if setup {
-                        fax.open_setup(window, cx);
-                    }
-                    fax
+                    let mut accounts = ui::accounts::Accounts::new(config, window, cx);
+                    accounts.start(window, cx);
+                    accounts
                 })
             })
             .expect("the window opens");
             // A click on a notification for new mail. See `notifications`.
             if let Some(clicks) = notifications::install() {
-                let fax = fax.clone();
+                let accounts = accounts.clone();
                 cx.spawn(async move |cx| {
                     while let Ok(id) = clicks.recv().await {
                         let _ = window.update(cx, |_, window, cx| {
                             cx.activate(true);
-                            fax.update(cx, |fax, cx| fax.open_notified(&id, window, cx))
+                            accounts.update(cx, |accounts, cx| accounts.open_notified(&id, window, cx))
                         });
                     }
                 })
@@ -200,6 +191,7 @@ fn main() {
             cx.spawn(async move |cx| {
                 while let Ok(urls) = opened_urls.recv().await {
                     let _ = window.update(cx, |_, window, cx| {
+                        let fax = accounts.read(cx).active(cx);
                         fax.update(cx, |fax, cx| fax.open_urls(urls, window, cx))
                     });
                 }

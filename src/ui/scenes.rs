@@ -19,6 +19,7 @@ use crate::editor::{self, Editor, EditorEvent, Parts};
 use crate::gmail::Gmail;
 use crate::{demo, markdown, signature};
 
+mod accounts;
 mod appearance;
 mod attachments;
 mod compose;
@@ -56,6 +57,7 @@ mod update;
 
 /// The scenes of each feature file, in the order of `--scenes`.
 const FEATURES: &[&[Scene]] = &[
+    accounts::SCENES,
     appearance::SCENES,
     attachments::SCENES,
     compose::SCENES,

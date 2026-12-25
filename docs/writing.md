@@ -77,7 +77,7 @@ Fax has two kinds of signatures. A Gmail signature is the signature of a send-as
 - **Fax signatures.** Click **New signature** to make one, or **Edit** on its row. The editor is the editor of the composer, so Markdown and pasted formats work. A name can have 100 characters, and two signatures cannot have the same name. `⌘↵` saves and Escape closes. **Delete** asks one time. A default that used the deleted signature is the Gmail signature again.
 - **Images.** A Fax signature can have an image only from pasted HTML with an `https:` link. Fax does not upload images and refuses `data:` images.
 - **Safe HTML.** A Fax signature goes into the editor through the clean step of pasted HTML, as a Gmail signature does. Script in it does not run.
-- **On this Mac only.** Fax keeps the Fax signatures, the defaults and the place below the quote in `~/Library/Application Support/fax/signatures.json`, with mode 0600. Gmail web and the Gmail apps do not show Fax signatures. Sign-out keeps the file. See [Privacy](privacy.md).
+- **On this Mac only.** Fax keeps the Fax signatures, the defaults and the place below the quote in `~/Library/Application Support/fax/signatures.json`, with mode 0600. Gmail web and the Gmail apps do not show Fax signatures. Sign-out keeps the file. Each of [several accounts](setup.md#several-accounts) has its own file, and Fax deletes it when you remove the account. See [Privacy](privacy.md).
 - **Quota.** Signatures make no request to Gmail. The Gmail signatures come with the send-as addresses.
 
 ## Drafts

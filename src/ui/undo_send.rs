@@ -85,6 +85,7 @@ impl Fax {
             return self.set_status(format!("Setting not saved: {error}"), cx);
         }
         self.drafts.undo_send = seconds;
+        cx.emit(super::accounts::Request::Settings);
         cx.notify();
     }
 

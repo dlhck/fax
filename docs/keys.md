@@ -55,6 +55,7 @@
 | `⌘⇧T` | Templates of the message or the reply: `↵` inserts the highlighted template. The last row saves the text as a new template |
 | `⌘R` / `⌘D` | In the template list: rename or delete the highlighted template |
 | `⌘R` | Sync |
+| `⌘1` … `⌘9` | Show the account with this number in the [list of accounts](setup.md#several-accounts). Not while the composer or a dialog is open |
 | `⌘,` | Open or close the settings page (also **Fax › Settings…**). It takes the place of the list and the thread. The keys of the list and the thread do nothing there. The page has these settings: add or remove the Jev key, the Undo Send time, Show images in mails, notifications for new mail and the Dock badge, the state of Instant new mail, Answers to invites (the calendar permission of the sign-in), the size of the local mail and Clear local mail, sign out, remove the Google client, import or export a setup file, the update check |
 | `⌘O` | In the settings or on the setup screen: import a setup file or the client file of Google Cloud |
 | `⌘S` | In the settings: export a setup file |

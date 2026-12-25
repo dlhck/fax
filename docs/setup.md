@@ -46,7 +46,7 @@ For a Workspace account, the administrator of the organization can block the acc
 
 ### For some other accounts
 
-A Personal client permits one account, and an Internal client permits one organization. For other cases, use an **External** client with the publishing status "Testing":
+A Personal client permits one account, and an Internal client permits one organization. For other cases, such as [several accounts](#several-accounts) of your own, use an **External** client with the publishing status "Testing":
 
 1. Do the steps for an organization, but choose **External** in step 3, and add each address that signs in as a test user.
 2. Add the scopes to the consent screen (Google Auth Platform, "Data Access"): `https://www.googleapis.com/auth/gmail.modify`, `https://www.googleapis.com/auth/gmail.settings.basic`, `https://www.googleapis.com/auth/userinfo.profile` for the photo of the account, `https://mail.google.com/` for the IMAP signal of new mail, and `https://www.googleapis.com/auth/calendar.events` for the answers to calendar invites.
@@ -84,6 +84,18 @@ Fax reads the Google client from the first source that has a client ID:
 3. The client of the build, if the build has one.
 
 The client ID and the secret come from the same source. A source with an ID and no secret is an error. Fax keeps the refresh token in the macOS keychain. **Sign out** in the settings removes it.
+
+### Several accounts
+
+Click your name at the top of the sidebar to open the list of accounts. **Add account** opens the sign-in for one more Gmail account. `⌘1` to `⌘9` show an account at once (see [Keys](keys.md)).
+
+- **All accounts run.** Each account syncs, sends its scheduled mail and notifies, also while another account shows. A red dot next to your name says that another account needs you: Google ended its session, or a late scheduled message waits for your answer.
+- **One Google client.** All accounts use the same client. A Personal client permits only the account that made it, so it cannot add a second account. Use an Internal client for accounts of one organization, or an [External client](#for-some-other-accounts) with each address as a test user.
+- **What each account has.** The refresh token, the local mail, the contacts, the Jev answers, the smart filters, the held and scheduled messages and the Fax signatures. The templates, the Jev key and all other settings apply to all accounts.
+- **One address, one account.** Fax refuses an address that is already in the list.
+- **Remove an account.** With more than one account, **Sign out** in the settings removes the account that shows and deletes its data on this Mac, also its Fax signatures. The other accounts stay.
+- **Change the client.** When you remove the client or import another one, Fax signs out all accounts and keeps only the one that shows in the list.
+- **Files.** `~/Library/Application Support/fax/accounts.json` (mode 0600) has the number and the address of each account. The first account has its files in `~/Library/Application Support/fax` and `~/Library/Caches/fax`. Account 2 has them in `accounts/2` below these folders, and its token has the keychain name `google-refresh-token-2`.
 
 In the section **Account** of the settings page (`⌘,`), **Sign out** removes the refresh token, and **Remove** removes the client of `config.json` and its secret in the keychain, signs out and shows the setup screen. Sign out and Remove delete the data of the account: the Jev answers, the contacts, the smart filters, `held.json`, `scheduled.json` and the [local mail](privacy.md#local-mail). They keep the Jev key, `check_for_updates`, `preview_updates`, `undo_send_seconds`, `show_images` and `theme`. A client of the environment variables or of the build cannot be removed there.
 

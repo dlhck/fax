@@ -45,14 +45,10 @@ pub(super) struct Sounds {
 }
 
 impl Sounds {
-    /// The settings of `config.json`, for a new session.
-    pub(super) fn load() -> Self {
-        Self {
-            new_mail: config::sounds_new_mail(),
-            sent: config::sounds_sent(),
-            #[cfg(test)]
-            played: Vec::new(),
-        }
+    /// The settings of `config.json`.
+    pub(super) fn load(&mut self) {
+        self.new_mail = config::sounds_new_mail();
+        self.sent = config::sounds_sent();
     }
 
     fn on(&self, sound: Sound) -> bool {
@@ -120,6 +116,7 @@ impl Fax {
         if on {
             sounds.play(sound);
         }
+        cx.emit(super::accounts::Request::Settings);
         cx.notify();
     }
 

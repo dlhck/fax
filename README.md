@@ -18,7 +18,7 @@ Fax is a keyboard-first Gmail client for macOS. It is written in Rust and draws 
 </p>
 
 > [!NOTE]
-> Fax is in early development. It works with one Gmail account, and you need [your own Google OAuth client](#connect-gmail). Read the [limits](docs/limits.md) before you connect an account.
+> Fax is in early development. You need [your own Google OAuth client](#connect-gmail). Read the [limits](docs/limits.md) before you connect an account.
 
 ## Try it without an account
 
@@ -37,6 +37,7 @@ You need macOS 13 or later, Rust stable and the Xcode Command Line Tools.
 - **Keyboard first.** `j` and `k` move, `e` archives, `x` selects, `z` undoes. See [all keys](docs/keys.md).
 - **Search.** `⌘K` shows mail in memory at once and adds the results of Gmail. Operators such as `from:` and `has:attachment` work.
 - **Works offline.** Archive, star, label and send without a connection. The changes wait on your Mac until it is back.
+- **Several accounts.** Change between your Gmail accounts with `⌘1` to `⌘9`. All of them stay in sync. See [which Google client you need](docs/setup.md#several-accounts).
 - **Markdown composer.** Your Gmail signatures, templates, Undo Send and Send later are in it.
 - **Calendar invites.** Answer an invite next to the agenda of that day.
 - **Optional AI sorting.** With a [Jev](docs/setup.md#jev) key, Fax sorts the 50 newest inbox threads into "Action required" and "Everything else". You can also describe a smart filter in plain words. Without a key, Fax sends no mail to an AI service.

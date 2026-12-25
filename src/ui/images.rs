@@ -38,6 +38,7 @@ impl Fax {
             return self.set_status(format!("Setting not saved: {error}"), cx);
         }
         self.show_images = on;
+        cx.emit(super::accounts::Request::Settings);
         self.images = on;
         self.load_mail(cx);
         cx.notify();
