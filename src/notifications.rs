@@ -22,17 +22,25 @@ use objc2_user_notifications::{
     UNUserNotificationCenter, UNUserNotificationCenterDelegate,
 };
 
+use crate::accounts::Account;
 use crate::focus_guard;
 
 /// The identifier of the notification that counts the threads above the limit.
 pub const MORE: &str = "more";
 
-/// One notification: the identifier is the thread id, or `MORE`.
+/// One notification: the id is the thread id, or `MORE`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Note {
     pub id: String,
     pub title: String,
     pub body: String,
+}
+
+/// A note as macOS gets it: the identifier also names the account.
+struct Posted {
+    identifier: String,
+    address: Option<String>,
+    note: Note,
 }
 
 /// True when the app can call the notification center and the Dock: an app
@@ -61,14 +69,19 @@ pub fn install() -> Option<Receiver<String>> {
     Some(clicks)
 }
 
-/// Show the notes, with the default sound when `sound` is true. The first
+/// Show the notes of `account`, below `address` if there is one, with the
+/// default sound when `sound` is true. The first
 /// time, macOS asks the user for the permission. When the user denies it,
 /// nothing shows and there is no error. The calls can wait for the notification
 /// service, so do not call this on the main thread.
-pub fn post(notes: Vec<Note>, sound: bool) {
+pub fn post(account: Account, address: Option<String>, notes: Vec<Note>, sound: bool) {
     if !available() || notes.is_empty() {
         return;
     }
+    let notes = notes
+        .into_iter()
+        .map(|note| Posted { identifier: account.notification(&note.id), address: address.clone(), note })
+        .collect::<Vec<_>>();
     let notes = Mutex::new(Some(notes));
     let then = RcBlock::new(move |settings: NonNull<UNNotificationSettings>| {
         let Some(notes) = notes.lock().ok().and_then(|mut notes| notes.take()) else {
@@ -86,7 +99,7 @@ pub fn post(notes: Vec<Note>, sound: bool) {
 }
 
 /// Ask for the permission, then show the notes if the user gave it.
-fn ask(notes: Vec<Note>, sound: bool) {
+fn ask(notes: Vec<Posted>, sound: bool) {
     let notes = Mutex::new(Some(notes));
     request_authorization(move |granted| {
         if granted
@@ -106,18 +119,21 @@ fn request_authorization(then: impl Fn(bool) + 'static) {
         );
 }
 
-fn add(notes: Vec<Note>, sound: bool) {
+fn add(notes: Vec<Posted>, sound: bool) {
     let center = UNUserNotificationCenter::currentNotificationCenter();
-    for note in notes {
+    for Posted { identifier, address, note } in notes {
         let content = UNMutableNotificationContent::new();
         content.setTitle(&NSString::from_str(&note.title));
+        if let Some(address) = address {
+            content.setSubtitle(&NSString::from_str(&address));
+        }
         content.setBody(&NSString::from_str(&note.body));
         if sound {
             content.setSound(Some(&UNNotificationSound::defaultSound()));
         }
         // A new notification with the same identifier replaces the old one.
         let request = UNNotificationRequest::requestWithIdentifier_content_trigger(
-            &NSString::from_str(&note.id),
+            &NSString::from_str(&identifier),
             &content,
             None,
         );
@@ -262,7 +278,7 @@ mod tests {
     fn a_test_build_calls_no_notification_center_and_no_dock() {
         assert!(!available());
         // Without the guard, these calls would stop the test process: it has no bundle.
-        post(vec![Note {
+        post(crate::accounts::Account::FIRST, None, vec![Note {
             id: "t1".into(),
             title: "Ann Lee".into(),
             body: "Subject".into(),

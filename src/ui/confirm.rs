@@ -4,7 +4,9 @@
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
+use super::accounts::has_others;
 use super::{Fax, cancel_button, destructive_button};
+use crate::accounts::Directory;
 use crate::theme::{self, Palette};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -59,6 +61,38 @@ pub(super) struct Asked {
     /// The changes and the messages that the action drops, such as "1 change not in
     /// Gmail yet".
     lost: Option<String>,
+    /// With more than one account, the account of the session.
+    account: Option<String>,
+}
+
+impl Asked {
+    fn title(&self) -> SharedString {
+        match (self.question, &self.account) {
+            (Question::SignOut, Some(account)) => format!("Remove {account} from Fax?").into(),
+            (question, _) => question.title().into(),
+        }
+    }
+
+    fn action(&self) -> &'static str {
+        match (self.question, &self.account) {
+            (Question::SignOut, Some(_)) => "Remove account",
+            (question, _) => question.action(),
+        }
+    }
+
+    fn text(&self) -> &'static str {
+        match (self.question, &self.account) {
+            (Question::SignOut, Some(_)) => {
+                "Fax signs out the account and deletes its mail, its smart filters and its Fax \
+                 signatures on this Mac. Your mail stays in Gmail. The other accounts stay in Fax."
+            }
+            (Question::RemoveClient, Some(_)) => {
+                "Fax signs out all accounts and deletes the mail that it keeps on this Mac. \
+                 You need the client ID and its secret to sign in again."
+            }
+            (question, _) => question.text(),
+        }
+    }
 }
 
 impl Fax {
@@ -70,7 +104,15 @@ impl Fax {
             Question::ClearLocalMail => self.gmail.is_none(),
             Question::RemoveJevKey => false,
         };
-        self.asked = Some(Asked { question, lost: drops.then(|| self.waiting_line()).flatten() });
+        let lost = match question {
+            Question::RemoveClient => self.waiting_line_everywhere(cx),
+            _ if drops => self.waiting_line(),
+            _ => None,
+        };
+        let account = has_others(self.account, cx)
+            .then(|| cx.global::<Directory>().get(self.account).map(|entry| entry.title().to_string()))
+            .flatten();
+        self.asked = Some(Asked { question, lost, account });
         self.focus.focus(window, cx);
         cx.notify();
     }
@@ -112,11 +154,10 @@ impl Fax {
 
     pub(super) fn render_question(&self, p: Palette, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
         let asked = self.asked.as_ref()?;
-        let question = asked.question;
         let content = div()
             .id("question")
             .role(Role::AlertDialog)
-            .aria_label(question.title())
+            .aria_label(asked.title())
             .flex()
             .flex_col()
             .w(px(440.))
@@ -130,7 +171,7 @@ impl Fax {
                     .px(px(16.))
                     .pt(px(14.))
                     .font_weight(theme::WEIGHT_SEMIBOLD)
-                    .child(question.title()),
+                    .child(asked.title()),
             )
             .child(
                 div()
@@ -140,7 +181,7 @@ impl Fax {
                     .flex_col()
                     .gap(px(8.))
                     .text_color(p.text_secondary)
-                    .child(question.text())
+                    .child(asked.text())
                     .when_some(asked.lost.clone(), |body, lost| {
                         body.child(div().text_color(p.destructive_text).child(format!("{lost}. Fax drops them.")))
                     }),
@@ -161,7 +202,7 @@ impl Fax {
                             .test_support(),
                     )
                     .child(
-                        destructive_button("question-confirm", question.action(), p)
+                        destructive_button("question-confirm", asked.action(), p)
                             .on_click(cx.listener(|this, _, window, cx| this.answer_question(window, cx)))
                             .test_support(),
                     ),

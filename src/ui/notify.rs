@@ -7,8 +7,10 @@ use std::collections::{HashMap, HashSet};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
+use super::accounts::{Request, has_others};
 use super::sound::{Sound, Sounds};
 use super::{Fax, INBOX, View};
+use crate::accounts::Directory;
 use crate::config;
 use crate::control::{Control as _, check_box};
 use crate::gmail::{SPAM, Thread};
@@ -76,15 +78,12 @@ impl Default for Notify {
 }
 
 impl Notify {
-    /// The settings of `config.json`, for a new session.
-    pub(super) fn load() -> Self {
-        Self {
-            on: config::notifies(),
-            badge: config::shows_badge(),
-            action_only: config::notifies_action_only(),
-            sounds: Sounds::load(),
-            ..Self::default()
-        }
+    /// The settings of `config.json`.
+    pub(super) fn load_settings(&mut self) {
+        self.on = config::notifies();
+        self.badge = config::shows_badge();
+        self.action_only = config::notifies_action_only();
+        self.sounds.load();
     }
 
     /// A sign-out: the next account starts with a first sync again.
@@ -178,7 +177,7 @@ impl Fax {
         known: &HashSet<String>,
         cx: &mut Context<Self>,
     ) {
-        let fresh = fresh(threads, known, self.selected.as_deref());
+        let fresh = fresh(threads, known, self.read_thread(cx));
         let wanted = self.wanted(fresh);
         self.alert(&wanted, cx);
     }
@@ -216,7 +215,7 @@ impl Fax {
         // One sound for each alert: with the sound of Fax, the notifications are silent.
         let chime = self.notify.sounds.new_mail;
         self.play(Sound::NewMail);
-        let inbox_seen = self.poll.active() && self.loaded == INBOX;
+        let inbox_seen = self.poll.active() && self.loaded == INBOX && self.in_front(cx);
         if !self.notify.on || inbox_seen {
             return;
         }
@@ -225,7 +224,10 @@ impl Fax {
         self.notify.sent.extend(notes.iter().cloned());
         // Demo mode shows no notification.
         if self.fixture.is_none() {
-            cx.background_spawn(async move { notifications::post(notes, !chime) })
+            let account = self.account;
+            // With more than one account, the notification names the account.
+            let address = has_others(account, cx).then(|| self.me.clone());
+            cx.background_spawn(async move { notifications::post(account, address, notes, !chime) })
                 .detach();
         }
     }
@@ -256,7 +258,7 @@ impl Fax {
         else {
             return;
         };
-        let still = fresh(std::slice::from_ref(&current), &HashSet::new(), self.selected.as_deref());
+        let still = fresh(std::slice::from_ref(&current), &HashSet::new(), self.read_thread(cx));
         self.alert(&still, cx);
     }
 
@@ -323,8 +325,13 @@ impl Fax {
         self.notify.known = Some(known);
     }
 
+    /// The thread that the user sees now: new mail in it needs no notification.
+    fn read_thread(&self, cx: &App) -> Option<&str> {
+        self.selected.as_deref().filter(|_| self.in_front(cx))
+    }
+
     /// The unread threads of the inbox list that the app has data for.
-    fn inbox_unread(&self) -> usize {
+    pub(super) fn inbox_unread(&self) -> usize {
         let unread = |t: &Thread| t.unread() && t.has_label(INBOX);
         if self.loaded == INBOX {
             return self.threads.iter().filter(|t| unread(t)).count();
@@ -338,18 +345,24 @@ impl Fax {
             .count()
     }
 
-    /// Show the count of unread inbox threads on the Dock icon, when it changed.
-    /// It runs after each change of the app.
-    pub(super) fn update_badge(&mut self) {
-        let count = if self.notify.badge && self.gmail.is_some() {
-            self.inbox_unread()
-        } else {
-            0
+    /// Show the count of unread inbox threads of all accounts on the Dock icon, when it
+    /// changed. It runs after each change of a session, after `report`.
+    pub(super) fn update_badge(&mut self, cx: &mut Context<Self>) {
+        let directory = cx.try_global::<Directory>();
+        let unread = match directory {
+            Some(directory) => directory.entries.iter().map(|entry| entry.live.unread).sum(),
+            None if self.gmail.is_some() => self.inbox_unread(),
+            None => 0,
         };
-        if self.notify.shown == Some(count) {
+        let count = if self.notify.badge { unread } else { 0 };
+        let shown = directory.map_or(self.notify.shown, |directory| directory.badge);
+        if shown == Some(count) {
             return;
         }
         self.notify.shown = Some(count);
+        if cx.has_global::<Directory>() {
+            cx.global_mut::<Directory>().badge = Some(count);
+        }
         if self.fixture.is_none() {
             notifications::set_badge(count);
         }
@@ -395,6 +408,7 @@ impl Fax {
             return self.set_status(format!("Setting not saved: {error}"), cx);
         }
         self.notify.on = on;
+        cx.emit(Request::Settings);
         cx.notify();
     }
 
@@ -405,6 +419,7 @@ impl Fax {
             return self.set_status(format!("Setting not saved: {error}"), cx);
         }
         self.notify.action_only = on;
+        cx.emit(Request::Settings);
         cx.notify();
     }
 
@@ -415,6 +430,7 @@ impl Fax {
             return self.set_status(format!("Setting not saved: {error}"), cx);
         }
         self.notify.badge = on;
+        cx.emit(Request::Settings);
         cx.notify();
     }
 

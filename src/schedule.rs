@@ -22,6 +22,8 @@ use std::path::PathBuf;
 use chrono::{DateTime, Datelike, Duration, NaiveTime, Offset, TimeZone};
 use serde::{Deserialize, Serialize};
 
+use crate::accounts::Account;
+
 /// The longest delay after the send time at which Fax sends without a question.
 pub const LATE: i64 = 15 * 60;
 /// The longest wait between two checks of the time. So a check comes soon after a
@@ -117,13 +119,13 @@ pub struct Schedule {
 }
 
 impl Schedule {
-    /// The record of the user. A test build and a capture get a record without a
+    /// The record of `account`. A test build and a capture get a record without a
     /// path, so that they cannot read, write or delete the file of the user.
-    pub fn load() -> Self {
+    pub fn load(account: Account) -> Self {
         if cfg!(test) || crate::focus_guard::in_capture() {
             return Self::default();
         }
-        Self::load_from(crate::config::dir().join("scheduled.json"))
+        Self::load_from(account.dir().join("scheduled.json"))
     }
 
     /// A file that does not parse, that has an unknown field or a bad value, gives
@@ -711,7 +713,7 @@ mod tests {
 
     #[test]
     fn a_test_build_has_no_file() {
-        let mut schedule = Schedule::load();
+        let mut schedule = Schedule::load(Account::FIRST);
         assert!(schedule.path.is_none());
         schedule.add(entry("r-1", NOW + 60), NOW).unwrap();
         assert_eq!(schedule.entries().len(), 1);

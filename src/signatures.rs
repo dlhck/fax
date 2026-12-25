@@ -17,6 +17,7 @@ use std::path::PathBuf;
 use gpui_kit::Global;
 use serde::{Deserialize, Serialize};
 
+use crate::accounts::Account;
 use crate::gmail::Alias;
 use crate::signature::Signature;
 
@@ -126,13 +127,13 @@ pub struct Signatures {
 impl Global for Signatures {}
 
 impl Signatures {
-    /// The signatures of the user. A test build and a capture get a store without
+    /// The signatures of `account`. A test build and a capture get a store without
     /// a path, so that they cannot read or write the file of the user.
-    pub fn load() -> Self {
+    pub fn load(account: Account) -> Self {
         if cfg!(test) || crate::focus_guard::in_capture() {
             return Self::default();
         }
-        Self::load_from(crate::config::dir().join("signatures.json"))
+        Self::load_from(account.dir().join("signatures.json"))
     }
 
     fn load_from(path: PathBuf) -> Self {
@@ -430,7 +431,7 @@ mod tests {
 
     #[test]
     fn a_test_build_has_no_file() {
-        assert!(Signatures::load().path.is_none());
+        assert!(Signatures::load(Account::FIRST).path.is_none());
     }
 
     #[test]

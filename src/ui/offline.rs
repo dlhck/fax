@@ -18,6 +18,7 @@ use gpui_kit::*;
 
 use super::actions::{in_view, undo_of};
 use super::{Fax, ThreadMeta, bulk, icon};
+use crate::accounts::Account;
 use crate::gmail::{Fetched, Gmail, INBOX, Op, TRASH, Thread, ThreadRef};
 use crate::mail_store::{self, Queued};
 use crate::net;
@@ -119,6 +120,15 @@ fn waiting_text(changes_count: usize, messages_count: usize) -> String {
             super::outbox::messages(messages_count)
         ),
     }
+}
+
+/// The changes and the messages that wait in the file of an account that is signed out.
+pub(super) fn in_files(account: Account) -> (usize, usize) {
+    (mail_store::queued_in_file(account), mail_store::unsent_in_file(account))
+}
+
+fn waiting_line((changes_count, messages_count): (usize, usize)) -> Option<String> {
+    (changes_count + messages_count > 0).then(|| waiting_text(changes_count, messages_count))
 }
 
 /// "1 change" or "3 changes".
@@ -294,25 +304,29 @@ impl Fax {
     }
 
     /// The changes in the queue and the messages in the outbox that a sign-out would drop.
-    fn waiting(&self) -> (usize, usize) {
+    pub(super) fn waiting(&self) -> (usize, usize) {
         if self.gmail.is_some() {
             (self.offline.queue.len(), self.unsent.list.len())
         } else {
-            (mail_store::queued_in_file(), mail_store::unsent_in_file())
+            in_files(self.account)
         }
     }
 
     /// What a sign-out would drop, or `None` when nothing waits.
     pub(super) fn waiting_line(&self) -> Option<String> {
-        let (changes_count, messages_count) = self.waiting();
-        (changes_count + messages_count > 0).then(|| waiting_text(changes_count, messages_count))
+        waiting_line(self.waiting())
+    }
+
+    /// What a change of the Google client would drop.
+    pub(super) fn waiting_line_everywhere(&self, cx: &App) -> Option<String> {
+        waiting_line(self.waiting_everywhere(cx))
     }
 
     /// The warning in the dialog of the import, while the second import can come. `None`
     /// when no warning shows.
-    pub(super) fn drop_warning(&self) -> Option<String> {
+    pub(super) fn drop_warning(&self, cx: &App) -> Option<String> {
         self.offline.warned?;
-        Some(format!("{}. Import again to drop them.", self.waiting_line()?))
+        Some(format!("{}. Import again to drop them.", self.waiting_line_everywhere(cx)?))
     }
 
     /// Give the threads the changes of the queue. A thread that a queued change took out
@@ -396,7 +410,7 @@ impl Fax {
     /// or messages wait, the first import only says so, in the status line and in the
     /// dialog. True when the import can go on.
     pub(super) fn confirm_drop(&mut self, cx: &mut Context<Self>) -> bool {
-        let (changes_count, messages_count) = self.waiting();
+        let (changes_count, messages_count) = self.waiting_everywhere(cx);
         let count = changes_count + messages_count;
         if count == 0 || self.offline.warned == Some(count) {
             self.offline.warned = None;
@@ -1060,11 +1074,11 @@ mod tests {
             import_other(fax, window, cx);
         });
         press(cx, window, "enter");
-        with(cx, window, &fax, |fax, _, _| {
+        with(cx, window, &fax, |fax, _, cx| {
             assert_eq!(fax.status, "1 change not in Gmail yet. Import again to drop them");
             assert_eq!(fax.offline.warned, Some(1));
             assert!(fax.setup_file_is_open(), "the dialog stays");
-            assert_eq!(fax.drop_warning().as_deref(), Some("1 change not in Gmail yet. Import again to drop them."));
+            assert_eq!(fax.drop_warning(cx).as_deref(), Some("1 change not in Gmail yet. Import again to drop them."));
             assert_eq!(queued(fax).len(), 1);
         });
         // The second import goes on. A test build writes no configuration, so it stops

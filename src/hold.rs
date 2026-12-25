@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use crate::accounts::Account;
+
 /// The hold times that the settings offer, in seconds. 0 is off.
 pub const CHOICES: [u64; 5] = [0, 5, 10, 20, 30];
 /// The hold time when `config.json` has no valid value.
@@ -106,13 +108,13 @@ pub struct Records {
 }
 
 impl Records {
-    /// The record of the user. A test build and a capture get a record without a
+    /// The record of `account`. A test build and a capture get a record without a
     /// path, so that they cannot read, write or delete the file of the user.
-    pub fn load() -> Self {
+    pub fn load(account: Account) -> Self {
         if cfg!(test) || crate::focus_guard::in_capture() {
             return Self::default();
         }
-        Self::load_from(crate::config::dir().join("held.json"))
+        Self::load_from(account.dir().join("held.json"))
     }
 
     /// A file that does not parse, that has an unknown field or a bad id, gives no
@@ -258,7 +260,7 @@ mod tests {
 
     #[test]
     fn a_test_build_has_no_file() {
-        let mut records = Records::load();
+        let mut records = Records::load(Account::FIRST);
         assert!(records.path.is_none());
         records.add("r-1", 1);
         assert_eq!(records.take(), vec![Entry { draft: "r-1".into(), at: 1 }]);

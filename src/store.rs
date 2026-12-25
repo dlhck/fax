@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::accounts::Account;
 use crate::jev::Triage;
 use crate::smart::Answer;
 
@@ -26,17 +27,6 @@ pub struct TriageStore {
     path: Option<PathBuf>,
 }
 
-fn path() -> PathBuf {
-    crate::config::dir().join("triage.json")
-}
-
-/// Where versions before this one kept the results. macOS can delete this directory.
-fn old_path() -> PathBuf {
-    dirs::cache_dir()
-        .unwrap_or_default()
-        .join("fax/triage.json")
-}
-
 /// Move a file. A rename fails across file systems, so then copy it and delete it.
 fn move_file(from: &Path, to: &Path) -> std::io::Result<()> {
     if let Some(dir) = to.parent() {
@@ -50,13 +40,14 @@ fn move_file(from: &Path, to: &Path) -> std::io::Result<()> {
 }
 
 impl TriageStore {
-    /// The results of the user. A test build gets a store without a path, so that no
+    /// The results of `account`. Older versions kept them in the cache folder, which
+    /// macOS can delete. A test build gets a store without a path, so that no
     /// test can read, move, write or delete the files of the user.
-    pub fn load() -> Self {
+    pub fn load(account: Account) -> Self {
         if cfg!(test) {
             return Self::default();
         }
-        Self::load_from(path(), &old_path())
+        Self::load_from(account.dir().join("triage.json"), &account.cache_dir().join("triage.json"))
     }
 
     /// Load the results from `path`. When it does not exist and `old` does, the file

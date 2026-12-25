@@ -27,7 +27,7 @@ pub(crate) trait Control: Sized {
     fn small(self) -> Self;
 
     /// The tooltip of a `button` with its key. The key is not in the button.
-    fn key(self, name: &'static str, key: &'static str) -> Self;
+    fn key(self, name: impl Into<SharedString>, key: &'static str) -> Self;
 
     /// As `control`, for a checkbox with this name.
     fn checkbox(self, name: &'static str, checked: bool, p: Palette) -> Self;
@@ -42,7 +42,7 @@ impl Control for Stateful<Div> {
         control_with(self, pressed, p.focus_ring(), p)
     }
 
-    fn key(self, name: &'static str, key: &'static str) -> Self {
+    fn key(self, name: impl Into<SharedString>, key: &'static str) -> Self {
         crate::ui::with_tip(self, name, key)
     }
 

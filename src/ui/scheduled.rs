@@ -94,7 +94,7 @@ impl Fax {
 
     /// Load the record at the start, and check the times.
     pub(super) fn load_schedule(&mut self, cx: &mut Context<Self>) {
-        self.scheduled.schedule = schedule::Schedule::load();
+        self.scheduled.schedule = schedule::Schedule::load(self.account);
         self.check_schedule(cx);
     }
 
