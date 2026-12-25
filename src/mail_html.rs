@@ -47,6 +47,8 @@ header { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; }
   color: var(--tertiary); font-size: 11px; font-weight: 600; line-height: 20px; text-align: center; }
 .name { flex: 0 1 auto; min-width: 0; max-width: 60%; font-weight: 500; overflow: hidden;
   text-overflow: ellipsis; white-space: nowrap; }
+/* The recipients of a draft. Its header has no address after them. */
+.name.all { max-width: none; }
 .email { flex: 1; min-width: 0; color: var(--tertiary); overflow: hidden;
   text-overflow: ellipsis; white-space: nowrap; }
 .date { flex: none; color: var(--tertiary); font-size: 12px; }
@@ -71,7 +73,9 @@ header { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; }
   overflow-wrap: anywhere; }
 /* HTML mail assumes a white page. The containment keeps the mail, also its
    fixed boxes, inside this box. */
-.html { border-radius: 8px; background: #fff; color: #000; color-scheme: light;
+/* The negative margin takes the padding of the card back, so that the text starts
+   where the text of a plain mail starts. */
+.html { margin: 0 -16px; border-radius: 8px; background: #fff; color: #000; color-scheme: light;
   overflow-x: auto; contain: layout paint; position: relative; }
 /* On a dark page, `DARK` in the shadow root puts `DARK_FILTER` of
    `theme.rs` over the mail. The filter makes this background `--bg` and
@@ -496,8 +500,9 @@ fn message(message: &Message, date: &str, page: &Page, open: bool, closable: boo
         );
     }
     let who = format!(
-        "<div class=\"avatar\">{}</div><div class=\"name\">{}</div><div class=\"email\">{}</div>",
+        "<div class=\"avatar\">{}</div><div class=\"name{}\">{}</div><div class=\"email\">{}</div>",
         escape(&initial),
+        if fax_draft { " all" } else { "" },
         escape(if fax_draft { &to } else { name }),
         escape(email),
     );
@@ -617,7 +622,7 @@ mod tests {
         message.label_ids = vec![crate::gmail::drafts::DRAFT.into()];
         let page = document(&draft, false, |_| String::new(), &page());
         assert!(page.contains("<div class=\"avatar\">A</div>"), "{page}");
-        assert!(page.contains("<div class=\"name\">To Lena Fischer &lt;lena@example.com&gt;</div>"));
+        assert!(page.contains("<div class=\"name all\">To Lena Fischer &lt;lena@example.com&gt;</div>"));
         // A thread of drafts only has no row of answers.
         assert!(!page.contains("class=\"end\""), "{page}");
     }
