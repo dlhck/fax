@@ -30,7 +30,7 @@ use gpui_kit::*;
 use super::actions::{kbd, key_hint};
 use super::smart::overlay;
 use super::{Fax, icon, short_date};
-use crate::control::Control as _;
+use crate::control::{Control as _, Look, button, with_icon};
 use crate::drafts::Marker;
 use crate::gmail::Gmail;
 use crate::gmail::drafts::{DraftRef, MARKER, without_marker};
@@ -618,22 +618,16 @@ impl Fax {
                         .child(short_date(unsent.at * 1000)),
                 )
                 .child(
-                    div()
-                        .id(SharedString::from(format!("outbox-edit-{index}")))
-                        .flex()
-                        .flex_none()
-                        .items_center()
-                        .gap_1()
-                        .h_7()
-                        .px_2()
-                        .rounded(theme::RADIUS_6)
-                        .cursor_pointer()
-                        .text_color(p.text_secondary)
-                        .hover(|s| s.bg(p.hover))
-                        .control(p)
-                        .on_click(cx.listener(move |this, _, window, cx| this.edit_unsent(index, window, cx)))
-                        .child(icon("square-pen", p.text_secondary))
-                        .child("Edit"),
+                    button(
+                        SharedString::from(format!("outbox-edit-{index}")),
+                        with_icon("square-pen", "Edit", p),
+                        Look::Ghost,
+                        p,
+                    )
+                    .small()
+                    .on_click(
+                        cx.listener(move |this, _, window, cx| this.edit_unsent(index, window, cx)),
+                    ),
                 )
         });
         let empty = self.unsent.list.is_empty();

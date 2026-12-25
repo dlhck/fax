@@ -1,12 +1,11 @@
 //! The theme of the app: its row on the settings page. macOS sets light or dark.
 //! The colors are in `theme.rs`, and the global `Palette` has the theme that shows.
 
-use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use super::Fax;
 use crate::config;
-use crate::control::Control as _;
+use crate::control::{Control as _, segment, segments};
 use crate::theme::{self, Palette, Scheme};
 
 impl Fax {
@@ -39,26 +38,8 @@ impl Fax {
                 .border_color(p.control_border)
                 .bg(colors.panel)
                 .child(div().size(px(6.)).rounded_full().bg(colors.brand));
-            div()
-                .id(scheme.id())
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap_2()
-                .h_7()
-                .px_3()
-                .rounded(theme::RADIUS_6)
-                .border_1()
+            segment(scheme.id(), scheme == p.scheme(), p)
                 .cursor_pointer()
-                .map(|chip| {
-                    if scheme == p.scheme() {
-                        chip.border_color(p.brand).bg(p.selected).text_color(p.text)
-                    } else {
-                        chip.border_color(p.control_border)
-                            .text_color(p.text_secondary)
-                            .hover(|s| s.bg(p.hover))
-                    }
-                })
                 .control(p)
                 .role(Role::RadioButton)
                 .aria_toggled(if scheme == p.scheme() { Toggled::True } else { Toggled::False })
@@ -69,7 +50,7 @@ impl Fax {
         });
         super::settings::row("palette", "Theme")
             .help("Each theme has light and dark colors. Fax follows the appearance of macOS.")
-            .control(div().flex().gap_2().children(choices))
+            .control(segments(p).children(choices))
             .render(p)
     }
 }

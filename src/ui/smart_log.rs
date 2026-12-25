@@ -6,7 +6,7 @@ use gpui_kit::*;
 
 use super::smart::overlay;
 use super::{Change, Fax, View, icon, short_date};
-use crate::control::Control as _;
+use crate::control::{Control as _, Look, button, with_icon};
 use crate::smart::{Act, undo};
 use crate::smart_log::Entry;
 use crate::theme::{self, Palette};
@@ -131,21 +131,15 @@ impl Fax {
                     .child("Undone")
                     .into_any_element()
             } else {
-                div()
-                    .id(SharedString::from(format!("smart-log-undo-{index}")))
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .h_7()
-                    .px_2()
-                    .rounded(theme::RADIUS_6)
-                    .cursor_pointer()
-                    .hover(|s| s.bg(p.hover))
-                    .control(p)
-                    .on_click(cx.listener(move |this, _, _, cx| this.undo_logged(index, cx)))
-                    .child(icon("undo-2", p.text_secondary))
-                    .child("Undo")
-                    .into_any_element()
+                button(
+                    SharedString::from(format!("smart-log-undo-{index}")),
+                    with_icon("undo-2", "Undo", p),
+                    Look::Ghost,
+                    p,
+                )
+                .small()
+                .on_click(cx.listener(move |this, _, _, cx| this.undo_logged(index, cx)))
+                .into_any_element()
             };
             div()
                 .id(SharedString::from(format!("smart-log-{index}")))

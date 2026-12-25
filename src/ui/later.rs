@@ -8,11 +8,11 @@
 //! empty.
 
 use chrono::{DateTime, Local, TimeZone};
-use gpui_kit::component::input::{Input, InputEvent, InputState, MoveDown, MoveUp};
+use gpui_kit::component::input::{InputEvent, InputState, MoveDown, MoveUp};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
-use crate::control::Control as _;
+use crate::control::{Control as _, input};
 use crate::schedule::{self, Choice};
 use crate::theme::{self, Palette};
 
@@ -191,7 +191,7 @@ pub fn render<T: 'static>(
                 .border_t_1()
                 .border_color(p.border)
                 .child(div().text_color(p.text_secondary).child("Date and time"))
-                .child(Input::new(&picker.input).h(px(28.)).text_size(theme::TEXT_SMALL))
+                .child(input(&picker.input, p))
                 .children(result.map(|(text, color)| {
                     div()
                         .id("later-result")

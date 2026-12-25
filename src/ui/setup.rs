@@ -4,15 +4,15 @@
 //! settings page (`settings.rs`) adds the TypeSafe API key to the keychain, or
 //! removes it.
 
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use super::confirm::Question;
-use super::setup_file::button;
+
 use super::{Fax, icon, primary_button};
 use crate::config::{self, KeySource};
-use crate::control::Control as _;
+use crate::control::{Control as _, input};
 use crate::theme::{self, Palette};
 
 /// A path with `~` for the home folder.
@@ -237,16 +237,25 @@ impl Fax {
                                 .text_color(p.text_secondary)
                                 .child("Or paste the client ID and the client secret."),
                         )
-                        .child(Input::new(&form.id))
+                        .child(input(&form.id, p))
                         .child(
                             div()
                                 .flex()
                                 .items_center()
                                 .gap_2()
-                                .child(div().flex_1().min_w_0().child(Input::new(&form.secret)))
-                                .child(button("setup-save", "Save", None, p.text, p).on_click(
-                                    cx.listener(|this, _, window, cx| this.save_client(window, cx)),
-                                )),
+                                .child(div().flex_1().min_w_0().child(input(&form.secret, p)))
+                                .child(
+                                    super::setup_file::button(
+                                        "setup-save",
+                                        "Save",
+                                        None,
+                                        p.text,
+                                        p,
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _, window, cx| this.save_client(window, cx),
+                                    )),
+                                ),
                         )
                         .child(
                             div()
@@ -363,7 +372,7 @@ impl Fax {
                         .flex()
                         .items_center()
                         .gap_2()
-                        .child(div().flex_1().min_w_0().child(Input::new(&page.jev)))
+                        .child(div().flex_1().min_w_0().child(input(&page.jev, p)))
                         .child(primary_button("jev-save", "Save to keychain", p).on_click(
                             cx.listener(|this, _, window, cx| this.save_jev(window, cx)),
                         )),

@@ -10,13 +10,12 @@
 //! The editor of a Fax signature is the editor of the composer, so a signature has
 //! the same formats, and pasted HTML goes through the same clean step.
 
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
-use super::actions::key_hint;
-use super::{Fax, from, icon, icon_button, primary_button, with_tip};
-use crate::control::Control as _;
+use super::{Fax, cancel_button, from, icon, icon_button, primary_button, with_tip};
+use crate::control::{self, Control as _, Look, check_box, input};
 use crate::editor::{self, Editor, EditorEvent};
 use crate::signature::Signature;
 use crate::signatures::{self, Choice, Item, Signatures, Use};
@@ -291,23 +290,26 @@ impl Fax {
             rows.push(
                 super::settings::row("at-sign", label)
                     .help("The signature that a message from this address gets.")
-                    .below(div().flex().flex_col().gap_1().children(choices))
+                    .below(div().flex().flex_col().gap(px(6.)).children(choices))
                     .render(p)
                     .into_any_element(),
             );
         }
         rows.push(
-            super::settings::row("arrow-down-to-line", "Put the signature below the quote in replies")
-                .help("Also in forwards. Gmail puts it above the quote.")
-                .control(super::setup_file::checkbox(below, p))
-                .render(p)
-                .id("signature-below")
-                .cursor_pointer()
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    let result = cx.default_global::<Signatures>().set_below_quote(!below);
-                    this.signatures_saved(result, cx);
-                }))
-                .into_any_element(),
+            super::settings::row(
+                "arrow-down-to-line",
+                "Put the signature below the quote in replies",
+            )
+            .help("Also in forwards. Gmail puts it above the quote.")
+            .control(check_box(below, p))
+            .render(p)
+            .id("signature-below")
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                let result = cx.default_global::<Signatures>().set_below_quote(!below);
+                this.signatures_saved(result, cx);
+            }))
+            .into_any_element(),
         );
         rows
     }
@@ -318,15 +320,12 @@ impl Fax {
         let signature = Signature::new(item.html.clone());
         let row = super::settings::row("signature", item.name.clone());
         let row = if asked {
-            let cancel = text_button(("signature-cancel", hash(&id)), "Cancel", p.text_secondary, p)
+            let cancel = control::button(("signature-cancel", hash(&id)), "Cancel", Look::Ghost, p)
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.signatures.delete = None;
                     cx.notify();
                 }));
-            let delete = text_button(("signature-delete-confirm", hash(&id)), "Delete", p.destructive_foreground, p)
-                .bg(p.destructive)
-                .hover(|style| style.bg(p.destructive_hover))
-                .control_on(p.destructive_active, p)
+            let delete = control::button(("signature-delete-confirm", hash(&id)), "Delete", Look::Destructive, p)
                 .on_click(cx.listener({
                     let id = id.clone();
                     move |this, _, _, cx| {
@@ -338,11 +337,11 @@ impl Fax {
             row.help("Delete this signature? Fax deletes it from this Mac. A default that uses it is the Gmail signature again.")
                 .control(div().flex().gap_2().child(cancel).child(delete))
         } else {
-            let edit = text_button(("signature-edit", hash(&id)), "Edit", p.text, p).on_click(cx.listener({
+            let edit = control::button(("signature-edit", hash(&id)), "Edit", Look::Outline, p).on_click(cx.listener({
                 let id = id.clone();
                 move |this, _, window, cx| this.open_signature_editor(Some(id.clone()), window, cx)
             }));
-            let delete = text_button(("signature-delete", hash(&id)), "Delete", p.destructive_text, p).on_click(
+            let delete = control::button(("signature-delete", hash(&id)), "Delete", Look::Outline, p).text_color(p.destructive_text).on_click(
                 cx.listener({
                     let id = id.clone();
                     move |this, _, _, cx| {
@@ -351,7 +350,7 @@ impl Fax {
                     }
                 }),
             );
-            row.help("Fax signature").control(div().flex().gap_1().child(edit).child(delete))
+            row.help("Fax signature").control(div().flex().gap_2().child(edit).child(delete))
         };
         row.below(preview(&signature, p)).render(p).id(("signature-fax", hash(&id)))
     }
@@ -372,25 +371,13 @@ impl Fax {
         };
         let id = (if kind == Use::New { "signature-default-new" } else { "signature-default-reply" }, hash(email));
         let target = (email.to_string(), kind);
-        let button = div()
-            .id(id)
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap_1()
-            .h(px(24.))
-            .px(px(6.))
-            .rounded(theme::RADIUS_6)
-            .text_color(p.text_secondary)
-            .cursor_pointer()
-            .hover(|style| style.bg(p.hover).text_color(p.text))
-            .control(p)
+        let button = control::button(id, name, Look::Outline, p)
+            .small()
             .on_click(cx.listener(move |this, _, _, cx| {
                 let list = &mut this.signatures.list;
                 *list = if list.as_ref() == Some(&target) { None } else { Some(target.clone()) };
                 cx.notify();
             }))
-            .child(name)
             .child(icon("chevron-down", p.text_tertiary));
         let line = div()
             .flex()
@@ -549,9 +536,7 @@ impl Fax {
             .gap_3()
             .p(px(16.))
             .child(
-                Input::new(&editor.name)
-                    .h(px(32.))
-                    .text_size(theme::TEXT_REGULAR),
+                input(&editor.name, p),
             )
             .child(
                 div()
@@ -559,7 +544,7 @@ impl Fax {
                     .h(px(220.))
                     .rounded(theme::RADIUS_8)
                     .border_1()
-                    .border_color(p.border)
+                    .border_color(p.field_border)
                     .bg(p.elevated)
                     .overflow_hidden()
                     // The native view is a rectangle. The inset keeps it inside the
@@ -589,27 +574,15 @@ impl Fax {
             .border_color(p.border)
             .child(div().flex_1())
             .child(
-                div()
-                    .id("signature-editor-cancel")
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .h_7()
-                    .px_2()
-                    .rounded(theme::RADIUS_6)
-                    .text_color(p.text_tertiary)
-                    .cursor_pointer()
-                    .hover(|style| style.bg(p.hover).text_color(p.text_secondary))
-                    .control(p)
-                    .on_click(cx.listener(|this, _, window, cx| {
+                cancel_button("signature-editor-cancel", p).on_click(cx.listener(
+                    |this, _, window, cx| {
                         this.close_signature_editor(window, cx);
-                    }))
-                    .child("Cancel")
-                    .child(key_hint("Esc", p.text_tertiary)),
+                    },
+                )),
             )
             .child(
                 primary_button("signature-editor-save", "Save", p)
-                    .child(key_hint("⌘↵", p.primary_text.opacity(0.7)).ml(px(6.)))
+                    .key("Save", "⌘↵")
                     .on_click(cx.listener(|this, _, _, cx| this.save_signature_editor(cx))),
             );
         Some(
@@ -665,22 +638,6 @@ fn preview(signature: &Signature, p: Palette) -> Div {
         .text_size(theme::TEXT_MINI)
         .text_color(p.text_secondary)
         .children(lines.into_iter().map(|line| div().truncate().child(line.to_string())))
-}
-
-fn text_button(id: impl Into<ElementId>, label: &'static str, color: Hsla, p: Palette) -> Stateful<Div> {
-    div()
-        .id(id)
-        .flex()
-        .items_center()
-        .h_7()
-        .px_2()
-        .rounded(theme::RADIUS_6)
-        .text_color(color)
-        .font_weight(theme::WEIGHT_MEDIUM)
-        .cursor_pointer()
-        .hover(|style| style.bg(p.hover))
-        .control(p)
-        .child(label)
 }
 
 /// A number for the element id of an address or a signature.

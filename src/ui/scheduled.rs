@@ -14,12 +14,12 @@ use std::time::Duration;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
-use super::actions::{Reopen, key_hint};
+use super::actions::Reopen;
 use super::later::{self, Picker};
 use super::{Fax, View, drafts, empty_state, icon};
 use crate::autosave::Store;
 use crate::compose::Outgoing;
-use crate::control::Control as _;
+use crate::control::{Control as _, Look, button};
 use crate::gmail::drafts::{DraftRef, without_marker};
 use crate::reply;
 use crate::schedule::{self, Ask, Entry, Refused, Verdict};
@@ -600,22 +600,7 @@ impl Fax {
                 .child(div().min_w_0().child(value))
         };
         let action = |id: &'static str, label: &'static str, key: &'static str| {
-            div()
-                .id(id)
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .h_7()
-                .px_3()
-                .rounded(theme::RADIUS_6)
-                .border_1()
-                .border_color(p.control_border)
-                .font_weight(theme::WEIGHT_MEDIUM)
-                .cursor_pointer()
-                .hover(|style| style.bg(p.hover))
-                .control(p)
-                .child(label)
-                .child(key_hint(key, p.text_tertiary))
+            button(id, label, Look::Outline, p).key(label, key)
         };
         let (open, time, now, cancel) = (draft.clone(), draft.clone(), draft.clone(), draft);
         div()
@@ -683,20 +668,6 @@ impl Fax {
         };
         let (to, subject) = self.subject(&entry.draft);
         let draft = entry.draft.clone();
-        let button = |id: &'static str, label: &'static str, key: &'static str, hint: Hsla| {
-            div()
-                .id(id)
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .h_7()
-                .px_3()
-                .rounded(theme::RADIUS_6)
-                .font_weight(theme::WEIGHT_MEDIUM)
-                .cursor_pointer()
-                .child(label)
-                .child(key_hint(key, hint))
-        };
         let (keep, time, now) = (draft.clone(), draft.clone(), draft);
         let dialog = div()
             .id("scheduled-late")
@@ -734,29 +705,20 @@ impl Fax {
                     .justify_end()
                     .gap_2()
                     .child(
-                        button("late-keep", "Keep as draft", "D", p.text_tertiary)
-                            .text_color(p.text_secondary)
-                            .hover(|style| style.bg(p.hover))
-                            .control(p)
+                        button("late-keep", "Keep as draft", Look::Ghost, p)
+                            .key("Keep as draft", "D")
                             .on_click(cx.listener(move |this, _, _, cx| this.keep_as_draft(keep.clone(), cx))),
                     )
                     .child(
-                        button("late-time", "Change time", "T", p.text_tertiary)
-                            .border_1()
-                            .border_color(p.control_border)
-                            .hover(|style| style.bg(p.hover))
-                            .control(p)
+                        button("late-time", "Change time", Look::Outline, p)
+                            .key("Change time", "T")
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.open_later(Target::Draft(time.clone()), window, cx)
                             })),
                     )
                     .child(
-                        button("late-send", "Send now", "S", p.primary_text.opacity(0.7))
-                            .bg(p.primary)
-                            .text_color(p.primary_text)
-                            .shadow(p.control_shadow())
-                            .hover(|style| style.bg(p.primary_hover))
-                            .control_on(p.primary_active, p)
+                        button("late-send", "Send now", Look::Primary, p)
+                            .key("Send now", "S")
                             .on_click(cx.listener(move |this, _, _, cx| this.send_scheduled_now(now.clone(), cx))),
                     ),
             );

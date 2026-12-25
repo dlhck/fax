@@ -17,7 +17,7 @@ use super::{Fax, View, not_sent, respond};
 use crate::attach::{Attached, Source};
 use crate::autosave::{self, Autosave, Known, Outcome, Shown, Store};
 use crate::compose::{Ask, Composer, Outgoing, Resolution};
-use crate::control::Control as _;
+use crate::control::{Control as _, Look, button};
 use crate::drafts::{self as content, Marker};
 use crate::gmail::drafts::{DRAFT, DraftRef, Opened, open_raw};
 use crate::gmail::{Draft, Gmail, Message, Thread};
@@ -1333,18 +1333,6 @@ impl Fax {
             1 => "Delete this draft permanently?".to_string(),
             n => format!("Delete {n} drafts permanently?"),
         };
-        let button = |id: &'static str, label: &'static str| {
-            div()
-                .id(id)
-                .flex()
-                .items_center()
-                .h(px(26.))
-                .px(px(8.))
-                .rounded(theme::RADIUS_6)
-                .font_weight(theme::WEIGHT_MEDIUM)
-                .cursor_pointer()
-                .child(label)
-        };
         let content = div()
             .id("discard-question")
             .flex()
@@ -1358,18 +1346,13 @@ impl Fax {
             .shadow(p.overlay_shadow())
             .child(text)
             .child(
-                button("discard-cancel", "Cancel")
-                    .text_color(p.text_secondary)
-                    .hover(|style| style.bg(p.hover))
-                    .control(p)
+                button("discard-cancel", "Cancel", Look::Ghost, p)
+                    .small()
                     .on_click(cx.listener(|this, _, _, cx| this.cancel_discard(cx))),
             )
             .child(
-                button("discard-confirm", "Discard")
-                    .bg(p.destructive)
-                    .text_color(p.destructive_foreground)
-                    .hover(|style| style.bg(p.destructive_hover))
-                    .control_on(p.destructive_active, p)
+                button("discard-confirm", "Discard", Look::Destructive, p)
+                    .small()
                     .on_click(cx.listener(|this, _, _, cx| this.confirm_discard(cx))),
             )
             .test_support();

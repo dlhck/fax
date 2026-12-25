@@ -19,7 +19,7 @@ use wry::{NewWindowResponse, WebViewBuilder};
 use crate::compose::{Composer, ComposerEvent, Outgoing, Recipient, Suggest};
 use crate::config::Config;
 use crate::contacts::{self, Contacts};
-use crate::control::{Control, take_press};
+use crate::control::{Control, Look, button, take_press};
 use crate::editor::{self, Editor, EditorEvent, Parts};
 use crate::gmail::{self, Fetched, Gmail, Hold, Label, SPAM, Source, TRASH, Thread, ThreadRef};
 use crate::jev::{self, Category, Triage};
@@ -89,7 +89,6 @@ mod undo_send;
 mod update;
 
 use actions::{Kind, Tip};
-pub(crate) use actions::key_hint;
 
 const SIDEBAR_WIDTH: Pixels = px(244.);
 const LIST_WIDTH: Pixels = px(400.);
@@ -3026,10 +3025,10 @@ fn icon_button_with(id: impl Into<ElementId>, icon: impl IntoElement, p: Palette
         .flex_none()
         .items_center()
         .justify_center()
-        .size_7()
+        .size(theme::CONTROL_SMALL)
         .rounded(theme::RADIUS_6)
         .cursor_pointer()
-        .hover(|style| style.bg(p.hover))
+        .hover(|style| style.bg(p.selected))
         .control(p)
         .child(icon)
 }
@@ -3040,23 +3039,7 @@ pub(crate) fn discard_button(id: &'static str, p: Palette) -> Stateful<Div> {
 }
 
 fn primary_button(id: &'static str, label: &'static str, p: Palette) -> Stateful<Div> {
-    div()
-        .id(id)
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap(px(6.))
-        .h_7()
-        .px_3()
-        .rounded(theme::RADIUS_6)
-        .bg(p.primary)
-        .shadow(p.control_shadow())
-        .text_color(p.primary_text)
-        .font_weight(theme::WEIGHT_SEMIBOLD)
-        .cursor_pointer()
-        .hover(|style| style.bg(p.primary_hover))
-        .control_on(p.primary_active, p)
-        .child(label)
+    button(id, label, Look::Primary, p)
 }
 
 /// A button of a thread action.
@@ -3133,43 +3116,13 @@ pub(crate) fn with_tip(button: Stateful<Div>, text: impl Into<SharedString>, key
 
 /// The button of a dialog that closes it, with its key.
 fn cancel_button(id: &'static str, p: Palette) -> Stateful<Div> {
-    div()
-        .id(id)
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap(px(6.))
-        .h_7()
-        .px_2()
-        .rounded(theme::RADIUS_6)
-        .text_color(p.text_tertiary)
-        .cursor_pointer()
-        .hover(|style| style.bg(p.hover).text_color(p.text_secondary))
-        .control(p)
-        .child("Cancel")
-        .child(key_hint("Esc", p.text_tertiary))
+    button(id, "Cancel", Look::Ghost, p).key("Cancel", "Esc")
 }
 
 /// The button of a dialog that deletes something. Only a question has it: the button that
 /// opens the question has red text.
 fn destructive_button(id: &'static str, label: &'static str, p: Palette) -> Stateful<Div> {
-    div()
-        .id(id)
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap(px(6.))
-        .h_7()
-        .px_3()
-        .rounded(theme::RADIUS_6)
-        .bg(p.destructive)
-        .shadow(p.control_shadow())
-        .text_color(p.destructive_foreground)
-        .font_weight(theme::WEIGHT_MEDIUM)
-        .cursor_pointer()
-        .hover(|style| style.bg(p.destructive_hover))
-        .control_on(p.destructive_active, p)
-        .child(label)
+    button(id, label, Look::Destructive, p)
 }
 
 /// A thin rule between two groups of header buttons.
@@ -3391,22 +3344,12 @@ impl Fax {
         let color = if spec.on { p.yellow } else { p.text_tertiary };
         let element = SharedString::from(format!("{scope}-{}-{id}", spec.icon));
         let (id, kind) = (id.to_string(), spec.kind);
-        let button = div()
-            .id(element)
-            .flex()
-            .flex_none()
-            .items_center()
-            .justify_center()
-            .size_7()
-            .rounded(theme::RADIUS_6)
-            .cursor_pointer()
-            .hover(|style| style.bg(p.hover))
-            .control(p)
-            .child(icon(spec.icon, color))
-            .on_click(cx.listener(move |this, _, window, cx| {
+        let button = icon_button_with(element, icon(spec.icon, color), p).on_click(cx.listener(
+            move |this, _, window, cx| {
                 cx.stop_propagation();
                 this.act(&id, kind.clone(), window, cx);
-            }));
+            },
+        ));
         with_tip(button, spec.tip, spec.key).test_support()
     }
 
@@ -4237,27 +4180,13 @@ impl Fax {
                                             .test_support()
                                     }))
                                     .child(
-                                        div()
-                                            .id("reply-later")
-                                            .flex()
-                                            .flex_none()
-                                            .items_center()
-                                            .h_7()
-                                            .px_2()
-                                            .rounded(theme::RADIUS_6)
-                                            .text_color(p.text_secondary)
-                                            .font_weight(theme::WEIGHT_MEDIUM)
-                                            .cursor_pointer()
-                                            .hover(|style| style.bg(p.hover).text_color(p.text))
-                                            .control(p)
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.open_reply_later(window, cx)
-                                            }))
-                                            .child("Send later"),
+                                        button("reply-later", "Send later", Look::Ghost, p).on_click(cx.listener(
+                                            |this, _, window, cx| this.open_reply_later(window, cx),
+                                        )),
                                     )
                                     .child(
                                         primary_button("send-reply", "Reply", p)
-                                            .child(key_hint("⌘↵", p.primary_text.opacity(0.7)))
+                                            .key("Reply", "⌘↵")
                                             .on_click(cx.listener(|this, _, _, cx| this.send_reply(cx))),
                                     ),
                             ),

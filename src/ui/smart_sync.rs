@@ -8,10 +8,10 @@ use anyhow::Result;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
-use super::actions::{kbd, key_hint};
+use super::actions::kbd;
 use super::smart::overlay;
 use super::{Fax, cancel_button, icon, primary_button};
-use crate::control::Control as _;
+use crate::control::{Control as _, Look, button, toggle};
 use crate::smart_sync::{
     self, Candidate, Change, GmailBox, LABEL, MEMORY_LABEL, Mailbox, MemoryBox, Outcome, Shared,
     SharedActions, Side, SyncState, TurnOff,
@@ -548,53 +548,6 @@ impl Fax {
             .child(body)
     }
 
-    fn choice_chip(
-        &self,
-        id: SharedString,
-        text: &'static str,
-        on: bool,
-        p: Palette,
-    ) -> Stateful<Div> {
-        div()
-            .id(id)
-            .flex()
-            .flex_none()
-            .items_center()
-            .h_7()
-            .px_3()
-            .rounded(theme::RADIUS_6)
-            .border_1()
-            .cursor_pointer()
-            .map(|chip| {
-                if on {
-                    chip.border_color(p.brand).bg(p.selected).text_color(p.text)
-                } else {
-                    chip.border_color(p.control_border)
-                        .text_color(p.text_secondary)
-                        .hover(|s| s.bg(p.hover))
-                }
-            })
-            .control(p)
-            .child(text)
-    }
-
-    fn text_button(&self, id: &'static str, text: &'static str, p: Palette) -> Stateful<Div> {
-        div()
-            .id(id)
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(6.))
-            .h_7()
-            .px_3()
-            .rounded(theme::RADIUS_6)
-            .text_color(p.text_secondary)
-            .cursor_pointer()
-            .hover(|s| s.bg(p.hover))
-            .control(p)
-            .child(text)
-    }
-
     fn render_sync_main(&self, p: Palette, cx: &mut Context<Self>) -> Div {
         let sync = &self.smart.sync;
         let explain = format!(
@@ -618,7 +571,7 @@ impl Fax {
                     .child(div().flex_1())
                     .child(
                         primary_button("smart-sync-on", "Turn on sync", p)
-                            .child(key_hint("↵", p.primary_text.opacity(0.7)))
+                            .key("Turn on sync", "↵")
                             .on_click(cx.listener(|this, _, _, cx| this.turn_on_sync(cx))),
                     ),
             );
@@ -659,15 +612,15 @@ impl Fax {
                 .items_center()
                 .gap_2()
                 .child(
-                    self.text_button("smart-sync-off", "Turn off sync…", p)
-                        .child(key_hint("T", p.text_tertiary))
+                    button("smart-sync-off", "Turn off sync…", Look::Ghost, p)
+                        .key("Turn off sync…", "T")
                         .on_click(cx.listener(|this, _, _, cx| this.ask_turn_off(cx))),
                 )
                 .child(div().flex_1())
                 .when(waiting, |row| {
                     row.child(
                         primary_button("smart-sync-review", "Review", p)
-                            .child(key_hint("↵", p.primary_text.opacity(0.7)))
+                            .key("Review", "↵")
                             .on_click(cx.listener(|this, _, _, cx| this.review_sync(cx))),
                     )
                 }),
@@ -722,8 +675,8 @@ impl Fax {
                             .flex()
                             .gap_2()
                             .child(
-                                self.choice_chip(
-                                    format!("smart-sync-here-{id}").into(),
+                                toggle(
+                                    SharedString::from(format!("smart-sync-here-{id}")),
                                     "Keep this Mac's",
                                     chosen == Some(Side::Here),
                                     p,
@@ -733,8 +686,8 @@ impl Fax {
                                 )),
                             )
                             .child(
-                                self.choice_chip(
-                                    format!("smart-sync-there-{id}").into(),
+                                toggle(
+                                    SharedString::from(format!("smart-sync-there-{id}")),
                                     "Use the other Mac's",
                                     chosen == Some(Side::There),
                                     p,
@@ -783,8 +736,8 @@ impl Fax {
                     .border_t_1()
                     .border_color(p.border)
                     .child(
-                        self.text_button("smart-sync-decline", "Decline", p)
-                            .child(key_hint("D", p.text_tertiary))
+                        button("smart-sync-decline", "Decline", Look::Ghost, p)
+                            .key("Decline", "D")
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.decline_sync(message.clone(), cx)
                             })),
@@ -792,7 +745,7 @@ impl Fax {
                     .child(div().flex_1())
                     .child(
                         primary_button("smart-sync-accept", "Accept", p)
-                            .child(key_hint("↵", p.primary_text.opacity(0.7)))
+                            .key("Accept", "↵")
                             .when(!ready, |button| button.opacity(0.5).cursor_default())
                             .on_click(cx.listener(|this, _, _, cx| this.accept_sync(cx))),
                     ),
@@ -826,10 +779,16 @@ impl Fax {
                 };
                 let text = format!("Sync message of {}, with {count}", when(c.record.time));
                 row(format!("smart-sync-record-{index}").into(), text).child(
-                    self.text_button_owned(format!("smart-sync-open-{index}"), "Review", p)
-                        .on_click(
-                            cx.listener(move |this, _, _, cx| this.review_candidate(c.clone(), cx)),
-                        ),
+                    button(
+                        SharedString::from(format!("smart-sync-open-{index}")),
+                        "Review",
+                        Look::Ghost,
+                        p,
+                    )
+                    .small()
+                    .on_click(
+                        cx.listener(move |this, _, _, cx| this.review_candidate(c.clone(), cx)),
+                    ),
                 )
             });
         let mails = broken.into_iter().enumerate().map(|(index, message)| {
@@ -838,10 +797,16 @@ impl Fax {
                 "A message with the label that is not a sync message of Fax".into(),
             )
             .child(
-                self.text_button_owned(format!("smart-sync-ignore-{index}"), "Ignore", p)
-                    .on_click(
-                        cx.listener(move |this, _, _, cx| this.decline_sync(message.clone(), cx)),
-                    ),
+                button(
+                    SharedString::from(format!("smart-sync-ignore-{index}")),
+                    "Ignore",
+                    Look::Ghost,
+                    p,
+                )
+                .small()
+                .on_click(
+                    cx.listener(move |this, _, _, cx| this.decline_sync(message.clone(), cx)),
+                ),
             )
         });
         div()
@@ -853,23 +818,6 @@ impl Fax {
             ))
             .children(records)
             .children(mails)
-    }
-
-    fn text_button_owned(&self, id: String, text: &'static str, p: Palette) -> Stateful<Div> {
-        div()
-            .id(SharedString::from(id))
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(6.))
-            .h_7()
-            .px_3()
-            .rounded(theme::RADIUS_6)
-            .text_color(p.text_secondary)
-            .cursor_pointer()
-            .hover(|s| s.bg(p.hover))
-            .control(p)
-            .child(text)
     }
 
     fn render_sync_turn_off(
@@ -932,7 +880,7 @@ impl Fax {
                     )
                     .child(
                         primary_button("smart-sync-off-confirm", "Trash and turn off", p)
-                            .child(key_hint("↵", p.primary_text.opacity(0.7)))
+                            .key("Trash and turn off", "↵")
                             .on_click(cx.listener(|this, _, _, cx| this.turn_off_sync(cx))),
                     ),
             )
