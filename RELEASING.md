@@ -48,7 +48,7 @@ Never put the private key in the repository, in an issue, in a chat, in a log or
 
 3. Approve the job of the environment `release` in the Actions tab, if it has a reviewer.
 4. The workflow:
-   - stops when the tag is not `v` and the version in `Cargo.toml`, or when `FAX_UPDATE_PUBLIC_KEY` is not set;
+   - stops when the tag is not `v` and the version in `Cargo.toml`, when the version is not `MAJOR.MINOR.PATCH` or `MAJOR.MINOR.PATCH-preview.N`, or when `FAX_UPDATE_PUBLIC_KEY` is not set;
    - builds `Fax.app` with `scripts/build-app`, the public key and an ad-hoc signature, and without a Google client;
    - stops when the binary contains a Google client ID (`.apps.googleusercontent.com`) or client secret (`GOCSPX-`);
    - makes `Fax.tar.gz` and signs it;
@@ -58,7 +58,14 @@ Never put the private key in the repository, in an issue, in a chat, in a log or
    - creates the GitHub Release with notes that GitHub makes from the pull requests, and the four files.
 5. Open the release page and check the notes and the four files.
 
-A tag with a pre-release part, such as `v0.2.0-rc.1`, makes a pre-release. Its `Cargo.toml` version must be `0.2.0-rc.1`. The app does not offer a pre-release.
+## Make a preview
+
+A preview is a release for the users on the update channel Preview. Its version is the next full version with `-preview.N`, and N starts at 1: `0.10.0-preview.1`, `0.10.0-preview.2`, then `0.10.0`. Do the steps of "Make a release" with this version in `Cargo.toml` and in the tag. The workflow marks the release as a pre-release, so the latest release on GitHub and the channel Stable do not change.
+
+- The workflow stops at another pre-release part, such as `-rc.1`, because the app cannot read it.
+- The first full version with the channels is 0.10.0. An older version never offers a preview: install the first preview from its release page by hand.
+- To withdraw a full release, mark it as a pre-release on GitHub. Then no channel offers it. To withdraw a preview, delete its GitHub Release and keep the tag.
+- The notes of a full release start at the last full release, so they also have the changes of its previews.
 
 ## Rules
 
@@ -76,7 +83,7 @@ Each app has one public key, the key of its build. A new key works only in apps 
 4. Put the new private key into `FAX_UPDATE_PRIVATE_KEY`, and delete the old private key from the password manager.
 5. Release the next version. The new key signs it.
 
-The update check reads only the latest release. A user who did not install the release of step 3 before step 5 sees the release of step 5, and the install fails with "The signature of the update is not valid". That user downloads the new version from the release page and installs it by hand once.
+The update check offers only the newest release of the channel. A user who did not install the release of step 3 before step 5 sees the release of step 5, and the install fails with "The signature of the update is not valid". That user downloads the new version from the release page and installs it by hand once.
 
 ## A lost or stolen key
 

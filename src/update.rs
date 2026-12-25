@@ -1,6 +1,6 @@
 //! Updates. Fax asks the GitHub Releases API of its repository for the
-//! latest release, and offers a release that is newer than the running
-//! version. See `docs/updates.md` and `RELEASING.md`.
+//! newest release of the channel, and offers it when it is newer than the
+//! running version. See `docs/updates.md` and `RELEASING.md`.
 
 pub mod archive;
 pub mod sign;
@@ -20,6 +20,10 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// The latest release that is not a draft and not a pre-release.
 const LATEST: &str = "https://api.github.com/repos/dlhck/fax/releases/latest";
+/// The last releases, with the pre-releases. GitHub gives the new ones first. The
+/// list has more than one entry, because the first one can be a draft or a fix of
+/// an old version.
+const RECENT: &str = "https://api.github.com/repos/dlhck/fax/releases?per_page=20";
 /// The release page of a version. The app opens only links with this prefix.
 const PAGES: &str = "https://github.com/dlhck/fax/releases/tag/";
 /// The files of a release. The app downloads only from this prefix.
@@ -39,13 +43,38 @@ const PUBLIC_KEY: Option<&str> = option_env!("FAX_UPDATE_PUBLIC_KEY");
 /// The automatic check runs at the start and then after this time.
 pub const EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// A semantic version without a pre-release part: `MAJOR.MINOR.PATCH`.
+/// Which releases the check offers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Channel {
+    /// Full releases only.
+    Stable,
+    /// Full releases and previews.
+    Preview,
+}
+
+/// The last part of a version. The order of the variants is the order of the
+/// versions: `1.2.3-preview.4` comes before `1.2.3`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Version(u64, u64, u64);
+enum Stage {
+    Preview(u64),
+    Full,
+}
+
+/// A semantic version: `MAJOR.MINOR.PATCH`, or `MAJOR.MINOR.PATCH-preview.N`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Version(u64, u64, u64, Stage);
+
+/// Digits without a leading zero.
+fn number(text: &str) -> Option<u64> {
+    let digits = !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    let leading_zero = text.len() > 1 && text.starts_with('0');
+    (digits && !leading_zero).then(|| text.parse().ok()).flatten()
+}
 
 impl Version {
-    /// Parse `1.2.3` or `v1.2.3`. Build metadata (`+…`) has no effect on the
-    /// order, so it goes. A pre-release (`-…`) gives `None`.
+    /// Parse `1.2.3` or `v1.2.3`, with or without `-preview.4`. Build metadata
+    /// (`+…`) has no effect on the order, so it goes. Another pre-release part
+    /// gives `None`. The release workflow accepts the same tags.
     pub fn parse(text: &str) -> Option<Self> {
         let text = text.strip_prefix('v').unwrap_or(text);
         let core = match text.split_once('+') {
@@ -53,28 +82,41 @@ impl Version {
             Some(_) => return None,
             None => text,
         };
-        let mut parts = core.split('.').map(|part| {
-            let digits = !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
-            let leading_zero = part.len() > 1 && part.starts_with('0');
-            (digits && !leading_zero).then(|| part.parse::<u64>().ok()).flatten()
-        });
-        let version = Self(parts.next()??, parts.next()??, parts.next()??);
+        let (core, stage) = match core.split_once('-') {
+            Some((core, stage)) => (core, Stage::Preview(number(stage.strip_prefix("preview.")?)?)),
+            None => (core, Stage::Full),
+        };
+        let mut parts = core.split('.').map(number);
+        let version = Self(parts.next()??, parts.next()??, parts.next()??, stage);
         parts.next().is_none().then_some(version)
     }
 
     /// The next minor version. Demo mode offers it.
     pub fn next_minor(self) -> Self {
-        Self(self.0, self.1 + 1, 0)
+        Self(self.0, self.1 + 1, 0, Stage::Full)
+    }
+
+    /// The first preview of this version. Demo mode offers it.
+    pub fn first_preview(self) -> Self {
+        Self(self.0, self.1, self.2, Stage::Preview(1))
+    }
+
+    pub fn is_preview(self) -> bool {
+        self.3 != Stage::Full
     }
 
     pub fn running() -> Self {
-        Self::parse(VERSION).expect("the version in Cargo.toml is MAJOR.MINOR.PATCH")
+        Self::parse(VERSION).expect("the version in Cargo.toml is a version that Fax reads")
     }
 }
 
 impl std::fmt::Display for Version {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}.{}.{}", self.0, self.1, self.2)
+        write!(f, "{}.{}.{}", self.0, self.1, self.2)?;
+        match self.3 {
+            Stage::Preview(number) => write!(f, "-preview.{number}"),
+            Stage::Full => Ok(()),
+        }
     }
 }
 
@@ -110,12 +152,17 @@ pub struct Update {
     pub files: Option<(String, String)>,
 }
 
-/// The update in `release`, if it is newer than `running`.
-pub fn offer(release: Release, running: Version) -> Option<Update> {
-    if release.draft || release.prerelease {
+/// The update in `release`, if `channel` has it and it is newer than `running`.
+pub fn offer(release: Release, channel: Channel, running: Version) -> Option<Update> {
+    let version = Version::parse(&release.tag_name)?;
+    // The mark of GitHub must agree with the tag. So a full release that is marked
+    // as a pre-release later is on no channel.
+    if release.draft || release.prerelease != version.is_preview() {
         return None;
     }
-    let version = Version::parse(&release.tag_name)?;
+    if version.is_preview() && channel == Channel::Stable {
+        return None;
+    }
     // The link opens in the browser, so it must be the page of this tag.
     if release.html_url != format!("{PAGES}{}", release.tag_name) {
         return None;
@@ -136,6 +183,14 @@ pub fn offer(release: Release, running: Version) -> Option<Update> {
         page: release.html_url.clone(),
         files,
     })
+}
+
+/// The newest update in `releases`.
+fn newest(releases: Vec<Release>, channel: Channel, running: Version) -> Option<Update> {
+    releases
+        .into_iter()
+        .filter_map(|release| offer(release, channel, running))
+        .max_by_key(|update| update.version)
 }
 
 /// The check failed in a way that the user must not see: the repository is
@@ -161,14 +216,17 @@ fn user_agent() -> String {
     format!("Fax/{VERSION}")
 }
 
-/// Ask GitHub for the latest release. Blocks. The request has no token, no
+/// Ask GitHub for the newest release of `channel`. Blocks. The request has no token, no
 /// account data and no identifier of the user or the Mac.
-pub fn check() -> Result<Option<Update>> {
+pub fn check(channel: Channel) -> Result<Option<Update>> {
     if !allowed() {
         bail!("This build sends no update request");
     }
     let response = crate::net::agent()
-        .get(LATEST)
+        .get(match channel {
+            Channel::Stable => LATEST,
+            Channel::Preview => RECENT,
+        })
         .header("User-Agent", user_agent())
         .header("Accept", "application/vnd.github+json")
         .header("X-GitHub-Api-Version", "2022-11-28")
@@ -179,8 +237,11 @@ pub fn check() -> Result<Option<Update>> {
     if matches!(&response, Ok(response) if response.status().as_u16() == 404) {
         return Err(Quiet.into());
     }
-    let release: Release = crate::net::json(response)?;
-    Ok(offer(release, Version::running()))
+    let releases = match channel {
+        Channel::Stable => vec![crate::net::json(response)?],
+        Channel::Preview => crate::net::json(response)?,
+    };
+    Ok(newest(releases, channel, Version::running()))
 }
 
 /// The public key of this build, or `None` without a key.
@@ -412,12 +473,17 @@ pub fn relaunch(app: &Path) -> Result<()> {
 mod tests {
     use super::*;
 
+    fn full(major: u64, minor: u64, patch: u64) -> Version {
+        Version(major, minor, patch, Stage::Full)
+    }
+
+    /// The release of the workflow for `tag`.
     fn release(tag: &str) -> Release {
         Release {
             tag_name: tag.into(),
             html_url: format!("{PAGES}{tag}"),
             draft: false,
-            prerelease: false,
+            prerelease: tag.contains('-'),
             assets: [ARCHIVE, SIGNATURE]
                 .iter()
                 .map(|name| Asset {
@@ -450,7 +516,7 @@ mod tests {
 
     #[test]
     fn the_files_of_a_release_must_be_its_own_downloads() {
-        let update = offer(release("v0.3.0"), Version(0, 2, 0)).unwrap();
+        let update = offer(release("v0.3.0"), Channel::Stable, full(0, 2, 0)).unwrap();
         assert_eq!(update.signed_version, "0.3.0");
         let (archive, signature) = update.files.unwrap();
         assert_eq!(archive, format!("{DOWNLOADS}v0.3.0/Fax.tar.gz"));
@@ -458,13 +524,13 @@ mod tests {
 
         let mut other = release("v0.3.0");
         other.assets[0].browser_download_url = "https://example.com/Fax.tar.gz".into();
-        assert_eq!(offer(other, Version(0, 2, 0)).unwrap().files, None);
+        assert_eq!(offer(other, Channel::Stable, full(0, 2, 0)).unwrap().files, None);
         let mut old = release("v0.3.0");
         old.assets[0].browser_download_url = format!("{DOWNLOADS}v0.1.0/Fax.tar.gz");
-        assert_eq!(offer(old, Version(0, 2, 0)).unwrap().files, None);
+        assert_eq!(offer(old, Channel::Stable, full(0, 2, 0)).unwrap().files, None);
         let mut unsigned = release("v0.3.0");
         unsigned.assets.pop();
-        assert_eq!(offer(unsigned, Version(0, 2, 0)).unwrap().files, None);
+        assert_eq!(offer(unsigned, Channel::Stable, full(0, 2, 0)).unwrap().files, None);
     }
 
     #[test]
@@ -477,7 +543,7 @@ mod tests {
 
     #[test]
     fn a_test_build_installs_nothing_and_starts_nothing() {
-        let update = offer(release("v99.0.0"), Version::running()).unwrap();
+        let update = offer(release("v99.0.0"), Channel::Stable, Version::running()).unwrap();
         assert!(install(&update).is_err());
         assert!(relaunch(Path::new("/Applications/Fax.app")).is_err());
     }
@@ -567,18 +633,47 @@ mod tests {
     #[test]
     fn versions_compare_as_numbers() {
         let v = |text| Version::parse(text).unwrap();
-        assert_eq!(v("0.1.0"), Version(0, 1, 0));
-        assert_eq!(v("v1.2.3"), Version(1, 2, 3));
-        assert_eq!(v("1.2.3+build.7"), Version(1, 2, 3));
+        assert_eq!(v("0.1.0"), full(0, 1, 0));
+        assert_eq!(v("v1.2.3"), full(1, 2, 3));
+        assert_eq!(v("1.2.3+build.7"), full(1, 2, 3));
         assert!(v("0.10.0") > v("0.9.9"));
         assert!(v("1.0.0") > v("0.99.99"));
         assert!(v("0.1.1") > v("0.1.0"));
     }
 
     #[test]
-    fn a_pre_release_or_a_bad_version_does_not_parse() {
+    fn a_preview_comes_before_its_full_release() {
+        let order = [
+            "0.9.0",
+            "0.9.1",
+            "0.10.0-preview.1",
+            "0.10.0-preview.2",
+            "0.10.0-preview.10",
+            "0.10.0",
+            "0.10.1-preview.1",
+        ];
+        let versions = order.map(|text| Version::parse(text).unwrap());
+        assert!(versions.is_sorted());
+        assert_eq!(versions.map(|version| version.to_string()), order);
+        assert_eq!(
+            versions.map(Version::is_preview),
+            order.map(|text| text.contains("preview"))
+        );
+        assert_eq!(full(0, 10, 0).first_preview(), versions[2]);
+    }
+
+    #[test]
+    fn another_pre_release_or_a_bad_version_does_not_parse() {
         for text in [
             "1.2.3-beta.1",
+            "1.2.3-rc.1",
+            "1.2.3-preview",
+            "1.2.3-preview.",
+            "1.2.3-preview.01",
+            "1.2.3-preview.x",
+            "1.2.3-preview.1.2",
+            "1.2-preview.1",
+            "1.2.3-",
             "1.2",
             "1.2.3.4",
             "01.2.3",
@@ -598,28 +693,56 @@ mod tests {
 
     #[test]
     fn only_a_newer_full_release_is_offered() {
-        let running = Version(0, 2, 0);
-        let update = offer(release("v0.3.0"), running).unwrap();
-        assert_eq!(update.version, Version(0, 3, 0));
+        let running = full(0, 2, 0);
+        let update = offer(release("v0.3.0"), Channel::Stable, running).unwrap();
+        assert_eq!(update.version, full(0, 3, 0));
         assert_eq!(update.page, format!("{PAGES}v0.3.0"));
-        assert_eq!(offer(release("v0.2.0"), running), None);
-        assert_eq!(offer(release("v0.1.9"), running), None);
-        assert_eq!(offer(release("v0.3.0-rc.1"), running), None);
+        assert_eq!(offer(release("v0.2.0"), Channel::Stable, running), None);
+        assert_eq!(offer(release("v0.1.9"), Channel::Stable, running), None);
+        assert_eq!(offer(release("v0.3.0-rc.1"), Channel::Stable, running), None);
+        assert_eq!(offer(release("v0.3.0-preview.1"), Channel::Stable, running), None);
         let draft = Release {
             draft: true,
             ..release("v0.3.0")
         };
-        assert_eq!(offer(draft, running), None);
+        assert_eq!(offer(draft, Channel::Stable, running), None);
         let pre = Release {
             prerelease: true,
             ..release("v0.3.0")
         };
-        assert_eq!(offer(pre, running), None);
+        assert_eq!(offer(pre, Channel::Stable, running), None);
+    }
+
+    #[test]
+    fn the_preview_channel_offers_the_newest_version_of_both_kinds() {
+        let running = Version::parse("0.3.0-preview.1").unwrap();
+        let on = |channel, tags: &[&str]| {
+            let releases = tags.iter().map(|tag| release(tag)).collect();
+            newest(releases, channel, running).map(|update| update.signed_version)
+        };
+        // GitHub can list a fix of an old version first.
+        let tags = ["v0.2.1", "v0.3.0-preview.3", "v0.3.0-preview.2", "v0.2.0"];
+        assert_eq!(on(Channel::Preview, &tags).as_deref(), Some("0.3.0-preview.3"));
+        // A user who goes back to the stable channel waits for the full release.
+        assert_eq!(on(Channel::Stable, &tags), None);
+        let tags = ["v0.3.0", "v0.3.0-preview.3"];
+        assert_eq!(on(Channel::Preview, &tags).as_deref(), Some("0.3.0"));
+        assert_eq!(on(Channel::Stable, &tags).as_deref(), Some("0.3.0"));
+        assert_eq!(on(Channel::Preview, &["v0.3.0-preview.1", "v0.3.0-rc.9"]), None);
+        assert_eq!(on(Channel::Preview, &[]), None);
+    }
+
+    #[test]
+    fn the_mark_of_github_must_agree_with_the_tag() {
+        for (tag, prerelease) in [("v0.3.0", true), ("v0.3.0-preview.1", false)] {
+            let release = Release { prerelease, ..release(tag) };
+            assert_eq!(offer(release, Channel::Preview, full(0, 2, 0)), None, "{tag}");
+        }
     }
 
     #[test]
     fn the_release_page_must_be_the_page_of_its_tag() {
-        let running = Version(0, 1, 0);
+        let running = full(0, 1, 0);
         for url in [
             "https://example.com/dlhck/fax/releases/tag/v0.2.0",
             "https://github.com/other/fax/releases/tag/v0.2.0",
@@ -631,7 +754,7 @@ mod tests {
                 html_url: url.into(),
                 ..release("v0.2.0")
             };
-            assert_eq!(offer(release, running), None, "{url}");
+            assert_eq!(offer(release, Channel::Stable, running), None, "{url}");
         }
     }
 
@@ -646,13 +769,14 @@ mod tests {
             "assets": [{ "name": "Fax.tar.gz", "browser_download_url": "https://example.com/x" }]
         }"#;
         let release: Release = serde_json::from_str(json).unwrap();
-        assert!(offer(release, Version(0, 1, 0)).is_some());
+        assert!(offer(release, Channel::Stable, full(0, 1, 0)).is_some());
     }
 
     #[test]
     fn a_test_build_sends_no_request_and_names_only_the_app() {
         assert!(!allowed());
-        assert!(check().is_err());
+        assert!(check(Channel::Stable).is_err());
+        assert!(check(Channel::Preview).is_err());
         assert_eq!(user_agent(), format!("Fax/{VERSION}"));
     }
 }

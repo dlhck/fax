@@ -5,8 +5,8 @@
 # key, reads it back with the reader of the app and checks the code signature
 # of the result. Then it makes Fax-<version>.dmg (for the first install) and
 # SHA256SUMS, and creates a GitHub Release with these files and
-# Fax.tar.gz.sig. A tag with a pre-release part (v1.2.0-rc.1) makes a
-# pre-release. The app does not offer a pre-release.
+# Fax.tar.gz.sig. A tag v1.2.0-preview.1 makes a pre-release. The app offers
+# it only on the update channel Preview. Another pre-release part is an error.
 #
 # A release never contains a Google client. Each user adds a client on the
 # setup screen of the app. The workflow gets no Google secret, and it stops
@@ -42,6 +42,12 @@ jobs:
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
           if [ "$GITHUB_REF_NAME" != "v$version" ]; then
               echo "The tag $GITHUB_REF_NAME is not v$version, the version in Cargo.toml." >&2
+              exit 1
+          fi
+          # The app reads only these versions (`Version::parse` in src/update.rs).
+          n='(0|[1-9][0-9]*)'
+          if ! echo "$version" | grep -Eq "^$n\.$n\.$n(-preview\.$n)?\$"; then
+              echo "The version $version is not MAJOR.MINOR.PATCH or MAJOR.MINOR.PATCH-preview.N." >&2
               exit 1
           fi
       - name: Install Rust
@@ -103,8 +109,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          kind=""
-          case $GITHUB_REF_NAME in *-*) kind=--prerelease ;; esac
+          # The notes of a full release start at the last full release, so that
+          # they also have the changes of its previews.
+          case $GITHUB_REF_NAME in
+              *-*) kind=--prerelease ;;
+              *) kind="--notes-start-tag $(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)" ;;
+          esac
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
               --title "Fax ${GITHUB_REF_NAME#v}" --generate-notes $kind \
               dist/Fax.tar.gz dist/Fax.tar.gz.sig "dist/Fax-${GITHUB_REF_NAME#v}.dmg" dist/SHA256SUMS
