@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 use gpui_kit::test::TestWindowExt;
-use gpui_kit::{AppContext as _, SharedString, TestAppContext, WindowAppearance, WindowOptions};
+use gpui_kit::{AppContext as _, SharedString, Task, TestAppContext, WindowAppearance, WindowOptions};
 use super::{Fax, Row};
 use crate::config::Config;
 use crate::gmail::{Fetched, Gmail, Label, Message, Thread, ThreadRef};
@@ -92,13 +92,18 @@ pub(super) fn refs(ids: &[&str]) -> Vec<ThreadRef> {
     ids.iter().map(|id| listed(id, "1")).collect()
 }
 
+/// The result of `gpui_kit::open_window`, which opens the window in a task.
+pub(crate) fn opened<T: 'static>(cx: &TestAppContext, opening: Task<gpui_kit::Result<T>>) -> T {
+    cx.foreground_executor().block_test(opening).unwrap()
+}
+
 /// A window with the threads "a", "b" and "c" in the inbox, signed in to an
 /// account whose requests fail without network. `demo` makes the requests stay local.
 pub(super) fn inbox(
     cx: &mut TestAppContext,
     demo: bool,
 ) -> (gpui_kit::AnyWindowHandle, gpui_kit::Entity<Fax>) {
-    let (window, fax) = cx.update(|cx| {
+    let opening = cx.update(|cx| {
         gpui_kit::init(cx);
         theme::load_fonts(cx);
         theme::apply(Default::default(), WindowAppearance::Dark, cx);
@@ -106,8 +111,8 @@ pub(super) fn inbox(
         gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| {
             cx.new(|cx| Fax::new(configured, None, window, cx))
         })
-        .unwrap()
     });
+    let (window, fax) = opened(cx, opening);
     cx.update_window(window, |_, window, cx| {
         fax.update(cx, |fax, cx| {
             fax.gmail = Some(Arc::new(Gmail::offline()));

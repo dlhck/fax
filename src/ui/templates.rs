@@ -15,7 +15,7 @@ use gpui_kit::*;
 
 use super::actions::kbd;
 use super::{Fax, icon};
-use crate::control::Control as _;
+use crate::control::{self, Control as _, Look};
 use crate::templates::{Template, Templates};
 use crate::theme::{self, Palette};
 
@@ -396,10 +396,7 @@ pub fn render<T: 'static>(
                         .px(px(16.))
                         .pb(px(12.))
                         .child(
-                            text_button("templates-cancel", "Cancel")
-                                .text_color(p.text_secondary)
-                                .hover(|style| style.bg(p.hover).text_color(p.text))
-                                .control(p)
+                            control::button("templates-cancel", "Cancel", Look::Ghost, p)
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     if let Some(picker) = get(this) {
                                         picker.escape(window, cx);
@@ -409,12 +406,7 @@ pub fn render<T: 'static>(
                                 .test_support(),
                         )
                         .child(
-                            text_button("templates-delete", "Delete")
-                                .bg(p.destructive)
-                                .text_color(p.destructive_foreground)
-                                .shadow(p.control_shadow())
-                                .hover(|style| style.bg(p.destructive_hover))
-                                .control_on(p.destructive_active, p)
+                            control::button("templates-delete", "Delete", Look::Destructive, p)
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     if let Some(picker) = get(this) {
                                         picker.enter(window, cx);
@@ -431,19 +423,6 @@ pub fn render<T: 'static>(
 /// The button that opens the picker.
 pub(crate) fn button(id: &'static str, p: Palette) -> Stateful<Div> {
     super::with_tip(super::icon_button(id, "file-text", p), "Templates", "⌘⇧T")
-}
-
-fn text_button(id: &'static str, label: &'static str) -> Stateful<Div> {
-    div()
-        .id(id)
-        .flex()
-        .items_center()
-        .h_7()
-        .px_3()
-        .rounded(theme::RADIUS_6)
-        .font_weight(theme::WEIGHT_MEDIUM)
-        .cursor_pointer()
-        .child(label)
 }
 
 /// The keys of the picker, in one line below it.

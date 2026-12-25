@@ -9,10 +9,9 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use super::accounts::{self, Request};
-use super::actions::key_hint;
 use super::{Fax, icon, icon_button, with_tip};
 use crate::config;
-use crate::control::Control as _;
+use crate::control::{Control as _, Look, button, check_box, segment, segments};
 use crate::theme::{self, Palette};
 use crate::update::{self, Channel, Update, VERSION, Version};
 
@@ -349,46 +348,45 @@ impl Fax {
         if self.updates.dismissed == Some(update.version) {
             return None;
         }
-        let button = |id: &'static str, label: &'static str| {
-            div()
-                .id(id)
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .h(px(26.))
-                .px(px(8.))
-                .rounded(theme::RADIUS_6)
-                .font_weight(theme::WEIGHT_MEDIUM)
-                .cursor_pointer()
-                .child(label)
-        };
-        let ghost = |id, label| button(id, label).hover(|style| style.bg(p.hover)).control(p);
-        let primary = |id, label| {
-            button(id, label)
-                .bg(p.primary)
-                .shadow(p.control_shadow())
-                .text_color(p.primary_text)
-                .hover(|style| style.bg(p.primary_hover))
-                .control_on(p.primary_active, p)
-        };
+        let ghost = |id, label| button(id, label, Look::Ghost, p).small();
+        let primary = |id, label| button(id, label, Look::Primary, p).small();
         let notes = || {
             ghost("update-notes", "Release notes")
                 .on_click(cx.listener(|this, _, _, cx| this.open_release(cx)))
         };
         let (title, line, actions): (String, String, Option<Div>) = match &self.updates.state {
-            State::Available { install: Ok(()), .. } => (
+            State::Available {
+                install: Ok(()), ..
+            } => (
                 format!("Fax {} is available", update.version),
                 format!("You have {VERSION}."),
-                Some(div().flex().items_center().gap_1().ml(px(-8.)).child(notes()).child(
-                    primary("update-install", "Install")
-                        .on_click(cx.listener(|this, _, _, cx| this.install_update(cx)))
-                        .child(key_hint("⌘⇧U", p.primary_text.opacity(0.7))),
-                )),
+                Some(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .ml(px(-10.))
+                        .child(notes())
+                        .child(
+                            primary("update-install", "Install")
+                                .on_click(cx.listener(|this, _, _, cx| this.install_update(cx)))
+                                .key("Install", "⌘⇧U"),
+                        ),
+                ),
             ),
-            State::Available { install: Err(reason), .. } => (
+            State::Available {
+                install: Err(reason),
+                ..
+            } => (
                 format!("Fax {} is available", update.version),
                 reason.to_string(),
-                Some(div().flex().items_center().ml(px(-8.)).child(notes().child(key_hint("⌘⇧U", p.text_tertiary)))),
+                Some(
+                    div()
+                        .flex()
+                        .items_center()
+                        .ml(px(-10.))
+                        .child(notes().key("Release notes", "⌘⇧U")),
+                ),
             ),
             State::Installing(_) => (
                 format!("Installing Fax {}…", update.version),
@@ -398,11 +396,13 @@ impl Fax {
             _ => (
                 format!("Fax {} is installed", update.version),
                 "Restart Fax to use it.".into(),
-                Some(div().flex().items_center().child(
-                    primary("update-restart", "Restart")
-                        .on_click(cx.listener(|this, _, _, cx| this.restart(cx)))
-                        .child(key_hint("⌘⇧U", p.primary_text.opacity(0.7))),
-                )),
+                Some(
+                    div().flex().items_center().child(
+                        primary("update-restart", "Restart")
+                            .on_click(cx.listener(|this, _, _, cx| this.restart(cx)))
+                            .key("Restart", "⌘⇧U"),
+                    ),
+                ),
             ),
         };
         let installing = matches!(self.updates.state, State::Installing(_));
@@ -478,25 +478,9 @@ impl Fax {
             State::Idle => String::new(),
         };
         let row = super::settings::row("circle-arrow-down", format!("Version {VERSION}")).control(
-            div()
-                .id("update-check")
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap(px(6.))
-                .h_7()
-                .px_3()
-                .rounded(theme::RADIUS_6)
-                .border_1()
-                .border_color(p.control_border)
-                .shadow(p.control_shadow())
-                .font_weight(theme::WEIGHT_MEDIUM)
-                .cursor_pointer()
-                .hover(|style| style.bg(p.hover))
-                .control(p)
+            button("update-check", "Check now", Look::Outline, p)
                 .on_click(cx.listener(|this, _, _, cx| this.check_updates(true, cx)))
-                .child("Check now")
-                .child(key_hint("⌘⇧U", p.text_tertiary)),
+                .key("Check now", "⌘⇧U"),
         );
         let row = if state.is_empty() { row } else { row.help(state) };
         row.render(p)
@@ -510,50 +494,24 @@ impl Fax {
         } else {
             "Preview gives you new versions before the full release. They can have more bugs."
         };
-        let segments = [
+        let segments_of = [
             (Channel::Stable, "channel-stable", "Stable"),
             (Channel::Preview, "channel-preview", "Preview"),
         ];
         super::settings::row("git-branch", "Update channel")
             .help(help)
             .control(
-                div()
-                    .flex()
-                    .flex_none()
-                    .h_7()
-                    .rounded(theme::RADIUS_6)
-                    .border_1()
-                    .border_color(p.control_border)
-                    .children(segments.into_iter().enumerate().map(|(index, (channel, id, text))| {
-                        let on = chosen == channel;
-                        div()
-                            .id(id)
-                            .flex()
-                            .items_center()
-                            .h_full()
-                            .px_3()
-                            .map(|segment| {
-                                if index == 0 {
-                                    segment.rounded_l(theme::RADIUS_6)
-                                } else {
-                                    segment
-                                        .rounded_r(theme::RADIUS_6)
-                                        .border_l_1()
-                                        .border_color(p.control_border)
-                                }
-                            })
-                            .when(on, |segment| segment.bg(p.selected))
-                            .text_color(if on { p.text } else { p.text_secondary })
-                            .font_weight(if on { theme::WEIGHT_SEMIBOLD } else { theme::WEIGHT_MEDIUM })
-                            .cursor_pointer()
-                            .when(!on, |segment| segment.hover(|style| style.bg(p.hover).text_color(p.text)))
-                            .control(p)
-                            .role(Role::RadioButton)
-                            .aria_toggled(if on { Toggled::True } else { Toggled::False })
-                            .child(text)
-                            .on_click(cx.listener(move |this, _, _, cx| this.set_channel(channel, cx)))
-                            .test_support()
-                    })),
+                segments(p).children(segments_of.into_iter().map(|(channel, id, text)| {
+                    let on = chosen == channel;
+                    segment(id, on, p)
+                        .cursor_pointer()
+                        .control(p)
+                        .role(Role::RadioButton)
+                        .aria_toggled(if on { Toggled::True } else { Toggled::False })
+                        .child(text)
+                        .on_click(cx.listener(move |this, _, _, cx| this.set_channel(channel, cx)))
+                        .test_support()
+                })),
             )
             .render(p)
     }
@@ -561,30 +519,12 @@ impl Fax {
     /// The row of the automatic check on the settings page.
     pub(super) fn render_auto_check_settings(&self, p: Palette, cx: &mut Context<Self>) -> Stateful<Div> {
         let auto = self.updates.auto;
-        let checkbox = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .justify_center()
-            .size(px(14.))
-            .rounded(px(4.))
-            .border_1()
-            .map(|check| {
-                if auto {
-                    check
-                        .border_color(p.primary)
-                        .bg(p.primary)
-                        .child(icon("check", p.primary_text).size(px(10.)))
-                } else {
-                    check.border_color(p.control_border).bg(p.panel)
-                }
-            });
         super::settings::row("clock", "Check for updates at the start and once a day")
             .help(
                 "The check asks api.github.com for the newest release. GitHub sees \
                  your IP address and the version of Fax.",
             )
-            .control(checkbox)
+            .control(check_box(auto, p))
             .render(p)
             .id("update-auto")
             .checkbox("Check for updates at the start and once a day", auto, p)
@@ -600,6 +540,7 @@ mod tests {
     use gpui_kit::{AppContext, Entity, TestAppContext, WindowAppearance, WindowOptions};
 
     use super::State;
+    use crate::ui::test_support::opened;
     use crate::ui::Fax;
     use crate::ui::scenes::find;
     use crate::update::{Channel, Version};
@@ -610,12 +551,12 @@ mod tests {
             crate::theme::apply(Default::default(), WindowAppearance::Dark, cx);
         });
         let scene = find("inbox").unwrap();
-        let (_, fax) = cx.update(|cx| {
+        let opening = cx.update(|cx| {
             gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
                 cx.new(|cx| Fax::demo(scene, None, window, cx))
             })
-            .unwrap()
         });
+        let (_, fax) = opened(cx, opening);
         fax
     }
 

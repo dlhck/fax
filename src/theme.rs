@@ -42,7 +42,12 @@ pub const LINE_RELATIVE: f32 = 20. / 14.;
 /// Line height of `TEXT_REGULAR` body text.
 pub const LINE_REGULAR: Pixels = px(21.);
 
-/// Rows, small buttons, tooltips.
+/// The height of a button and of a text field.
+pub const CONTROL_HEIGHT: Pixels = px(32.);
+/// The height of a button in a row, a notice or a toolbar, and of an icon button.
+pub const CONTROL_SMALL: Pixels = px(28.);
+
+/// Rows, icon buttons, tooltips.
 pub const RADIUS_6: Pixels = px(6.);
 /// Buttons, fields.
 pub const RADIUS_8: Pixels = px(8.);
@@ -198,8 +203,10 @@ pub struct Palette {
     pub accent: Hsla,
     /// Inline code.
     pub code: Hsla,
-    /// The fill of a text field, such as the search field.
+    /// The fill of a text field and of an outline button.
     pub field: Hsla,
+    /// The edge of a text field and of an outline button.
+    pub field_border: Hsla,
     /// The active item of the sidebar.
     pub sidebar_active: Hsla,
     /// Dividers and the edge of fields.
@@ -414,7 +421,8 @@ impl Palette {
             selected: alpha(t.text, 0.06),
             accent: alpha(t.text, 0.095),
             code: alpha(t.text, 0.07),
-            field: alpha(t.text, 0.06),
+            field: alpha(t.text, 0.045),
+            field_border: alpha(WHITE, 0.11),
             sidebar_active: solid(t.sidebar_active),
             border: alpha(WHITE, 0.075),
             border_strong: alpha(WHITE, 0.13),
@@ -461,7 +469,8 @@ impl Palette {
             selected: alpha(t.text, 0.055),
             accent: alpha(t.text, 0.085),
             code: alpha(t.text, 0.07),
-            field: alpha(t.text, 0.03),
+            field: solid(t.elevated),
+            field_border: alpha(t.text, 0.12),
             sidebar_active: solid(t.sidebar_active),
             border: alpha(t.text, 0.0975),
             border_strong: alpha(t.text, 0.18),
@@ -513,6 +522,18 @@ impl Palette {
             blur_radius: px(0.),
             spread_radius: px(2.),
             inset: true,
+        }]
+    }
+
+    /// The ring of a control with an opaque fill. It is around the control, because the
+    /// fill can have the color of the ring.
+    pub fn outer_focus_ring(&self) -> Vec<BoxShadow> {
+        vec![BoxShadow {
+            color: self.brand.opacity(0.5),
+            offset: point(px(0.), px(0.)),
+            blur_radius: px(0.),
+            spread_radius: px(3.),
+            inset: false,
         }]
     }
 
@@ -662,7 +683,7 @@ pub fn apply(scheme: Scheme, appearance: WindowAppearance, cx: &mut App) {
         theme.font_family = FONT.into();
         theme.mono_font_family = MONO.into();
         theme.font_size = REM;
-        theme.radius = RADIUS_6;
+        theme.radius = RADIUS_8;
         theme.radius_lg = RADIUS_8;
 
         let colors = &mut theme.colors;
@@ -671,7 +692,7 @@ pub fn apply(scheme: Scheme, appearance: WindowAppearance, cx: &mut App) {
         colors.muted = p.selected;
         colors.muted_foreground = p.text_tertiary;
         colors.border = p.border;
-        colors.input = p.border;
+        colors.input = p.field_border;
         colors.ring = p.brand;
         colors.caret = p.text;
         colors.selection = p.brand.opacity(0.36);

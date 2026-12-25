@@ -4,15 +4,15 @@
 //! settings page (`settings.rs`) adds the TypeSafe API key to the keychain, or
 //! removes it.
 
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use super::confirm::Question;
-use super::setup_file::button;
+
 use super::{Fax, icon, primary_button};
 use crate::config::{self, KeySource};
-use crate::control::Control as _;
+use crate::control::{Control as _, input};
 use crate::theme::{self, Palette};
 
 /// A path with `~` for the home folder.
@@ -238,16 +238,25 @@ impl Fax {
                                 .text_color(p.text_secondary)
                                 .child("Or paste the client ID and the client secret."),
                         )
-                        .child(Input::new(&form.id))
+                        .child(input(&form.id, p))
                         .child(
                             div()
                                 .flex()
                                 .items_center()
                                 .gap_2()
-                                .child(div().flex_1().min_w_0().child(Input::new(&form.secret)))
-                                .child(button("setup-save", "Save", None, p.text, p).on_click(
-                                    cx.listener(|this, _, window, cx| this.save_client(window, cx)),
-                                )),
+                                .child(div().flex_1().min_w_0().child(input(&form.secret, p)))
+                                .child(
+                                    super::setup_file::button(
+                                        "setup-save",
+                                        "Save",
+                                        None,
+                                        p.text,
+                                        p,
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _, window, cx| this.save_client(window, cx),
+                                    )),
+                                ),
                         )
                         .child(
                             div()
@@ -366,7 +375,7 @@ impl Fax {
                         .flex()
                         .items_center()
                         .gap_2()
-                        .child(div().flex_1().min_w_0().child(Input::new(&page.jev)))
+                        .child(div().flex_1().min_w_0().child(input(&page.jev, p)))
                         .child(primary_button("jev-save", "Save to keychain", p).on_click(
                             cx.listener(|this, _, window, cx| this.save_jev(window, cx)),
                         )),
@@ -398,7 +407,7 @@ mod tests {
     use gpui_kit::{AppContext as _, TestAppContext, WindowAppearance, WindowOptions};
     use crate::ui::Fax;
     use crate::theme;
-    use crate::ui::test_support::{inbox, press};
+    use crate::ui::test_support::{inbox, opened, press};
 
     #[test]
     fn the_steps_name_the_client_type_and_open_the_pages_of_google_cloud() {
@@ -464,7 +473,7 @@ mod tests {
 
     #[gpui_kit::test]
     fn the_setup_screen_saves_no_file_in_a_test_build(cx: &mut TestAppContext) {
-        let (window, fax) = cx.update(|cx| {
+        let opening = cx.update(|cx| {
             gpui_kit::init(cx);
             theme::load_fonts(cx);
             theme::apply(Default::default(), WindowAppearance::Dark, cx);
@@ -475,8 +484,8 @@ mod tests {
                     fax
                 })
             })
-            .unwrap()
         });
+        let (window, fax) = opened(cx, opening);
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             fax.update(cx, |fax, cx| fax.focus_client_id(window, cx));

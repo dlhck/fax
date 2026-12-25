@@ -5,17 +5,18 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::input::{InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
-use super::actions::key_hint;
 use super::label_edit::{Apply, check_name};
 use super::{
-    cancel_button,
-    Change, Fax, View, dot, icon, icon_button, label_color, pill, primary_button, with_tip,
+    Change, Fax, View, cancel_button, dot, icon, icon_button, label_color, pill, primary_button,
+    with_tip,
 };
-use crate::control::Control as _;
+use crate::control::{
+    Control as _, Look, button, field_look, input, segment, segments, toggle, with_icon,
+};
 use crate::gmail::{self, Gmail, Thread};
 use crate::smart::{
     Act, Actions, Answer, Example, ExampleText, MATCH, Mode, SmartFilter, SmartStore, Texts,
@@ -1083,57 +1084,17 @@ impl Fax {
                 )
                 .child(content)
         };
-        // The text area has a padding of its own, so its box has none on the sides.
-        let boxed = |content: AnyElement, side: Pixels| {
-            div()
-                .px(side)
-                .py_1()
-                .rounded(theme::RADIUS_8)
-                .border_1()
-                .border_color(p.control_border)
-                .bg(p.field)
-                .child(content)
-                .into_any_element()
-        };
-        let choice = |id: SharedString, text: SharedString, on: bool, color: Option<Hsla>| {
-            div()
-                .id(id)
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap(px(6.))
-                .h_7()
-                .px_3()
-                .rounded(theme::RADIUS_6)
-                .border_1()
-                .cursor_pointer()
-                .map(|chip| {
-                    if on {
-                        chip.border_color(p.brand)
-                            .bg(p.selected)
-                            .text_color(p.text)
-                    } else {
-                        chip.border_color(p.control_border)
-                            .text_color(p.text_secondary)
-                            .hover(|s| s.bg(p.hover))
-                    }
-                })
-                .control(p)
-                .children(color.map(dot))
-                .child(text)
-        };
         let modes = [
             (Mode::Preview, "Preview"),
             (Mode::On, "On"),
             (Mode::Off, "Off"),
         ]
         .map(|(mode, text)| {
-            choice(
-                format!("smart-mode-{text}").into(),
-                text.into(),
-                editor.mode == mode,
-                None,
-            )
+            let on = editor.mode == mode;
+            segment(SharedString::from(format!("smart-mode-{text}")), on, p)
+                .cursor_pointer()
+                .control(p)
+                .child(text)
             .on_click(cx.listener(move |this, _, _, cx| {
                 if let Some(editor) = &mut this.smart.editor {
                     editor.mode = mode;
@@ -1146,12 +1107,23 @@ impl Fax {
             .map(|label| {
                 let id = label.map(|l| l.id.clone());
                 let on = editor.label == id;
-                choice(
-                    format!("smart-label-{}", id.as_deref().unwrap_or("none")).into(),
-                    label.map_or("No label".into(), |l| l.name.clone().into()),
-                    on,
-                    label.map(|l| label_color(l, p)),
-                )
+                let id_text = format!("smart-label-{}", id.as_deref().unwrap_or("none"));
+                match label {
+                    Some(l) => {
+                        let label = div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(dot(label_color(l, p)));
+                        toggle(
+                            SharedString::from(id_text),
+                            label.child(l.name.clone()),
+                            on,
+                            p,
+                        )
+                    }
+                    None => toggle(SharedString::from(id_text), "No label", on, p),
+                }
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if let Some(editor) = &mut this.smart.editor {
                         editor.label = id.clone();
@@ -1160,12 +1132,7 @@ impl Fax {
                 }))
             });
         let new_label = self.new_label_name(cx).map(|name| {
-            choice(
-                "smart-label-new".into(),
-                format!("New label “{name}”").into(),
-                false,
-                None,
-            )
+            toggle("smart-label-new", format!("New label “{name}”"), false, p)
             .child(icon("plus", p.text_tertiary))
             .on_click(cx.listener(|this, _, window, cx| this.new_filter_label(window, cx)))
         });
@@ -1180,7 +1147,7 @@ impl Fax {
             ("mark-read", "Mark as read", editor.mark_read, |e| &mut e.mark_read),
         ];
         let hides = flags.map(|(id, text, on, flag)| {
-            choice(format!("smart-{id}").into(), text.into(), on, None).on_click(cx.listener(
+            toggle(SharedString::from(format!("smart-{id}")), text, on, p).on_click(cx.listener(
                 move |this, _, _, cx| {
                     if let Some(editor) = &mut this.smart.editor {
                         let value = flag(editor);
@@ -1249,22 +1216,15 @@ impl Fax {
             "New smart filter"
         };
         let delete = editor.id.map(|_| {
-            div()
-                .id("smart-delete")
-                .flex()
-                .items_center()
-                .h_7()
-                .px_3()
-                .rounded(theme::RADIUS_6)
-                .cursor_pointer()
+            let label = if editor.confirm_delete {
+                "Click again to delete"
+            } else {
+                "Delete filter"
+            };
+            button("smart-delete", label, Look::Ghost, p)
+                // The text lines up with the fields above.
+                .ml(px(-12.))
                 .text_color(p.destructive_text)
-                .hover(|s| s.bg(p.hover))
-                .control(p)
-                .child(if editor.confirm_delete {
-                    "Click again to delete"
-                } else {
-                    "Delete filter"
-                })
                 .on_click(cx.listener(|this, _, window, cx| this.delete_filter(window, cx)))
         });
         let save = primary_button("smart-save", "Save", p)
@@ -1282,30 +1242,17 @@ impl Fax {
             .shadow(p.overlay_shadow())
             .on_click(|_, _, cx| cx.stop_propagation())
             .child(div().font_weight(theme::WEIGHT_SEMIBOLD).child(title))
-            .child(field(
-                "Name",
-                boxed(
-                    Input::new(&editor.name)
-                        .appearance(false)
-                        .px_0()
-                        .text_size(theme::TEXT_SMALL)
-                        .into_any_element(),
-                    px(8.),
-                ),
-            ))
+            .child(field("Name", input(&editor.name, p).into_any_element()))
             .child(field(
                 "What mail is it? Jev reads this.",
                 div()
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .child(boxed(
-                        Textarea::new(&editor.description)
-                            .appearance(false)
-                            .text_size(theme::TEXT_SMALL)
-                            .into_any_element(),
-                        px(0.),
-                    ))
+                    .child(
+                        field_look(Textarea::new(&editor.description), p)
+                            .text_size(theme::TEXT_SMALL),
+                    )
                     .child(
                         div()
                             .flex()
@@ -1319,24 +1266,17 @@ impl Fax {
                                     .child("Fax can suggest a description from the examples."),
                             )
                             .child(
-                                div()
-                                    .id("smart-suggest")
-                                    .flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .h_6()
-                                    .px_2()
-                                    .rounded(theme::RADIUS_6)
-                                    .text_color(p.text_secondary)
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(p.hover))
-                                    .control(p)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.suggest_description(window, cx)
-                                    }))
-                                    .child(icon("sparkles", p.text_tertiary))
-                                    .child("Suggest")
-                                    .child(key_hint("⌘⇧E", p.text_tertiary)),
+                                button(
+                                    "smart-suggest",
+                                    with_icon("sparkles", "Suggest", p),
+                                    Look::Ghost,
+                                    p,
+                                )
+                                .small()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.suggest_description(window, cx)
+                                }))
+                                .key("Suggest", "⌘⇧E"),
                             ),
                     )
                     .into_any_element(),
@@ -1358,7 +1298,10 @@ impl Fax {
             ))
             .child(field(
                 "Mode",
-                div().flex().gap_2().children(modes).into_any_element(),
+                div()
+                    .flex()
+                    .child(segments(p).children(modes))
+                    .into_any_element(),
             ))
             .child(field(
                 "When on, add a Gmail label. Gmail web and your phone see it.",
@@ -1407,7 +1350,7 @@ impl Fax {
                             this.close_editor(window, cx);
                         })),
                     )
-                    .child(save.child(key_hint("⌘↵", p.primary_text.opacity(0.7)))),
+                    .child(save.key("Save", "⌘↵")),
             );
         Some(
             overlay("smart-editor-overlay", p, cx, |this, window, cx| {
@@ -1469,26 +1412,16 @@ impl Fax {
                         )),
                 )
                 .child(
-                    div()
-                        .id("smart-gmail-filter")
-                        .flex()
-                        .flex_none()
-                        .items_center()
-                        .h_7()
-                        .px_3()
-                        .rounded(theme::RADIUS_6)
-                        .border_1()
-                        .border_color(p.control_border)
-                        .text_color(p.text_secondary)
-                        .cursor_pointer()
-                        .hover(|s| s.bg(p.hover))
-                        .control(p)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.create_gmail_filter(window, cx)
-                        }))
-                        .gap(px(6.))
-                        .child("Create Gmail filter")
-                        .child(key_hint("⌘⇧G", p.text_tertiary)),
+                    button(
+                        "smart-gmail-filter",
+                        "Create Gmail filter",
+                        Look::Outline,
+                        p,
+                    )
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.create_gmail_filter(window, cx)),
+                    )
+                    .key("Create Gmail filter", "⌘⇧G"),
                 )
                 .into_any_element(),
         )

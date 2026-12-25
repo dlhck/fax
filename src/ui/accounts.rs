@@ -676,7 +676,7 @@ mod tests {
     use crate::theme;
     use crate::ui::Fax;
     use crate::ui::confirm::Question;
-    use crate::ui::test_support::{fetched, listed, press};
+    use crate::ui::test_support::{fetched, listed, opened, press};
 
     const ONE: Account = Account::numbered(1);
     const TWO: Account = Account::numbered(2);
@@ -686,15 +686,15 @@ mod tests {
     /// n unread threads.
     fn start(cx: &mut TestAppContext, count: u32) -> (AnyWindowHandle, Entity<Accounts>) {
         let entries = (1..=count).map(|n| Entry::new(Account::numbered(n), &address(n))).collect();
-        let (window, accounts) = cx.update(|cx| {
+        let opening = cx.update(|cx| {
             gpui_kit::init(cx);
             theme::load_fonts(cx);
             theme::apply(Default::default(), WindowAppearance::Dark, cx);
             gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| {
                 cx.new(|cx| Accounts::with(Directory::with(entries), Err("Test".into()), |_| None, window, cx))
             })
-            .unwrap()
         });
+        let (window, accounts) = opened(cx, opening);
         for n in 1..=count {
             let fax = session(cx, &accounts, Account::numbered(n));
             cx.update(|cx| fax.update(cx, |fax, cx| sign_in(fax, n, cx)));

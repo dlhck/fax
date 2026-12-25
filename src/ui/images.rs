@@ -7,12 +7,11 @@
 //! colors button of the thread header shows the original colors of the open
 //! thread, and a second click shows the dark colors again.
 
-use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
-use super::{Fax, icon};
+use super::Fax;
 use crate::config;
-use crate::control::Control as _;
+use crate::control::{Control as _, check_box};
 use crate::gmail::{SPAM, Thread};
 use crate::theme::Palette;
 
@@ -91,26 +90,8 @@ impl Fax {
     /// The row "Show images in mails" of the settings page.
     pub(super) fn render_image_settings(&self, p: Palette, cx: &mut Context<Self>) -> Stateful<Div> {
         let on = self.show_images;
-        let checkbox = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .justify_center()
-            .size(px(14.))
-            .rounded(px(4.))
-            .border_1()
-            .map(|check| {
-                if on {
-                    check
-                        .border_color(p.primary)
-                        .bg(p.primary)
-                        .child(icon("check", p.primary_text).size(px(10.)))
-                } else {
-                    check.border_color(p.control_border).bg(p.panel)
-                }
-            });
         super::settings::row("image", "Show images in mails")
-            .control(checkbox)
+            .control(check_box(on, p))
             .render(p)
             .id("show-images")
             .checkbox("Show images in mails", on, p)
@@ -125,6 +106,7 @@ mod tests {
     use gpui_kit::{AppContext as _, TestAppContext, WindowOptions};
 
     use super::{Fax, Thread, allowed};
+    use crate::ui::test_support::opened;
     use crate::demo;
     use crate::gmail::{SPAM, TRASH};
 
@@ -148,15 +130,14 @@ mod tests {
 
     #[gpui_kit::test]
     fn a_test_build_asks_for_no_remote_image(cx: &mut TestAppContext) {
-        let fax = cx.update(|cx| {
+        let opening = cx.update(|cx| {
             gpui_kit::init(cx);
             crate::theme::apply(Default::default(), gpui_kit::WindowAppearance::Dark, cx);
             gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
                 cx.new(|cx| Fax::new(Err("No client".into()), None, window, cx))
             })
-            .unwrap()
-            .1
         });
+        let (_, fax) = opened(cx, opening);
         cx.read_entity(&fax, |fax, _| {
             assert!(fax.show_images && fax.images);
             assert!(!fax.remote_images(&demo::hostile()));
@@ -165,15 +146,14 @@ mod tests {
 
     #[gpui_kit::test]
     fn the_original_colors_are_for_the_open_thread_only(cx: &mut TestAppContext) {
-        let fax = cx.update(|cx| {
+        let opening = cx.update(|cx| {
             gpui_kit::init(cx);
             crate::theme::apply(Default::default(), gpui_kit::WindowAppearance::Dark, cx);
             gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
                 cx.new(|cx| Fax::new(Err("No client".into()), None, window, cx))
             })
-            .unwrap()
-            .1
         });
+        let (_, fax) = opened(cx, opening);
         let (festival, hostile) = (demo::festival(), demo::hostile());
         cx.update_entity(&fax, |fax, cx| {
             fax.selected = Some(festival.id.clone());

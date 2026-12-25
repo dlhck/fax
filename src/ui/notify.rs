@@ -9,10 +9,10 @@ use gpui_kit::*;
 
 use super::accounts::{Request, has_others};
 use super::sound::{Sound, Sounds};
-use super::{Fax, INBOX, View, icon};
+use super::{Fax, INBOX, View};
 use crate::accounts::Directory;
 use crate::config;
-use crate::control::Control as _;
+use crate::control::{Control as _, check_box};
 use crate::gmail::{SPAM, Thread};
 use crate::jev::Triage;
 use crate::notifications::{self, MORE, Note};
@@ -164,26 +164,7 @@ pub(super) fn check(id: &'static str, label: &'static str, checked: bool, p: Pal
         .cursor_pointer()
         .checkbox(label, checked, p)
         .text_color(p.text_secondary)
-        .child(
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .justify_center()
-                .size(px(14.))
-                .rounded(px(4.))
-                .border_1()
-                .map(|check| {
-                    if checked {
-                        check
-                            .border_color(p.primary)
-                            .bg(p.primary)
-                            .child(icon("check", p.primary_text).size(px(10.)))
-                    } else {
-                        check.border_color(p.control_border).bg(p.panel)
-                    }
-                }),
-        )
+        .child(check_box(checked, p))
         .child(label)
 }
 

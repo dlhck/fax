@@ -8,6 +8,7 @@ use gpui_kit::*;
 
 use super::actions::key_hint;
 use super::{Fax, View, icon, icon_button, with_tip};
+use crate::control::field_look;
 use crate::gmail::{Source, Thread};
 use crate::theme::{self, Palette};
 
@@ -153,7 +154,7 @@ impl Fax {
                         .child(count.to_string())
                 }));
         };
-        div()
+        field_look(div(), p)
             .flex()
             .flex_1()
             .min_w_0()
@@ -161,12 +162,8 @@ impl Fax {
             .gap_2()
             .ml(px(-6.))
             .mr_1()
-            .h_7()
-            .px(px(6.))
-            .rounded(theme::RADIUS_8)
-            .border_1()
-            .border_color(p.border)
-            .bg(p.field)
+            .h(theme::CONTROL_HEIGHT)
+            .px(px(8.))
             .child(icon("search", p.text_tertiary))
             .child(
                 div().flex_1().min_w_0().child(

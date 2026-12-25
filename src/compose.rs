@@ -11,7 +11,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use crate::attach::Attached;
-use crate::control::Control as _;
+use crate::control::{Control as _, Look, button, button_shape, input};
 use crate::demo;
 use crate::editor::{self, Editor, EditorEvent, Parts};
 use crate::gmail::Alias;
@@ -1295,20 +1295,6 @@ fn chip(recipient: &Recipient, p: Palette) -> Div {
         .child(div().min_w_0().truncate().child(label.clone()))
 }
 
-/// The primary button of the footer, such as Send.
-fn footer_button(id: &'static str, label: &'static str) -> Stateful<Div> {
-    div()
-        .id(id)
-        .flex()
-        .items_center()
-        .h(px(28.))
-        .px_3()
-        .rounded(theme::RADIUS_6)
-        .border_1()
-        .font_weight(theme::WEIGHT_MEDIUM)
-        .child(label)
-}
-
 impl Composer {
     fn render_field(&self, field: Field, p: Palette, cx: &mut Context<Self>) -> Div {
         let state = &self.fields[field as usize];
@@ -1563,29 +1549,23 @@ impl Composer {
                         .test_support(),
                 )
                 .child(
-                    text_button("compose-keep", left, p)
+                    button("compose-keep", left, Look::Ghost, p)
                         .on_click(cx.listener(|this, _, window, cx| this.decline(window, cx)))
                         .test_support(),
                 )
                 .child(
-                    footer_button("compose-discard", right)
-                        .map(|button| {
-                            let (fill, hover, pressed, text) = if delete {
-                                (p.destructive, p.destructive_hover, p.destructive_active, p.destructive_foreground)
-                            } else {
-                                (p.primary, p.primary_hover, p.primary_active, p.primary_text)
-                            };
-                            button
-                                .bg(fill)
-                                .border_color(fill)
-                                .text_color(text)
-                                .hover(|style| style.bg(hover).border_color(hover))
-                                .control_on(pressed, p)
-                        })
-                        .shadow(p.control_shadow())
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| this.confirm(cx)))
-                        .test_support(),
+                    button(
+                        "compose-discard",
+                        right,
+                        if delete {
+                            Look::Destructive
+                        } else {
+                            Look::Primary
+                        },
+                        p,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.confirm(cx)))
+                    .test_support(),
                 );
         }
         let problem = self.files.problem();
@@ -1620,8 +1600,9 @@ impl Composer {
         };
         footer
             .child(
-                text_button("compose-close", "Close", p)
-                    .ml(-BUTTON_PADDING)
+                button("compose-close", "Close", Look::Ghost, p)
+                    // The text lines up with the rows above.
+                    .ml(px(-12.))
                     .on_click(cx.listener(|this, _, window, cx| this.close(window, cx)))
                     .test_support(),
             )
@@ -1658,39 +1639,22 @@ impl Composer {
                     .test_support()
             }))
             .child(
-                text_button("compose-later", "Send later", p)
+                button("compose-later", "Send later", Look::Ghost, p)
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(ComposerEvent::Later)))
                     .test_support(),
             )
             .child(
-                footer_button("compose-send", "Send")
-                    .gap(px(6.))
-                    .child(crate::ui::key_hint("⌘↵", p.primary_text.opacity(if ready { 0.7 } else { 0.4 })))
-                    .map(|button| {
-                        if ready {
-                            button
-                                .bg(p.primary)
-                                .border_color(p.primary)
-                                .shadow(p.control_shadow())
-                                .text_color(p.primary_text)
-                                .cursor_pointer()
-                                .hover(|style| {
-                                    style.bg(p.primary_hover).border_color(p.primary_hover)
-                                })
-                                .control_on(p.primary_active, p)
-                        } else {
-                            // A disabled button is the button at half opacity. GPUI
-                            // fades the border and the fill one by one, so the
-                            // border is clear.
-                            button
-                                .bg(p.primary.opacity(0.5))
-                                .border_color(gpui_kit::transparent_black())
-                                .text_color(p.primary_text.opacity(0.5))
-                                .map(|button| crate::ui::with_tip(button, blocked, ""))
-                        }
-                    })
-                    .on_click(cx.listener(|this, _, window, cx| this.send(window, cx)))
-                    .test_support(),
+                if ready {
+                    button("compose-send", "Send", Look::Primary, p).key("Send", "⌘↵")
+                } else {
+                    let off = button_shape("compose-send", "Send")
+                        .bg(p.primary)
+                        .text_color(p.primary_text)
+                        .opacity(0.5);
+                    crate::ui::with_tip(off, blocked, "")
+                }
+                .on_click(cx.listener(|this, _, window, cx| this.send(window, cx)))
+                .test_support(),
             )
     }
 }
@@ -1782,13 +1746,7 @@ impl Render for Composer {
                         .text_color(p.text_tertiary)
                         .child("Link"),
                 )
-                .child(
-                    div().flex_1().child(
-                        Input::new(&link.input)
-                            .h(px(28.))
-                            .text_size(theme::TEXT_SMALL),
-                    ),
-                )
+                .child(div().flex_1().child(input(&link.input, p)))
         });
 
         // The popups of the footer, above their buttons and over the body.
@@ -1905,6 +1863,7 @@ mod tests {
         Ask, Composer, ComposerEvent, Field, Outgoing, Recipient, Resolution, Suggest, address, parse_address,
         split_addresses,
     };
+    use crate::ui::test_support::opened;
     use crate::theme;
 
     fn recipient(name: &str, email: &str) -> Recipient {
@@ -1921,7 +1880,7 @@ mod tests {
         signature: Option<&str>,
     ) -> (AnyWindowHandle, Entity<Composer>, Events) {
         let signature = signature.map(|html| super::Signature::new(html.into()));
-        let (window, composer) = cx.update(|cx| {
+        let opening = cx.update(|cx| {
             gpui_kit::init(cx);
             theme::load_fonts(cx);
             theme::apply(Default::default(), WindowAppearance::Dark, cx);
@@ -1940,8 +1899,8 @@ mod tests {
             gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
                 cx.new(|cx| Composer::new(suggest, signature, window, cx))
             })
-            .unwrap()
         });
+        let (window, composer) = opened(cx, opening);
         let events = Events::default();
         cx.update(|cx| {
             let events = events.clone();

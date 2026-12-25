@@ -4,15 +4,14 @@
 
 use std::time::Duration;
 
-use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use super::actions::Reopen;
 use super::{Fax, drafts};
 use crate::config;
-use crate::control::Control as _;
+use crate::control::{Control as _, segment, segments};
 use crate::hold;
-use crate::theme::{self, Palette};
+use crate::theme::Palette;
 
 /// How long the notice of a failed send or of an unsent message at the start shows.
 const OPEN_TIME: Duration = Duration::from_secs(30);
@@ -97,25 +96,8 @@ impl Fax {
                 0 => "Off".to_string(),
                 s => format!("{s} s"),
             };
-            div()
-                .id(SharedString::from(format!("undo-send-{seconds}")))
-                .flex()
-                .flex_none()
-                .items_center()
-                .h_7()
-                .px_3()
-                .rounded(theme::RADIUS_6)
-                .border_1()
+            segment(SharedString::from(format!("undo-send-{seconds}")), on, p)
                 .cursor_pointer()
-                .map(|chip| {
-                    if on {
-                        chip.border_color(p.brand).bg(p.selected).text_color(p.text)
-                    } else {
-                        chip.border_color(p.control_border)
-                            .text_color(p.text_secondary)
-                            .hover(|s| s.bg(p.hover))
-                    }
-                })
                 .control(p)
                 .on_click(cx.listener(move |this, _, _, cx| this.set_undo_send(seconds, cx)))
                 .child(text)
@@ -125,7 +107,7 @@ impl Fax {
                 "After ⌘↵, Fax waits this long before it sends, and Z takes the message \
                  back. Fax does not send it if it quits in this time.",
             )
-            .control(div().flex().gap_2().children(choices))
+            .control(segments(p).children(choices))
             .render(p)
     }
 }

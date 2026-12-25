@@ -18,9 +18,8 @@ use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
-use super::actions::key_hint;
-use super::{Fax, SYSTEM_VIEWS, View, icon, primary_button};
-use crate::control::Control as _;
+use super::{Fax, SYSTEM_VIEWS, View, cancel_button, icon, primary_button};
+use crate::control::{Control as _, segment, segments};
 use crate::theme::{self, Palette};
 
 const NEW_ISSUE: &str = "https://github.com/dlhck/fax/issues/new";
@@ -285,29 +284,20 @@ impl Fax {
         let long = link(self.feedback.kind, &text, &system).long;
         let kinds = Kind::ALL.map(|kind| {
             let on = self.feedback.kind == kind;
-            div()
-                .id(SharedString::from(format!("feedback-kind-{}", kind.name().to_lowercase())))
-                .flex()
-                .items_center()
-                .h_6()
-                .px_2()
-                .rounded(theme::RADIUS_6)
-                .text_size(theme::TEXT_MINI)
-                .cursor_pointer()
-                .map(|chip| {
-                    if on {
-                        chip.bg(p.selected).text_color(p.text).font_weight(theme::WEIGHT_MEDIUM)
-                    } else {
-                        chip.text_color(p.text_tertiary).hover(|s| s.bg(p.hover))
-                    }
-                })
-                .control(p)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.feedback.kind = kind;
-                    cx.notify();
-                }))
-                .child(kind.name())
-                .test_support()
+            segment(
+                SharedString::from(format!("feedback-kind-{}", kind.name().to_lowercase())),
+                on,
+                p,
+            )
+            .text_size(theme::TEXT_MINI)
+            .cursor_pointer()
+            .control(p)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.feedback.kind = kind;
+                cx.notify();
+            }))
+            .child(kind.name())
+            .test_support()
         });
         let note = |name: &'static str, text: &'static str, color: Hsla| {
             div()
@@ -369,39 +359,15 @@ impl Fax {
                     .child("Esc keeps the text until you quit."),
             )
             .child(
-                div()
-                    .id("feedback-cancel")
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .h_7()
-                    .px_2()
-                    .rounded(theme::RADIUS_6)
-                    .text_color(p.text_tertiary)
-                    .cursor_pointer()
-                    .hover(|style| style.bg(p.hover).text_color(p.text_secondary))
-                    .control(p)
-                    .on_click(cx.listener(|this, _, window, cx| this.close_feedback(window, cx)))
-                    .child("Cancel")
-                    .child(key_hint("Esc", p.text_tertiary)),
+                cancel_button("feedback-cancel", p)
+                    .on_click(cx.listener(|this, _, window, cx| this.close_feedback(window, cx))),
             )
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .child(
-                        div()
-                            .text_size(theme::TEXT_MINI)
-                            .text_color(p.text_tertiary)
-                            .child("⌘↵"),
-                    )
-                    .child(
-                        primary_button("feedback-submit", "Open in GitHub", p)
-                            .when(text.trim().is_empty(), |button| button.opacity(0.5))
-                            .on_click(cx.listener(|this, _, window, cx| this.submit_feedback(window, cx)))
-                            .test_support(),
-                    ),
+                primary_button("feedback-submit", "Open in GitHub", p)
+                    .key("Open in GitHub", "⌘↵")
+                    .when(text.trim().is_empty(), |button| button.opacity(0.5))
+                    .on_click(cx.listener(|this, _, window, cx| this.submit_feedback(window, cx)))
+                    .test_support(),
             );
         let content = div()
             .id("feedback-dialog")
@@ -422,7 +388,7 @@ impl Fax {
                     .pt(px(14.))
                     .pb(px(10.))
                     .child(div().flex_1().font_weight(theme::WEIGHT_SEMIBOLD).child("Send feedback"))
-                    .children(kinds),
+                    .child(segments(p).h(theme::CONTROL_SMALL).children(kinds)),
             )
             .child(
                 // The text area has an inner inset of about 10 px, so the

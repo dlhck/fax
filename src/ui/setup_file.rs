@@ -10,11 +10,11 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use super::accounts::Request;
-use super::actions::{kbd, key_hint};
+use super::actions::kbd;
 use super::confirm::Question;
 use super::{Fax, cancel_button, icon, primary_button, settings};
 use crate::config::{self, KeySource};
-use crate::control::Control as _;
+use crate::control::{self, Control as _, Look, check_box};
 use crate::setup_file::{self, Client, SetupFile};
 use crate::theme::{self, Palette};
 
@@ -437,7 +437,7 @@ impl Fax {
             .gap_3()
             .child(
                 primary_button("setup-import", "Choose file…", p)
-                    .child(key_hint("⌘O", p.primary_text.opacity(0.7)).ml(px(6.)))
+                    .key("Choose file…", "⌘O")
                     .on_click(cx.listener(|this, _, window, cx| this.import_setup_file(window, cx))),
             )
             .child(
@@ -471,7 +471,7 @@ impl Fax {
                         .items_center()
                         .gap_2()
                         .when(available, |row| row.cursor_pointer())
-                        .child(checkbox(on && available, p))
+                        .child(check_box(on && available, p))
                         .child(
                             div()
                                 .flex_none()
@@ -603,7 +603,7 @@ impl Fax {
         };
         let confirm = match action {
             Some(label) => primary_button("setup-file-confirm", label, p)
-                .child(key_hint("↵", p.primary_text.opacity(0.7)))
+                .key(label, "↵")
                 .on_click(cx.listener(|this, _, window, cx| match this.setup.file {
                     Some(Dialog::Export { .. }) => this.save_export(window, cx),
                     _ => this.confirm_import(window, cx),
@@ -668,7 +668,7 @@ impl Fax {
     }
 }
 
-/// A button with a border, as "Check now" of the updates.
+/// An outline button with a color for its text, and its key.
 pub(super) fn button(
     id: &'static str,
     label: impl Into<SharedString>,
@@ -676,46 +676,10 @@ pub(super) fn button(
     color: Hsla,
     p: Palette,
 ) -> Stateful<Div> {
-    div()
-        .id(id)
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap(px(6.))
-        .h_7()
-        .px_3()
-        .rounded(theme::RADIUS_6)
-        .border_1()
-        .border_color(p.control_border)
-        .shadow(p.control_shadow())
+    let label = label.into();
+    control::button(id, label.clone(), Look::Outline, p)
         .text_color(color)
-        .font_weight(theme::WEIGHT_MEDIUM)
-        .cursor_pointer()
-        .hover(|style| style.bg(p.hover))
-        .control(p)
-        .child(label.into())
-        .children(key.map(|key| key_hint(key, p.text_tertiary)))
-}
-
-pub(super) fn checkbox(on: bool, p: Palette) -> Div {
-    div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_center()
-        .size(px(14.))
-        .rounded(px(4.))
-        .border_1()
-        .map(|check| {
-            if on {
-                check
-                    .border_color(p.primary)
-                    .bg(p.primary)
-                    .child(icon("check", p.primary_text).size(px(10.)))
-            } else {
-                check.border_color(p.control_border).bg(p.panel)
-            }
-        })
+        .when_some(key, |button, key| button.key(label, key))
 }
 
 #[cfg(test)]
@@ -798,6 +762,7 @@ mod app_tests {
     use gpui_kit::{AnyWindowHandle, AppContext, Entity, TestAppContext, WindowAppearance, WindowOptions};
 
     use super::Dialog;
+    use crate::ui::test_support::opened;
     use crate::config::{Config, KeySource};
     use crate::setup_file::SetupFile;
     use crate::ui::Fax;
@@ -807,14 +772,14 @@ mod app_tests {
         cx: &mut TestAppContext,
         build: impl FnOnce(&mut gpui_kit::Window, &mut gpui_kit::Context<Fax>) -> Fax + 'static,
     ) -> (AnyWindowHandle, Entity<Fax>) {
-        let (window, fax) = cx.update(|cx| {
+        let opening = cx.update(|cx| {
             gpui_kit::init(cx);
             crate::theme::apply(Default::default(), WindowAppearance::Dark, cx);
             gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
                 cx.new(|cx| build(window, cx))
             })
-            .unwrap()
         });
+        let (window, fax) = opened(cx, opening);
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             fax.update(cx, |fax, cx| fax.focus.focus(window, cx));

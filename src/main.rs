@@ -157,38 +157,46 @@ fn main() {
             ..Default::default()
         };
         if let Some(demo) = demo {
-            gpui_kit::open_window(options, cx, |window, cx| {
+            let opening = gpui_kit::open_window(options, cx, move |window, cx| {
                 if background {
                     let ns_window = scenes::ns_window(window).expect("an AppKit window");
                     focus_guard::forbid_key(ns_window);
                 }
                 cx.new(|cx| ui::Fax::demo(demo.scene, demo.screenshot, window, cx))
+            });
+            cx.spawn(async move |_| {
+                opening.await.expect("the window opens");
             })
-            .expect("the window opens");
+            .detach();
         } else {
             let config = config::load();
-            let (window, accounts) = gpui_kit::open_window(options, cx, |window, cx| {
+            let opening = gpui_kit::open_window(options, cx, |window, cx| {
                 cx.new(|cx| {
                     let mut accounts = ui::accounts::Accounts::new(config, window, cx);
                     accounts.start(window, cx);
                     accounts
                 })
-            })
-            .expect("the window opens");
-            // A click on a notification for new mail. See `notifications`.
-            if let Some(clicks) = notifications::install() {
-                let accounts = accounts.clone();
-                cx.spawn(async move |cx| {
-                    while let Ok(id) = clicks.recv().await {
-                        let _ = window.update(cx, |_, window, cx| {
-                            cx.activate(true);
-                            accounts.update(cx, |accounts, cx| accounts.open_notified(&id, window, cx))
-                        });
-                    }
-                })
-                .detach();
-            }
+            });
+            // Install it before the window opens: macOS gives the click that
+            // started the app only to a delegate that is there at launch.
+            let clicks = notifications::install();
             cx.spawn(async move |cx| {
+                let (window, accounts) = opening.await.expect("the window opens");
+                // A click on a notification for new mail. See `notifications`.
+                if let Some(clicks) = clicks {
+                    let accounts = accounts.clone();
+                    cx.spawn(async move |cx| {
+                        while let Ok(id) = clicks.recv().await {
+                            let _ = window.update(cx, |_, window, cx| {
+                                cx.activate(true);
+                                accounts.update(cx, |accounts, cx| {
+                                    accounts.open_notified(&id, window, cx)
+                                })
+                            });
+                        }
+                    })
+                    .detach();
+                }
                 while let Ok(urls) = opened_urls.recv().await {
                     let _ = window.update(cx, |_, window, cx| {
                         let fax = accounts.read(cx).active(cx);

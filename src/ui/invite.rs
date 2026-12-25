@@ -22,18 +22,19 @@ use std::sync::Arc;
 
 use chrono::{DateTime, NaiveDate, TimeZone, Utc};
 
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
-use super::actions::key_hint;
 use super::{Fax, icon, settings};
 use crate::calendar::{self, Event, Failure, Found, Item, Span};
-use crate::{attachments, demo};
-use crate::control::Control as _;
+use crate::control::{
+    Control as _, Look, button, button_shape, input, segment, segments, with_icon,
+};
 use crate::gmail::{Attachment, AttachmentBody, Message, Thread};
 use crate::ics::{self, Answer, Invite, Method};
 use crate::theme::{self, Palette};
+use crate::{attachments, demo};
 
 /// The invites of the session.
 #[derive(Default)]
@@ -690,60 +691,43 @@ impl Fax {
                 .items_center()
                 .gap_2()
                 .child(
-                    div()
-                        .flex()
-                        .h_7()
-                        .rounded(theme::RADIUS_8)
-                        .border_1()
-                        .border_color(p.border_strong)
-                        .overflow_hidden()
-                        .children(BUTTONS.iter().enumerate().map(|(index, &(answer, id, text, key))| {
-                            let on = chosen == answer;
-                            div()
-                                .id(id)
-                                .flex()
-                                .items_center()
-                                .gap(px(6.))
-                                .h_full()
-                                .px(px(8.))
-                                .when(index > 0, |segment| segment.border_l_1().border_color(p.border_strong))
-                                .when(on, |segment| segment.bg(p.selected))
-                                .text_color(if on { p.text } else { p.text_secondary })
-                                .font_weight(if on { theme::WEIGHT_SEMIBOLD } else { theme::WEIGHT_MEDIUM })
-                                .cursor_pointer()
-                                .when(!on && !busy, |segment| segment.hover(|style| style.bg(p.hover).text_color(p.text)))
-                                .when(!busy, |segment| segment.control(p))
-                                .child(text)
-                                .child(key_hint(key, p.text_tertiary))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.answer_invite(answer, window, cx);
-                                }))
-                        })),
+                    segments(p).children(BUTTONS.iter().map(|&(answer, id, text, key)| {
+                        segment(id, chosen == answer, p)
+                            .when(!busy, |segment| segment.cursor_pointer().control(p))
+                            .child(text)
+                            .key(text, key)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.answer_invite(answer, window, cx);
+                            }))
+                    })),
                 )
                 .when(note_field.is_none(), |row| {
-                    let text = if event.is_some_and(|e| !e.comment.is_empty()) { "Edit note…" } else { "Add note…" };
+                    let text = if event.is_some_and(|e| !e.comment.is_empty()) {
+                        "Edit note…"
+                    } else {
+                        "Add note…"
+                    };
                     row.child(
-                        div()
-                            .id("invite-note")
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .h_7()
-                            .px(px(8.))
-                            .rounded(theme::RADIUS_8)
-                            .text_color(p.text_secondary)
-                            .font_weight(theme::WEIGHT_MEDIUM)
-                            .cursor_pointer()
-                            .when(!busy, |button| button.hover(|style| style.bg(p.hover).text_color(p.text)).control(p))
-                            .child(icon("message-square-text", p.text_tertiary))
-                            .child(text)
-                            .child(key_hint("⇧C", p.text_tertiary))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_invite_note(window, cx);
-                            })),
+                        if busy {
+                            button_shape("invite-note", with_icon("message-square-text", text, p))
+                                .text_color(p.text_secondary)
+                        } else {
+                            button(
+                                "invite-note",
+                                with_icon("message-square-text", text, p),
+                                Look::Outline,
+                                p,
+                            )
+                        }
+                        .key(text, "⇧C")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_invite_note(window, cx);
+                        })),
                     )
                 })
-                .when(busy, |row| row.child(div().text_color(p.text_tertiary).child("Sending…"))),
+                .when(busy, |row| {
+                    row.child(div().text_color(p.text_tertiary).child("Sending…"))
+                }),
         };
         let event_part = div()
             .flex()
@@ -792,7 +776,7 @@ impl Fax {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .child(Input::new(&note.input).h(px(28.)).text_size(theme::TEXT_SMALL))
+                    .child(input(&note.input, p))
                     .child(
                         div()
                             .text_size(theme::TEXT_MINI)

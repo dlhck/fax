@@ -11,7 +11,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use super::Fax;
-use crate::control::Control as _;
+use crate::control::{Control as _, Look, button};
 use crate::gmail::{self, Fetched, INBOX, Op, SPAM, STARRED, Source, TRASH, Thread, ThreadRef, UNREAD};
 use crate::theme::{self, Palette};
 
@@ -683,21 +683,11 @@ impl Fax {
             .child(notice.text.clone())
             .when(notice.undo.is_some(), |notice| {
                 notice.child(
-                    div()
-                        .id("notice-undo")
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .h(px(26.))
-                        .px(px(8.))
-                        .rounded(theme::RADIUS_6)
-                        .font_weight(theme::WEIGHT_MEDIUM)
-                        .cursor_pointer()
-                        .hover(|style| style.bg(p.hover))
-                        .control(p)
+                    button("notice-undo", "Undo", Look::Ghost, p)
+                        .small()
+                        .text_color(p.text)
                         .on_click(cx.listener(|this, _, window, cx| this.undo(window, cx)))
-                        .child("Undo")
-                        .child(key_hint("Z", p.text_tertiary)),
+                        .key("Undo", "Z"),
                 )
             })
             .when_some(notice.reopen, |notice, reopen| {
@@ -706,40 +696,20 @@ impl Fax {
                     Reopen::Open(_) | Reopen::Drafts | Reopen::Scheduled => ("Open", "O"),
                 };
                 notice.child(
-                    div()
-                        .id("notice-reopen")
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .h(px(26.))
-                        .px(px(8.))
-                        .rounded(theme::RADIUS_6)
-                        .font_weight(theme::WEIGHT_MEDIUM)
-                        .cursor_pointer()
-                        .hover(|style| style.bg(p.hover))
-                        .control(p)
+                    button("notice-reopen", label, Look::Ghost, p)
+                        .small()
+                        .text_color(p.text)
                         .on_click(cx.listener(move |this, _, window, cx| this.reopen(reopen, window, cx)))
-                        .child(label)
-                        .child(key_hint(key, p.text_tertiary)),
+                        .key(label, key),
                 )
             })
             .when(notice.reveal.is_some(), |notice| {
                 notice.child(
-                    div()
-                        .id("notice-reveal")
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .h(px(26.))
-                        .px(px(8.))
-                        .rounded(theme::RADIUS_6)
-                        .font_weight(theme::WEIGHT_MEDIUM)
-                        .cursor_pointer()
-                        .hover(|style| style.bg(p.hover))
-                        .control(p)
+                    button("notice-reveal", "Show in Finder", Look::Ghost, p)
+                        .small()
+                        .text_color(p.text)
                         .on_click(cx.listener(|this, _, _, cx| this.reveal_saved(cx)))
-                        .child("Show in Finder")
-                        .child(key_hint("⌥⌘R", p.text_tertiary)),
+                        .key("Show in Finder", "⌥⌘R"),
                 )
             });
         Some(
