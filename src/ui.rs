@@ -16,6 +16,7 @@ use gpui_kit::*;
 use gpui_webview::WebView;
 use wry::{NewWindowResponse, WebViewBuilder};
 
+use crate::accounts::Account;
 use crate::compose::{Composer, ComposerEvent, Outgoing, Recipient, Suggest};
 use crate::config::Config;
 use crate::contacts::{self, Contacts};
@@ -291,6 +292,8 @@ fn seconds(wait: Duration) -> u64 {
 
 pub struct Fax {
     focus: FocusHandle,
+    /// The account of the session. The places of its files and keychain items come from it.
+    account: Account,
     config: Result<Config, String>,
     gmail: Option<Arc<Gmail>>,
     me: String,
@@ -491,6 +494,7 @@ impl Fax {
         ];
         let mut this = Self {
             focus: cx.focus_handle(),
+            account: Account::FIRST,
             config,
             gmail: None,
             me: String::new(),
@@ -602,12 +606,13 @@ impl Fax {
             Err(error) => return self.set_status(error.to_string(), cx),
         };
         cx.open_url(&login.url);
+        let account = self.account;
         self.set_status("Waiting for Google in your browser…", cx);
         cx.spawn(async move |this, cx| {
             let exchange_config = config.clone();
             let result = cx
                 .background_executor()
-                .spawn(async move { login.finish(&exchange_config) })
+                .spawn(async move { login.finish(&exchange_config, account) })
                 .await;
             this.update(cx, |this, cx| match result {
                 Ok(token) => this.connect(config, token, cx),
@@ -621,15 +626,15 @@ impl Fax {
     fn connect(&mut self, config: Config, refresh_token: String, cx: &mut Context<Self>) {
         let gmail = Arc::new(Gmail::new(Auth::new(config, refresh_token)));
         self.gmail = Some(gmail.clone());
-        self.cache = TriageStore::load();
-        self.smart.store = crate::smart::SmartStore::load();
-        self.smart.log = crate::smart_log::Log::load();
-        self.smart.sync.state = crate::smart_sync::SyncState::load();
+        self.cache = TriageStore::load(self.account);
+        self.smart.store = crate::smart::SmartStore::load(self.account);
+        self.smart.log = crate::smart_log::Log::load(self.account);
+        self.smart.sync.state = crate::smart_sync::SyncState::load(self.account);
         self.open_local_mail(cx);
         self.show_stored(cx);
         self.load_queue(cx);
         self.load_examples(cx);
-        if let Some(saved) = Contacts::load() {
+        if let Some(saved) = Contacts::load(self.account) {
             self.contacts.set(saved).ok();
         }
         self.sync(cx);
@@ -639,9 +644,9 @@ impl Fax {
         self.drafts.undo_send = crate::config::undo_send_seconds();
         self.show_images = crate::config::shows_images();
         self.notify = notify::Notify::load();
-        self.drafts.held = crate::hold::Records::load();
+        self.drafts.held = crate::hold::Records::load(self.account);
         cx.set_global(crate::templates::Templates::load());
-        cx.set_global(crate::signatures::Signatures::load());
+        cx.set_global(crate::signatures::Signatures::load(self.account));
         self.unsent_at_start(cx);
         self.load_schedule(cx);
     }
@@ -736,7 +741,7 @@ impl Fax {
                         };
                         // A refresh that had too much to read reaches only to `until`.
                         book.set_refreshed(until.unwrap_or(now), now);
-                        book.save();
+                        book.save(this.account);
                     }
                     Err(error) => this.set_status(format!("No contacts: {error}"), cx),
                 }
@@ -770,7 +775,7 @@ impl Fax {
     fn end_session(&mut self, end: SessionEnd, cx: &mut Context<Self>) {
         // Demo mode has no configuration and must not touch the keychain.
         if self.config.is_ok() {
-            oauth::sign_out();
+            oauth::sign_out(self.account);
         }
         // Background work of the session sends no more requests.
         if let Some(gmail) = &self.gmail {
@@ -782,7 +787,7 @@ impl Fax {
         }
         // A missing scope keeps the files, so the next sign-in continues with them.
         if self.config.is_ok() && end == SessionEnd::SignOut {
-            Contacts::delete();
+            Contacts::delete(self.account);
             // The triage results and the smart filters belong to the account.
             self.cache.delete();
             self.smart.store.delete();

@@ -30,6 +30,7 @@ use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::accounts::Account;
 use crate::gmail::{Gmail, INBOX, SPAM, TRASH, drafts::DRAFT};
 use crate::smart::{
     Actions, DESCRIPTION_CHARS, Example, MAX_EXAMPLES, MAX_FILTERS, Mode, NAME_CHARS, SmartFilter,
@@ -288,11 +289,11 @@ pub struct SyncState {
 impl SyncState {
     /// A test build gets a state without a path, so that no test can read, write or
     /// delete the file of the user.
-    pub fn load() -> Self {
+    pub fn load(account: Account) -> Self {
         if cfg!(test) {
             return Self::default();
         }
-        Self::load_from(crate::config::dir().join("smart_sync.json"))
+        Self::load_from(account.dir().join("smart_sync.json"))
     }
 
     /// A broken file gives sync off.
@@ -1274,7 +1275,7 @@ mod tests {
         assert!(loaded.on && loaded.known == state.known && loaded.own == state.own);
         loaded.delete();
         assert!(!file.exists());
-        assert!(SyncState::load().path.is_none());
+        assert!(SyncState::load(Account::FIRST).path.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

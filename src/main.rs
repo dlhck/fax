@@ -1,3 +1,4 @@
+mod accounts;
 mod attach;
 mod attachments;
 mod autosave;
@@ -50,6 +51,7 @@ use std::path::PathBuf;
 
 use gpui_kit::*;
 
+use accounts::Account;
 use ui::scenes::{self, Scene};
 
 /// `--demo <scene> [--light] [--screenshot <file>]` starts the app with
@@ -169,7 +171,7 @@ fn main() {
             let refresh_token = config
                 .as_ref()
                 .ok()
-                .and_then(|_| oauth::stored_refresh_token());
+                .and_then(|_| oauth::stored_refresh_token(Account::FIRST));
             let (window, fax) = gpui_kit::open_window(options, cx, |window, cx| {
                 cx.new(|cx| {
                     let setup = config.is_err();

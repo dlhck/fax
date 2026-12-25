@@ -17,6 +17,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+use crate::accounts::Account;
 use crate::gmail::{INBOX, Message, STARRED, UNREAD};
 
 /// The request has the examples of each filter, so the request grows with them.
@@ -398,18 +399,14 @@ pub struct SmartStore {
     path: Option<PathBuf>,
 }
 
-fn path() -> PathBuf {
-    crate::config::dir().join("smart_filters.json")
-}
-
 impl SmartStore {
-    /// The filters of the user. A test build gets a store without a path, so
+    /// The filters of `account`. A test build gets a store without a path, so
     /// that no test can read, write or delete the file of the user.
-    pub fn load() -> Self {
+    pub fn load(account: Account) -> Self {
         if cfg!(test) {
             return Self::default();
         }
-        Self::load_from(path())
+        Self::load_from(account.dir().join("smart_filters.json"))
     }
 
     /// A broken file gives no filters. The next save replaces it.
@@ -868,7 +865,7 @@ mod tests {
 
     #[test]
     fn a_test_build_has_no_file() {
-        let mut store = SmartStore::load();
+        let mut store = SmartStore::load(Account::FIRST);
         assert!(store.path.is_none());
         store.filters = filters();
         store.save();

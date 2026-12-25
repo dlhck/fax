@@ -6,6 +6,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::accounts::Account;
 use crate::smart::Act;
 
 /// The log keeps the newest entries only.
@@ -34,11 +35,11 @@ pub struct Log {
 impl Log {
     /// A test build gets a log without a path, so that no test can read, write or
     /// delete the file of the user.
-    pub fn load() -> Self {
+    pub fn load(account: Account) -> Self {
         if cfg!(test) {
             return Self::default();
         }
-        Self::load_from(crate::config::dir().join("smart_log.json"))
+        Self::load_from(account.dir().join("smart_log.json"))
     }
 
     /// A broken file gives an empty log. The next save replaces it.
@@ -99,7 +100,7 @@ mod tests {
 
     #[test]
     fn a_test_build_has_no_file() {
-        let log = Log::load();
+        let log = Log::load(Account::FIRST);
         assert!(log.path.is_none());
         log.save();
         log.delete();

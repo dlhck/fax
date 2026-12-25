@@ -298,7 +298,7 @@ impl Fax {
         if self.gmail.is_some() {
             (self.offline.queue.len(), self.unsent.list.len())
         } else {
-            (mail_store::queued_in_file(), mail_store::unsent_in_file())
+            (mail_store::queued_in_file(self.account), mail_store::unsent_in_file(self.account))
         }
     }
 
