@@ -1,4 +1,5 @@
-//! Updates. Demo mode sends no request: a check offers the next minor version.
+//! Updates. Demo mode sends no request: a check offers the next minor version,
+//! or its first preview on the channel Preview.
 //! Install writes no file, and Restart does not quit.
 
 use super::*;
@@ -15,6 +16,15 @@ impl Act for Update {
     }
 }
 
+/// Choose the update channel Preview, as a click on the settings page does.
+struct Preview;
+
+impl Act for Preview {
+    fn play(&self, fax: &mut Fax, _: &mut Window, cx: &mut Context<Fax>) {
+        fax.set_channel(crate::update::Channel::Preview, cx);
+    }
+}
+
 pub const SCENES: &[Scene] = &[
     Scene {
         name: "update",
@@ -23,8 +33,13 @@ pub const SCENES: &[Scene] = &[
     },
     Scene {
         name: "update-settings",
-        about: "The settings page (`⌘,`) after that check, scrolled to its end: the version, Check now and the automatic check",
+        about: "The settings page (`⌘,`) after that check, scrolled to its end: the version, Check now, the update channel and the automatic check",
         steps: &[Open("contract"), Press("cmd-shift-u"), Press("cmd-,"), Do(&End)],
+    },
+    Scene {
+        name: "update-settings-preview",
+        about: "The settings page at its end with the update channel Preview: the notice and the version row offer a preview",
+        steps: &[Open("contract"), Press("cmd-,"), Do(&Preview), Do(&End)],
     },
     Scene {
         name: "update-settings-composer",
@@ -53,6 +68,11 @@ pub const SCENES: &[Scene] = &[
         name: "update-installed",
         about: "The notice after the install: Restart",
         steps: &[Open("contract"), Do(&Update("installed"))],
+    },
+    Scene {
+        name: "update-installed-preview",
+        about: "The notice after the install of a preview: the long version fits on two lines",
+        steps: &[Open("contract"), Do(&Preview), Do(&Update("installed"))],
     },
     Scene {
         name: "update-link",

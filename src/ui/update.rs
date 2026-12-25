@@ -12,12 +12,14 @@ use super::actions::key_hint;
 use super::{Fax, icon, icon_button};
 use crate::config;
 use crate::theme::{self, Palette};
-use crate::update::{self, Update, VERSION, Version};
+use crate::update::{self, Channel, Update, VERSION, Version};
 
 pub(super) struct Updates {
     pub(super) state: State,
     /// The automatic check is on. Demo mode keeps it in memory only.
     pub(super) auto: bool,
+    /// Demo mode keeps it in memory only.
+    pub(super) channel: Channel,
     /// The user closed the notice of this version.
     dismissed: Option<Version>,
     _checks: Option<Task<()>>,
@@ -28,6 +30,7 @@ impl Default for Updates {
         Self {
             state: State::Idle,
             auto: true,
+            channel: Channel::Stable,
             dismissed: None,
             _checks: None,
         }
@@ -65,6 +68,7 @@ impl Fax {
     /// on. `main.rs` calls it for the real app only, not in demo mode.
     pub fn start_updates(&mut self, cx: &mut Context<Self>) {
         self.updates.auto = config::checks_updates();
+        self.updates.channel = config::update_channel();
         self.updates._checks = Some(cx.spawn(async move |this, cx| {
             loop {
                 let on = this.update(cx, |this, _| this.updates.auto);
@@ -88,9 +92,14 @@ impl Fax {
         if !matches!(self.updates.state, State::Idle | State::Available { .. }) {
             return;
         }
-        // Demo mode sends no request. It offers the next minor version.
+        let channel = self.updates.channel;
+        // Demo mode sends no request. It offers the next minor version, or its
+        // first preview.
         if self.fixture.is_some() {
-            let version = Version::running().next_minor();
+            let version = match channel {
+                Channel::Stable => Version::running().next_minor(),
+                Channel::Preview => Version::running().next_minor().first_preview(),
+            };
             self.offer_update(
                 Update {
                     version,
@@ -110,8 +119,13 @@ impl Fax {
             self.set_status("Checking for updates…", cx);
         }
         cx.spawn(async move |this, cx| {
-            let result = cx.background_executor().spawn(async { update::check() }).await;
+            let result = cx.background_executor().spawn(async move { update::check(channel) }).await;
             this.update(cx, |this, cx| {
+                // The user chose another channel, so this answer is of no use.
+                if this.updates.channel != channel {
+                    this.updates.state = State::Idle;
+                    return this.check_updates(shown, cx);
+                }
                 this.updates.state = before;
                 let status = match result {
                     Ok(Some(update)) => {
@@ -260,6 +274,26 @@ impl Fax {
         cx.notify();
     }
 
+    /// Choose the channel and check it at once. An update of the other channel is
+    /// no longer on offer. An install that runs goes on.
+    pub(super) fn set_channel(&mut self, channel: Channel, cx: &mut Context<Self>) {
+        if self.updates.channel == channel {
+            return;
+        }
+        // Demo mode writes no file.
+        if self.fixture.is_none()
+            && let Err(error) = config::save_update_channel(channel)
+        {
+            return self.set_status(format!("Setting not saved: {error}"), cx);
+        }
+        self.updates.channel = channel;
+        if matches!(self.updates.state, State::Available { .. }) {
+            self.updates.state = State::Idle;
+        }
+        self.check_updates(true, cx);
+        cx.notify();
+    }
+
     /// Scenes only: show a state of the notice in demo mode.
     pub(super) fn demo_update(&mut self, state: &str, cx: &mut Context<Self>) {
         self.check_updates(false, cx);
@@ -362,15 +396,21 @@ impl Fax {
                 .child(
                     div()
                         .flex()
-                        .items_center()
                         .gap_2()
-                        .h_6()
-                        .child(icon("circle-arrow-down", p.text_secondary))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .h_6()
+                                .child(icon("circle-arrow-down", p.text_secondary)),
+                        )
+                        // The version of a preview is long, so the title can have
+                        // two lines.
                         .child(
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .truncate()
                                 .font_weight(theme::WEIGHT_SEMIBOLD)
                                 .child(title),
                         )
@@ -430,6 +470,51 @@ impl Fax {
         row.render(p)
     }
 
+    /// The row of the update channel on the settings page.
+    pub(super) fn render_channel_settings(&self, p: Palette, cx: &mut Context<Self>) -> Div {
+        let chosen = self.updates.channel;
+        let help = if chosen == Channel::Stable && Version::running().is_preview() {
+            "You have a preview. Fax updates it when the full release is out."
+        } else {
+            "Preview gives you new versions before the full release. They can have more bugs."
+        };
+        let segments = [
+            (Channel::Stable, "channel-stable", "Stable"),
+            (Channel::Preview, "channel-preview", "Preview"),
+        ];
+        super::settings::row("git-branch", "Update channel")
+            .help(help)
+            .control(
+                div()
+                    .flex()
+                    .flex_none()
+                    .h_7()
+                    .rounded(theme::RADIUS_6)
+                    .border_1()
+                    .border_color(p.control_border)
+                    .overflow_hidden()
+                    .children(segments.into_iter().enumerate().map(|(index, (channel, id, text))| {
+                        let on = chosen == channel;
+                        div()
+                            .id(id)
+                            .flex()
+                            .items_center()
+                            .h_full()
+                            .px_3()
+                            .when(index > 0, |segment| segment.border_l_1().border_color(p.control_border))
+                            .when(on, |segment| segment.bg(p.selected))
+                            .text_color(if on { p.text } else { p.text_secondary })
+                            .font_weight(if on { theme::WEIGHT_SEMIBOLD } else { theme::WEIGHT_MEDIUM })
+                            .cursor_pointer()
+                            .when(!on, |segment| segment.hover(|style| style.bg(p.hover).text_color(p.text)))
+                            .child(text)
+                            .on_click(cx.listener(move |this, _, _, cx| this.set_channel(channel, cx)))
+                            .test_support()
+                    })),
+            )
+            .render(p)
+    }
+
     /// The row of the automatic check on the settings page.
     pub(super) fn render_auto_check_settings(&self, p: Palette, cx: &mut Context<Self>) -> Stateful<Div> {
         let auto = self.updates.auto;
@@ -453,7 +538,7 @@ impl Fax {
             });
         super::settings::row("clock", "Check for updates at the start and once a day")
             .help(
-                "The check asks api.github.com for the latest release. GitHub sees \
+                "The check asks api.github.com for the newest release. GitHub sees \
                  your IP address and the version of Fax.",
             )
             .control(checkbox)
@@ -473,7 +558,7 @@ mod tests {
     use super::State;
     use crate::ui::Fax;
     use crate::ui::scenes::find;
-    use crate::update::Version;
+    use crate::update::{Channel, Version};
 
     fn demo(cx: &mut TestAppContext) -> Entity<Fax> {
         cx.update(|cx| {
@@ -508,6 +593,34 @@ mod tests {
             assert!(fax.updates.dismissed.is_none());
             fax.toggle_auto_check(cx);
             assert!(!fax.updates.auto);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn the_channel_changes_the_update_on_offer_and_not_a_running_install(cx: &mut TestAppContext) {
+        let fax = demo(cx);
+        let window = cx.update(|cx| cx.windows()[0]);
+        let offered = |fax: &Fax| fax.updates.state.update().unwrap().version;
+        fax.update(cx, |fax, cx| fax.check_updates(false, cx));
+        cx.update_window(window, |_, window, cx| {
+            fax.update(cx, |fax, cx| {
+                assert!(!offered(fax).is_preview());
+                fax.open_settings(window, cx);
+                fax.scroll_settings_to_end();
+            });
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.click("channel-preview", cx);
+        })
+        .unwrap();
+        fax.update(cx, |fax, cx| {
+            assert_eq!(fax.updates.channel, Channel::Preview);
+            assert!(offered(fax).is_preview());
+            fax.update_key(cx);
+            fax.set_channel(Channel::Stable, cx);
+            assert_eq!(fax.updates.channel, Channel::Stable);
+            assert!(matches!(fax.updates.state, State::Installing(_)));
+            assert!(offered(fax).is_preview());
         });
     }
 

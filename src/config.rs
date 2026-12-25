@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Result, bail};
 use serde::Deserialize;
 
+use crate::update::{Channel, Version};
+
 /// The Google OAuth client of this build, if the build has one. `build.rs` makes
 /// Cargo build again when the variables change. Fax never prints these values.
 const BUILT_IN: (Option<&str>, Option<&str>) = (
@@ -44,6 +46,8 @@ struct File {
     typesafe_api_key: Option<String>,
     /// `false` turns the automatic update check off.
     check_for_updates: Option<bool>,
+    /// `true` offers previews too, `false` full releases only. See `crate::update`.
+    preview_updates: Option<bool>,
     /// The Undo Send hold in seconds. 0 is off. See `crate::hold`.
     undo_send_seconds: Option<u64>,
     /// `false` keeps the remote images of a mail blocked until a click.
@@ -261,6 +265,27 @@ pub fn save_update_check(on: bool) -> Result<()> {
     write_fields(&path(), &[("check_for_updates", Some(on.into()))])
 }
 
+/// The update channel. Without a choice in `config.json`, it is the kind of the
+/// running version: a preview gets the next preview. A test build reads no file of
+/// the user.
+pub fn update_channel() -> Channel {
+    let choice = if cfg!(test) { None } else { read(&path()).preview_updates };
+    if choice.unwrap_or(Version::running().is_preview()) {
+        Channel::Preview
+    } else {
+        Channel::Stable
+    }
+}
+
+/// Save the update channel in `config.json`. A test build writes no file of the user.
+pub fn save_update_channel(channel: Channel) -> Result<()> {
+    if cfg!(test) {
+        bail!("A test build writes no configuration");
+    }
+    let preview = channel == Channel::Preview;
+    write_fields(&path(), &[("preview_updates", Some(preview.into()))])
+}
+
 /// The Undo Send hold in seconds, from `config.json`. A test build reads no file
 /// of the user and gets the default.
 pub fn undo_send_seconds() -> u64 {
@@ -461,6 +486,7 @@ mod tests {
             google_client_secret: secret.map(Into::into),
             typesafe_api_key: key.map(Into::into),
             check_for_updates: None,
+            preview_updates: None,
             undo_send_seconds: None,
             show_images: None,
             notify_new_mail: None,
@@ -801,6 +827,9 @@ mod tests {
         assert_eq!(read(&path).check_for_updates, Some(false));
         assert_eq!(client(&loaded(&path, &keychain)), pair("id", "secret"));
         write_fields(&path, &[("check_for_updates", Some(true.into()))]).unwrap();
+        assert_eq!(read(&path).check_for_updates, Some(true));
+        write_fields(&path, &[("preview_updates", Some(true.into()))]).unwrap();
+        assert_eq!(read(&path).preview_updates, Some(true));
         assert_eq!(read(&path).check_for_updates, Some(true));
         std::fs::remove_dir_all(dir).unwrap();
     }
