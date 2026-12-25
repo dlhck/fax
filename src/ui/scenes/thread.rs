@@ -55,7 +55,7 @@ const DARK_COLORS: &str = "(() => { const dark = matchMedia('(prefers-color-sche
     const after = getComputedStyle(R.querySelector('.fax-mail'), '::after'); \
     const filter = after.backdropFilter || after.webkitBackdropFilter; \
     const z = (id) => getComputedStyle(R.getElementById(id)).zIndex; \
-    return (dark ? filter === 'invert(0.92) hue-rotate(180deg)' && z('photo') === '1' && z('night') === '1' \
+    return (dark ? filter === 'invert(0.965) hue-rotate(180deg)' && z('photo') === '1' && z('night') === '1' \
       : after.content === 'none' && z('photo') === 'auto') || [dark, filter, after.content, z('photo')].join(); })()";
 
 /// No layer is over the mail.

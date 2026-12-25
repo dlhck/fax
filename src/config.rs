@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Result, bail};
 use serde::Deserialize;
 
+use crate::theme::Scheme;
 use crate::update::{Channel, Version};
 
 /// The Google OAuth client of this build, if the build has one. `build.rs` makes
@@ -62,6 +63,8 @@ struct File {
     sound_sent: Option<bool>,
     /// `true` shows notifications only for the mail that Jev puts in "Action required".
     notify_action_only: Option<bool>,
+    /// The id of the theme. See `theme::Scheme`.
+    theme: Option<String>,
 }
 
 /// A secret in the keychain. Tests use a fake, so that no test reaches the
@@ -392,6 +395,21 @@ pub fn save_notify_action_only(on: bool) -> Result<()> {
     write_fields(&path(), &[("notify_action_only", Some(on.into()))])
 }
 
+/// The theme, from `config.json`. No theme or an unknown one gives the default. A
+/// test build reads no file of the user.
+pub fn scheme() -> Scheme {
+    let id = if cfg!(test) { None } else { read(&path()).theme };
+    Scheme::from_id(&id.unwrap_or_default())
+}
+
+/// Save the theme in `config.json`. A test build writes no file of the user.
+pub fn save_scheme(scheme: Scheme) -> Result<()> {
+    if cfg!(test) {
+        bail!("A test build writes no configuration");
+    }
+    write_fields(&path(), &[("theme", Some(scheme.id().into()))])
+}
+
 /// Write the client id, and remove a client secret of an older version.
 fn write_client(path: &Path, id: &str) -> Result<()> {
     write_fields(
@@ -494,6 +512,7 @@ mod tests {
             sound_new_mail: None,
             sound_sent: None,
             notify_action_only: None,
+            theme: None,
         }
     }
 
@@ -850,6 +869,17 @@ mod tests {
     }
 
     #[test]
+    fn the_theme_keeps_the_other_fields() {
+        let (dir, path) = temp_config();
+        write_fields(&path, &[("google_client_id", Some("id".into()))]).unwrap();
+        assert_eq!(read(&path).theme, None);
+        write_fields(&path, &[("theme", Some(Scheme::Orchid.id().into()))]).unwrap();
+        assert_eq!(Scheme::from_id(&read(&path).theme.unwrap()), Scheme::Orchid);
+        assert_eq!(read(&path).google_client_id.as_deref(), Some("id"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn images_show_unless_the_file_turns_them_off() {
         let (dir, path) = temp_config();
         assert_eq!(read(&path).show_images, None);
@@ -919,6 +949,8 @@ mod tests {
         assert!(checks_updates());
         assert!(save_undo_send(30).is_err());
         assert_eq!(undo_send_seconds(), 10);
+        assert!(save_scheme(Scheme::Paper).is_err());
+        assert_eq!(scheme(), Scheme::Graphite);
         assert!(save_client("id", "secret").is_err());
         assert!(remove_client().is_err());
         assert!(keychain().is_err());

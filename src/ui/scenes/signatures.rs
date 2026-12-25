@@ -91,14 +91,14 @@ struct Defaults;
 
 impl Act for Defaults {
     fn play(&self, fax: &mut Fax, _: &mut Window, cx: &mut Context<Fax>) {
-        fax.scroll_settings_to(760.);
+        fax.scroll_settings_to(826.);
         cx.notify();
     }
 }
 
 impl Act for Section {
     fn play(&self, fax: &mut Fax, _: &mut Window, cx: &mut Context<Fax>) {
-        fax.scroll_settings_to(330.);
+        fax.scroll_settings_to(396.);
         cx.notify();
     }
 }

@@ -39,7 +39,7 @@ const SIGNATURE_LAYER: &str = "(() => { const sig = document.querySelector('[dat
     const after = getComputedStyle(sig, '::after'); \
     const filter = after.backdropFilter || after.webkitBackdropFilter; \
     const dark = document.documentElement.classList.contains('dark'); \
-    return (dark ? filter === 'invert(0.92) hue-rotate(180deg)' : after.content === 'none') \
+    return (dark ? filter === 'invert(0.965) hue-rotate(180deg)' : after.content === 'none') \
       && document.querySelectorAll('[data-fax-signature]').length === 1 \
       && ![...sig.querySelectorAll('[style]')].some((e) => /url\\s*\\(/i.test(e.getAttribute('style'))) \
       || [dark, filter, after.content, sig.innerHTML].join(); })()";

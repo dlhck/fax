@@ -1,8 +1,10 @@
 //! The colors, sizes and shadows of Fax.
 //!
-//! The colors come from the app icon: warm paper, black ink and one blue. The
-//! neutral colors have the hue of paper (85) and little chroma. Only the
-//! blue marks the active and unread items.
+//! A `Scheme` is a theme that the user can choose. Each one has a light and a
+//! dark palette, and macOS sets which one shows. A palette has one accent (the
+//! `brand` colors) that marks the active and unread items. `Tones` has the
+//! colors that differ between the themes. `Palette::from_light` and
+//! `Palette::from_dark` derive the fills and the edges from them.
 //!
 //! The values are OKLCH. `oklch` converts each one to sRGB, as a browser does
 //! on an sRGB display: the channels that are out of gamut are clipped, and
@@ -61,6 +63,47 @@ struct Oklch(f64, f64, f64);
 
 const WHITE: Oklch = Oklch(1., 0., 0.);
 const BLACK: Oklch = Oklch(0., 0., 0.);
+
+/// A theme. `ui/appearance.rs` has its row on the settings page.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Scheme {
+    /// Neutral greys and one blue, from the default theme of T3 Code
+    /// (`packages/shared/src/themePalettes.ts` of `pingdotgg/t3code`, MIT).
+    #[default]
+    Graphite,
+    /// Pink and plum, from the theme "T3 Chat" of the same file.
+    Orchid,
+    /// Warm paper, black ink and the blue of the app icon. The neutral colors
+    /// have the hue of paper (85) and little chroma.
+    Paper,
+}
+
+impl Scheme {
+    pub const ALL: [Self; 3] = [Self::Graphite, Self::Orchid, Self::Paper];
+
+    /// The name on the settings page.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Graphite => "Graphite",
+            Self::Orchid => "Orchid",
+            Self::Paper => "Paper",
+        }
+    }
+
+    /// The value of `theme` in `config.json`.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Graphite => "graphite",
+            Self::Orchid => "orchid",
+            Self::Paper => "paper",
+        }
+    }
+
+    /// The theme with this id. An unknown id gives the default.
+    pub fn from_id(id: &str) -> Self {
+        Self::ALL.into_iter().find(|scheme| scheme.id() == id).unwrap_or_default()
+    }
+}
 
 // The blue of the icon.
 const BRAND_500: Oklch = Oklch(0.71, 0.17, 243.);
@@ -206,42 +249,181 @@ pub struct Palette {
     pub violet: Hsla,
     pub gold: Hsla,
     pub red: Hsla,
+    scheme: Scheme,
     dark: bool,
 }
+
+/// The colors of one palette that differ between the themes. The fields have the
+/// meaning of those of `Palette`.
+struct Tones {
+    bg: Oklch,
+    panel: Oklch,
+    elevated: Oklch,
+    sidebar_active: Oklch,
+    text: Oklch,
+    text_secondary: Oklch,
+    text_tertiary: Oklch,
+    text_quaternary: Oklch,
+    brand: Oklch,
+    brand_text: Oklch,
+    brand_fill: Oklch,
+    brand_foreground: Oklch,
+    primary: Oklch,
+    primary_text: Oklch,
+    destructive_text: Oklch,
+}
+
+const GRAPHITE_LIGHT: Tones = Tones {
+    bg: Oklch(0.985, 0., 0.),
+    panel: Oklch(0.991, 0., 0.),
+    elevated: WHITE,
+    sidebar_active: Oklch(0.945, 0.002, 286.),
+    text: Oklch(0.274, 0.006, 286.),
+    text_secondary: Oklch(0.4, 0.014, 286.),
+    text_tertiary: Oklch(0.505, 0.016, 286.),
+    text_quaternary: Oklch(0.68, 0.015, 286.),
+    brand: Oklch(0.488, 0.217, 264.),
+    brand_text: Oklch(0.488, 0.217, 264.),
+    brand_fill: Oklch(0.488, 0.217, 264.),
+    brand_foreground: WHITE,
+    primary: Oklch(0.488, 0.217, 264.),
+    primary_text: WHITE,
+    destructive_text: Oklch(0.52, 0.19, 28.),
+};
+
+const GRAPHITE_DARK: Tones = Tones {
+    bg: BLACK,
+    panel: Oklch(0.145, 0., 0.),
+    elevated: Oklch(0.178, 0., 0.),
+    sidebar_active: Oklch(0.22, 0.002, 197.),
+    text: Oklch(0.97, 0., 0.),
+    text_secondary: Oklch(0.86, 0., 0.),
+    text_tertiary: Oklch(0.69, 0., 0.),
+    text_quaternary: Oklch(0.5, 0., 0.),
+    brand: Oklch(0.571, 0.21, 264.),
+    brand_text: Oklch(0.707, 0.165, 254.6),
+    brand_fill: Oklch(0.571, 0.21, 264.),
+    brand_foreground: WHITE,
+    primary: Oklch(0.571, 0.21, 264.),
+    primary_text: WHITE,
+    destructive_text: Oklch(0.72, 0.17, 25.),
+};
+
+const ORCHID_LIGHT: Tones = Tones {
+    bg: Oklch(0.94, 0.027, 322.6),
+    panel: Oklch(0.982, 0.01, 325.7),
+    elevated: WHITE,
+    sidebar_active: Oklch(0.985, 0.006, 325.),
+    text: Oklch(0.326, 0.116, 325.),
+    text_secondary: Oklch(0.4, 0.1, 322.),
+    text_tertiary: Oklch(0.48, 0.11, 335.),
+    text_quaternary: Oklch(0.66, 0.07, 323.),
+    brand: Oklch(0.592, 0.218, 0.6),
+    brand_text: Oklch(0.48, 0.185, 354.5),
+    brand_fill: Oklch(0.52, 0.195, 0.3),
+    brand_foreground: WHITE,
+    primary: Oklch(0.52, 0.195, 0.3),
+    primary_text: WHITE,
+    destructive_text: Oklch(0.48, 0.18, 20.),
+};
+
+const ORCHID_DARK: Tones = Tones {
+    bg: Oklch(0.186, 0.019, 322.),
+    panel: Oklch(0.228, 0.02, 307.5),
+    elevated: Oklch(0.28, 0.022, 309.5),
+    sidebar_active: Oklch(0.262, 0.03, 330.),
+    text: Oklch(0.981, 0.004, 301.4),
+    text_secondary: Oklch(0.88, 0.031, 320.),
+    text_tertiary: Oklch(0.75, 0.03, 320.),
+    text_quaternary: Oklch(0.56, 0.03, 308.),
+    brand: Oklch(0.68, 0.19, 0.6),
+    brand_text: Oklch(0.8, 0.12, 350.),
+    brand_fill: Oklch(0.461, 0.185, 4.1),
+    brand_foreground: Oklch(0.95, 0.03, 343.7),
+    primary: Oklch(0.461, 0.185, 4.1),
+    primary_text: Oklch(0.95, 0.03, 343.7),
+    destructive_text: Oklch(0.75, 0.15, 25.),
+};
+
+const PAPER_LIGHT: Tones = Tones {
+    bg: PAPER_WINDOW,
+    panel: PAPER_PANEL,
+    elevated: PAPER_RAISED,
+    sidebar_active: NEUTRAL_100,
+    text: NEUTRAL_900,
+    text_secondary: Oklch(0.37, 0.007, 85.),
+    text_tertiary: Oklch(0.5, 0.008, 85.),
+    text_quaternary: NEUTRAL_400,
+    brand: BRAND_600,
+    brand_text: BRAND_800,
+    brand_fill: BRAND_500,
+    brand_foreground: NEUTRAL_950,
+    primary: NEUTRAL_900,
+    primary_text: NEUTRAL_50,
+    destructive_text: Oklch(0.52, 0.19, 28.),
+};
+
+const PAPER_DARK: Tones = Tones {
+    bg: NEUTRAL_900,
+    panel: INK_PANEL,
+    elevated: INK_RAISED,
+    sidebar_active: NEUTRAL_800,
+    text: Oklch(0.955, 0.007, 85.),
+    text_secondary: NEUTRAL_200,
+    text_tertiary: Oklch(0.715, 0.008, 85.),
+    text_quaternary: NEUTRAL_500,
+    brand: BRAND_500,
+    brand_text: BRAND_500,
+    brand_fill: BRAND_500,
+    brand_foreground: NEUTRAL_950,
+    primary: NEUTRAL_100,
+    primary_text: NEUTRAL_900,
+    destructive_text: Oklch(0.72, 0.17, 25.),
+};
 
 impl Global for Palette {}
 
 impl Palette {
-    pub(crate) fn dark() -> Self {
-        let foreground = Oklch(0.955, 0.007, 85.);
+    pub fn new(scheme: Scheme, dark: bool) -> Self {
+        match (scheme, dark) {
+            (Scheme::Graphite, false) => Self::from_light(scheme, GRAPHITE_LIGHT),
+            (Scheme::Graphite, true) => Self::from_dark(scheme, GRAPHITE_DARK),
+            (Scheme::Orchid, false) => Self::from_light(scheme, ORCHID_LIGHT),
+            (Scheme::Orchid, true) => Self::from_dark(scheme, ORCHID_DARK),
+            (Scheme::Paper, false) => Self::from_light(scheme, PAPER_LIGHT),
+            (Scheme::Paper, true) => Self::from_dark(scheme, PAPER_DARK),
+        }
+    }
+
+    fn from_dark(scheme: Scheme, t: Tones) -> Self {
         Self {
-            bg: solid(NEUTRAL_900),
-            panel: solid(INK_PANEL),
-            elevated: solid(INK_RAISED),
-            menu: solid(INK_RAISED),
-            hover: alpha(foreground, 0.03),
-            selected: alpha(foreground, 0.06),
-            accent: alpha(foreground, 0.095),
-            code: alpha(foreground, 0.07),
-            field: alpha(foreground, 0.06),
-            sidebar_active: solid(NEUTRAL_800),
+            bg: solid(t.bg),
+            panel: solid(t.panel),
+            elevated: solid(t.elevated),
+            menu: solid(t.elevated),
+            hover: alpha(t.text, 0.03),
+            selected: alpha(t.text, 0.06),
+            accent: alpha(t.text, 0.095),
+            code: alpha(t.text, 0.07),
+            field: alpha(t.text, 0.06),
+            sidebar_active: solid(t.sidebar_active),
             border: alpha(WHITE, 0.075),
             border_strong: alpha(WHITE, 0.13),
-            control_border: alpha(foreground, 0.4),
-            text: solid(foreground),
-            text_secondary: solid(NEUTRAL_200),
-            text_tertiary: solid(Oklch(0.715, 0.008, 85.)),
-            text_quaternary: solid(NEUTRAL_500),
-            brand: solid(BRAND_500),
-            brand_text: solid(BRAND_500),
-            brand_fill: solid(BRAND_500),
-            brand_foreground: solid(NEUTRAL_950),
-            primary: solid(NEUTRAL_100),
-            primary_text: solid(NEUTRAL_900),
-            primary_hover: mix(NEUTRAL_100, NEUTRAL_900, 0.14),
+            control_border: alpha(t.text, 0.4),
+            text: solid(t.text),
+            text_secondary: solid(t.text_secondary),
+            text_tertiary: solid(t.text_tertiary),
+            text_quaternary: solid(t.text_quaternary),
+            brand: solid(t.brand),
+            brand_text: solid(t.brand_text),
+            brand_fill: solid(t.brand_fill),
+            brand_foreground: solid(t.brand_foreground),
+            primary: solid(t.primary),
+            primary_text: solid(t.primary_text),
+            primary_hover: mix(t.primary, t.bg, 0.14),
             destructive: solid(DESTRUCTIVE_500),
             destructive_foreground: solid(DESTRUCTIVE_50),
-            destructive_text: solid(Oklch(0.72, 0.17, 25.)),
+            destructive_text: solid(t.destructive_text),
             scrim: alpha(BLACK, 0.45),
             scrim_subtle: alpha(BLACK, 0.42),
             scrollbar: alpha(WHITE, 0.075),
@@ -251,55 +433,60 @@ impl Palette {
             violet: solid(VIZ_3),
             gold: solid(VIZ_4),
             red: solid(VIZ_5),
+            scheme,
             dark: true,
         }
     }
 
-    pub(crate) fn light() -> Self {
-        let foreground = NEUTRAL_900;
+    fn from_light(scheme: Scheme, t: Tones) -> Self {
         Self {
-            bg: solid(PAPER_WINDOW),
-            panel: solid(PAPER_PANEL),
-            elevated: solid(PAPER_RAISED),
-            menu: solid(PAPER_RAISED),
-            hover: alpha(foreground, 0.0275),
-            selected: alpha(foreground, 0.055),
-            accent: alpha(foreground, 0.085),
-            code: alpha(foreground, 0.07),
-            field: alpha(foreground, 0.03),
-            sidebar_active: solid(NEUTRAL_100),
-            border: alpha(foreground, 0.0975),
-            border_strong: alpha(foreground, 0.18),
-            control_border: solid(Oklch(0.62, 0.008, 85.)),
-            text: solid(foreground),
-            text_secondary: solid(Oklch(0.37, 0.007, 85.)),
-            text_tertiary: solid(Oklch(0.5, 0.008, 85.)),
-            text_quaternary: solid(NEUTRAL_400),
-            brand: solid(BRAND_600),
-            brand_text: solid(BRAND_800),
-            brand_fill: solid(BRAND_500),
-            brand_foreground: solid(NEUTRAL_950),
-            primary: solid(NEUTRAL_900),
-            primary_text: solid(NEUTRAL_50),
-            primary_hover: mix(NEUTRAL_900, PAPER_WINDOW, 0.14),
+            bg: solid(t.bg),
+            panel: solid(t.panel),
+            elevated: solid(t.elevated),
+            menu: solid(t.elevated),
+            hover: alpha(t.text, 0.0275),
+            selected: alpha(t.text, 0.055),
+            accent: alpha(t.text, 0.085),
+            code: alpha(t.text, 0.07),
+            field: alpha(t.text, 0.03),
+            sidebar_active: solid(t.sidebar_active),
+            border: alpha(t.text, 0.0975),
+            border_strong: alpha(t.text, 0.18),
+            control_border: solid(Oklch(0.62, t.text_tertiary.1, t.text_tertiary.2)),
+            text: solid(t.text),
+            text_secondary: solid(t.text_secondary),
+            text_tertiary: solid(t.text_tertiary),
+            text_quaternary: solid(t.text_quaternary),
+            brand: solid(t.brand),
+            brand_text: solid(t.brand_text),
+            brand_fill: solid(t.brand_fill),
+            brand_foreground: solid(t.brand_foreground),
+            primary: solid(t.primary),
+            primary_text: solid(t.primary_text),
+            primary_hover: mix(t.primary, t.bg, 0.14),
             destructive: solid(DESTRUCTIVE_500),
             destructive_foreground: solid(DESTRUCTIVE_50),
-            destructive_text: solid(Oklch(0.52, 0.19, 28.)),
+            destructive_text: solid(t.destructive_text),
             scrim: alpha(BLACK, 0.45),
             scrim_subtle: alpha(BLACK, 0.18),
-            scrollbar: alpha(foreground, 0.0975),
+            scrollbar: alpha(t.text, 0.0975),
             yellow: solid(Oklch(0.74, 0.16, 62.)),
             blue: solid(VIZ_1),
             green: solid(VIZ_2),
             violet: solid(VIZ_3),
             gold: solid(VIZ_4),
             red: solid(VIZ_5),
+            scheme,
             dark: false,
         }
     }
 
     pub fn is_dark(&self) -> bool {
         self.dark
+    }
+
+    pub fn scheme(&self) -> Scheme {
+        self.scheme
     }
 
     /// For menus, popups, dialogs and notices: a 1 px
@@ -320,9 +507,9 @@ impl Palette {
         } else {
             // The light shadows are tinted with the light `text`.
             vec![
-                shadow(alpha(NEUTRAL_900, 0.1), 0., 0., 1.),
-                shadow(alpha(NEUTRAL_900, 0.18), 12., 32., -8.),
-                shadow(alpha(NEUTRAL_900, 0.08), 4., 8., -4.),
+                shadow(self.text.opacity(0.1), 0., 0., 1.),
+                shadow(self.text.opacity(0.18), 12., 32., -8.),
+                shadow(self.text.opacity(0.08), 4., 8., -4.),
             ]
         }
     }
@@ -340,8 +527,8 @@ impl Palette {
             vec![shadow(alpha(BLACK, 0.2), 0.)]
         } else {
             vec![
-                shadow(alpha(NEUTRAL_900, 0.04), 0.),
-                shadow(alpha(NEUTRAL_900, 0.04), 2.),
+                shadow(self.text.opacity(0.04), 0.),
+                shadow(self.text.opacity(0.04), 2.),
             ]
         }
     }
@@ -359,38 +546,51 @@ pub fn css(color: Hsla) -> String {
 }
 
 /// The CSS filter that shows HTML of a light design on a dark page: the
-/// signature in the editor and HTML mail. Each sRGB channel `c` becomes
-/// `P + K (c - 2Y)`, with `Y = 0.213 r + 0.715 g + 0.072 b`, `P = 0.92` and
-/// `K = 2P - 1`. Thus the luma inverts, white becomes almost the dark
-/// `panel` and black almost the dark `text`, and the differences between
-/// the channels, which give the hue, stay with 84% of their size.
-/// `editor.css` and `mail_html.rs` have this value. A test keeps them equal.
+/// signature in the editor and HTML mail. `--invert` is `P`, the `invert` of the
+/// theme. Each sRGB channel `c` becomes `P + K (c - 2Y)`, with
+/// `Y = 0.213 r + 0.715 g + 0.072 b` and `K = 2P - 1`. Thus the luma inverts,
+/// white becomes almost the dark `panel` and black almost the dark `text`, and
+/// the differences between the channels, which give the hue, stay with the part
+/// `K` of their size. `editor.css` and `mail_html.rs` have this value. A test
+/// keeps them equal.
 #[cfg(test)]
-pub const DARK_FILTER: &str = "invert(0.92) hue-rotate(180deg)";
-const DARK_P: f32 = 0.92;
-const DARK_K: f32 = 2. * DARK_P - 1.;
+pub const DARK_FILTER: &str = "invert(var(--invert)) hue-rotate(180deg)";
 
 fn luma(r: f32, g: f32, b: f32) -> f32 {
     0.213 * r + 0.715 * g + 0.072 * b
 }
 
-/// `color` after `DARK_FILTER`.
-#[cfg(test)]
-pub fn dark_filter(color: Hsla) -> Hsla {
-    let Rgba { r, g, b, a } = color.to_rgb();
-    let y = luma(r, g, b);
-    let channel = |c: f32| (DARK_P + DARK_K * (c - 2. * y)).clamp(0., 1.);
-    Rgba { r: channel(r), g: channel(g), b: channel(b), a }.into()
-}
+impl Scheme {
+    /// `P` of `DARK_FILTER`. White becomes the grey `1 - P`. That is the darkest
+    /// color that the filter makes, so the near-black panel of Graphite needs a
+    /// larger value.
+    pub fn invert(self) -> f32 {
+        match self {
+            Self::Graphite => 0.965,
+            Self::Orchid | Self::Paper => 0.92,
+        }
+    }
 
-/// The color that `DARK_FILTER` makes `color`. It is near white for a dark
-/// color. A color that the filter cannot make gives the nearest color.
-pub fn dark_source(color: Hsla) -> Hsla {
-    let Rgba { r, g, b, a } = color.to_rgb();
-    let [r, g, b] = [r, g, b].map(|c| (c - DARK_P) / DARK_K);
-    let y = luma(r, g, b);
-    let channel = |d: f32| (d - 2. * y).clamp(0., 1.);
-    Rgba { r: channel(r), g: channel(g), b: channel(b), a }.into()
+    /// `color` after `DARK_FILTER`.
+    #[cfg(test)]
+    pub fn dark_filter(self, color: Hsla) -> Hsla {
+        let (p, k) = (self.invert(), 2. * self.invert() - 1.);
+        let Rgba { r, g, b, a } = color.to_rgb();
+        let y = luma(r, g, b);
+        let channel = |c: f32| (p + k * (c - 2. * y)).clamp(0., 1.);
+        Rgba { r: channel(r), g: channel(g), b: channel(b), a }.into()
+    }
+
+    /// The color that `DARK_FILTER` makes `color`. It is near white for a dark
+    /// color. A color that the filter cannot make gives the nearest color.
+    pub fn dark_source(self, color: Hsla) -> Hsla {
+        let (p, k) = (self.invert(), 2. * self.invert() - 1.);
+        let Rgba { r, g, b, a } = color.to_rgb();
+        let [r, g, b] = [r, g, b].map(|c| (c - p) / k);
+        let y = luma(r, g, b);
+        let channel = |d: f32| (d - 2. * y).clamp(0., 1.);
+        Rgba { r: channel(r), g: channel(g), b: channel(b), a }.into()
+    }
 }
 
 pub fn palette(cx: &App) -> Palette {
@@ -404,18 +604,14 @@ pub fn load_fonts(cx: &App) {
         .expect("the bundled font loads");
 }
 
-/// Set the palette for the appearance and give the same tokens to the
-/// gpui-kit controls (inputs, scrollbars).
-pub fn apply(appearance: WindowAppearance, cx: &mut App) {
+/// Set the palette of the theme for the appearance and give the same tokens to
+/// the gpui-kit controls (inputs, scrollbars).
+pub fn apply(scheme: Scheme, appearance: WindowAppearance, cx: &mut App) {
     let dark = matches!(
         appearance,
         WindowAppearance::Dark | WindowAppearance::VibrantDark
     );
-    let p = if dark {
-        Palette::dark()
-    } else {
-        Palette::light()
-    };
+    let p = Palette::new(scheme, dark);
     cx.set_global(p);
 
     Theme::change(
@@ -463,32 +659,50 @@ mod tests {
     use gpui_kit::{Hsla, Rgba};
 
     use super::{
-        BLACK, BRAND_500, BRAND_600, NEUTRAL_900, Oklch, Palette, PAPER_WINDOW, WHITE, alpha, css,
-        dark_filter, dark_source, mix, solid,
+        BLACK, BRAND_500, BRAND_600, NEUTRAL_900, Oklch, Palette, PAPER_WINDOW, Scheme, WHITE, alpha, css, mix,
+        solid,
     };
+
+    /// Each palette with a name for the failures.
+    fn palettes() -> impl Iterator<Item = (String, Palette)> {
+        Scheme::ALL.into_iter().flat_map(|scheme| {
+            [false, true].map(|dark| (format!("{scheme:?} dark={dark}"), Palette::new(scheme, dark)))
+        })
+    }
+
+    #[test]
+    fn a_theme_has_an_id_and_an_unknown_id_is_the_default() {
+        for scheme in Scheme::ALL {
+            assert_eq!(Scheme::from_id(scheme.id()), scheme);
+        }
+        assert_eq!(Scheme::from_id("sepia"), Scheme::Graphite);
+    }
 
     #[test]
     fn the_dark_filter_inverts_the_luma_and_keeps_the_hue() {
         let rgb = |hex: u32| -> Hsla { gpui_kit::rgb(hex).into() };
         // White becomes almost the dark panel, black almost the dark text.
-        assert_eq!(css(dark_filter(rgb(0xffffff))), "#141414");
-        assert_eq!(css(dark_filter(rgb(0x000000))), "#ebebeb");
+        assert_eq!(css(Scheme::Paper.dark_filter(rgb(0xffffff))), "#141414");
+        assert_eq!(css(Scheme::Paper.dark_filter(rgb(0x000000))), "#ebebeb");
         // A dark green becomes a light green: green stays the largest channel.
-        let Rgba { r, g, b, .. } = dark_filter(rgb(0x14532d)).to_rgb();
+        let Rgba { r, g, b, .. } = Scheme::Paper.dark_filter(rgb(0x14532d)).to_rgb();
         assert!(g > r && g > b && g > 0.7, "{r} {g} {b}");
         // The filter makes the source of each color of the editor and of the
         // mail view that color again.
-        let p = Palette::dark();
-        for color in [p.panel, p.elevated, p.text_secondary] {
-            let back = dark_filter(dark_source(color)).to_rgb();
-            let want = color.to_rgb();
-            for (a, b) in [(back.r, want.r), (back.g, want.g), (back.b, want.b)] {
-                assert!((a - b).abs() < 1.5 / 255., "{} gives {}", css(color), css(back.into()));
+        for scheme in Scheme::ALL {
+            let p = Palette::new(scheme, true);
+            for color in [p.panel, p.elevated, p.text_secondary] {
+                let back = scheme.dark_filter(scheme.dark_source(color)).to_rgb();
+                let want = color.to_rgb();
+                for (a, b) in [(back.r, want.r), (back.g, want.g), (back.b, want.b)] {
+                    assert!((a - b).abs() < 1.5 / 255., "{scheme:?}: {} gives {}", css(color), css(back.into()));
+                }
             }
         }
+        let p = Palette::new(Scheme::Paper, true);
         // The link color is too saturated for the filter. It gives the
         // nearest color, a light blue.
-        assert_eq!(css(dark_filter(dark_source(p.brand_text))), "#2199ee");
+        assert_eq!(css(Scheme::Paper.dark_filter(Scheme::Paper.dark_source(p.brand_text))), "#2199ee");
     }
 
     fn hex(color: Oklch) -> String {
@@ -548,7 +762,7 @@ mod tests {
     /// dark, holds 4.5:1.
     #[test]
     fn text_holds_contrast_on_its_surfaces() {
-        for (mode, p) in [("light", Palette::light()), ("dark", Palette::dark())] {
+        for (mode, p) in palettes() {
             let surfaces = [
                 ("bg", p.bg),
                 ("panel", p.panel),
@@ -615,15 +829,15 @@ mod tests {
     /// The marks that are not text hold 3:1 in light and in dark mode.
     #[test]
     fn marks_hold_contrast() {
-        for p in [Palette::light(), Palette::dark()] {
+        for (mode, p) in palettes() {
             for surface in [p.panel, p.elevated] {
                 for fill in [surface.to_rgb(), over(p.selected, surface)] {
                     let ratio = contrast(p.brand.to_rgb(), fill);
-                    assert!(ratio >= 3., "brand mark is {ratio:.2}:1");
+                    assert!(ratio >= 3., "{mode}: brand mark is {ratio:.2}:1");
                 }
             }
             let ratio = contrast(over(p.control_border, p.menu), p.menu.to_rgb());
-            assert!(ratio >= 3., "control_border is {ratio:.2}:1");
+            assert!(ratio >= 3., "{mode}: control_border is {ratio:.2}:1");
         }
     }
 }

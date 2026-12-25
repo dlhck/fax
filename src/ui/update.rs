@@ -563,7 +563,7 @@ mod tests {
     fn demo(cx: &mut TestAppContext) -> Entity<Fax> {
         cx.update(|cx| {
             gpui_kit::init(cx);
-            crate::theme::apply(WindowAppearance::Dark, cx);
+            crate::theme::apply(Default::default(), WindowAppearance::Dark, cx);
         });
         let scene = find("inbox").unwrap();
         let (_, fax) = cx.update(|cx| {

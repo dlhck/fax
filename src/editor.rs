@@ -244,17 +244,18 @@ fn properties(kind: Kind, p: Palette, dark: bool) -> String {
         // The signature has `DARK_FILTER` on a dark page. The filter makes
         // these colors the background, the text and the link color of the
         // editor.
-        ("signature-bg", theme::dark_source(p.elevated)),
-        ("signature-text", theme::dark_source(p.text_secondary)),
-        ("signature-link", theme::dark_source(p.brand_text)),
+        ("signature-bg", p.scheme().dark_source(p.elevated)),
+        ("signature-text", p.scheme().dark_source(p.text_secondary)),
+        ("signature-link", p.scheme().dark_source(p.brand_text)),
     ];
     let mut css = format!(
         ":root {{ color-scheme: {}; --padding: {padding}; --placeholder: {}; \
-         --size: {}px; --line: {}px;",
+         --size: {}px; --line: {}px; --invert: {};",
         if dark { "dark" } else { "light" },
         js_string(placeholder),
         f32::from(theme::TEXT_REGULAR),
         f32::from(theme::LINE_REGULAR),
+        p.scheme().invert(),
     );
     for (name, color) in colors {
         css.push_str(&format!(" --{name}: {};", theme::css(color)));
@@ -1106,13 +1107,14 @@ mod tests {
 
     #[test]
     fn the_signature_has_the_dark_filter_only_on_a_dark_page() {
-        use crate::theme::{DARK_FILTER, Palette, css, dark_source};
+        use crate::theme::{DARK_FILTER, Palette, Scheme, css};
         assert_eq!(super::STYLE.matches(&format!("backdrop-filter: {DARK_FILTER};")).count(), 2);
         assert!(super::STYLE.contains(".dark [data-fax-signature]::after {"));
-        let p = Palette::dark();
+        let p = Palette::new(Scheme::Graphite, true);
         let properties = super::properties(Kind::Compose, p, true);
+        assert!(properties.contains(" --invert: 0.965;"));
         for (name, color) in [("bg", p.elevated), ("text", p.text_secondary), ("link", p.brand_text)] {
-            let value = format!(" --signature-{name}: {};", css(dark_source(color)));
+            let value = format!(" --signature-{name}: {};", css(p.scheme().dark_source(color)));
             assert!(properties.contains(&value), "{properties} has no `{value}`");
         }
     }
@@ -1175,7 +1177,7 @@ mod tests {
     fn takes_the_parts_only_after_it_asked_for_them(cx: &mut TestAppContext) {
         let (window, editor) = cx.update(|cx| {
             gpui_kit::init(cx);
-            crate::theme::apply(gpui_kit::WindowAppearance::Dark, cx);
+            crate::theme::apply(Default::default(), gpui_kit::WindowAppearance::Dark, cx);
             gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
                 cx.new(|cx| Editor::new(Kind::Compose, None, window, cx))
             })
@@ -1222,7 +1224,7 @@ mod tests {
     fn inserts_markdown_at_the_caret_and_gives_the_body_without_the_signature(cx: &mut TestAppContext) {
         let (window, editor) = cx.update(|cx| {
             gpui_kit::init(cx);
-            crate::theme::apply(gpui_kit::WindowAppearance::Dark, cx);
+            crate::theme::apply(Default::default(), gpui_kit::WindowAppearance::Dark, cx);
             gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
                 let signature = Some(crate::signature::Signature::new("<p>Ann Lee</p>".into()));
                 cx.new(|cx| Editor::new(Kind::Compose, signature, window, cx))

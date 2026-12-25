@@ -19,6 +19,7 @@ use crate::editor::{self, Editor, EditorEvent, Parts};
 use crate::gmail::Gmail;
 use crate::{demo, markdown, signature};
 
+mod appearance;
 mod attachments;
 mod compose;
 mod context_menu;
@@ -54,6 +55,7 @@ mod update;
 
 /// The scenes of each feature file, in the order of `--scenes`.
 const FEATURES: &[&[Scene]] = &[
+    appearance::SCENES,
     attachments::SCENES,
     compose::SCENES,
     context_menu::SCENES,
@@ -1032,7 +1034,7 @@ mod tests {
         cx.update(|cx| {
             gpui_kit::init(cx);
             theme::load_fonts(cx);
-            theme::apply(WindowAppearance::Dark, cx);
+            theme::apply(Default::default(), WindowAppearance::Dark, cx);
         });
         for scene in all() {
             let (window, fax) = cx.update(|cx| {

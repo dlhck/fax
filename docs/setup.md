@@ -85,7 +85,17 @@ Fax reads the Google client from the first source that has a client ID:
 
 The client ID and the secret come from the same source. A source with an ID and no secret is an error. Fax keeps the refresh token in the macOS keychain. The sign-out button removes it.
 
-In the section **Account** of the settings page (`⌘,`), **Sign out** removes the refresh token, and **Remove** removes the client of `config.json` and its secret in the keychain, signs out and shows the setup screen. Sign out and Remove delete the data of the account: the Jev answers, the contacts, the smart filters, `held.json`, `scheduled.json` and the [local mail](privacy.md#local-mail). They keep the Jev key, `check_for_updates`, `preview_updates`, `undo_send_seconds` and `show_images`. A client of the environment variables or of the build cannot be removed there.
+In the section **Account** of the settings page (`⌘,`), **Sign out** removes the refresh token, and **Remove** removes the client of `config.json` and its secret in the keychain, signs out and shows the setup screen. Sign out and Remove delete the data of the account: the Jev answers, the contacts, the smart filters, `held.json`, `scheduled.json` and the [local mail](privacy.md#local-mail). They keep the Jev key, `check_for_updates`, `preview_updates`, `undo_send_seconds`, `show_images` and `theme`. A client of the environment variables or of the build cannot be removed there.
+
+### Theme
+
+The row **Theme** in **General** of the settings page (`⌘,`) sets the colors of the app. Fax writes the choice as `"theme"` to `config.json`:
+
+- `"graphite"`: neutral greys and one blue. This is the default, also for a file without the field or with an unknown value.
+- `"orchid"`: pink and plum.
+- `"paper"`: warm paper, black ink and the blue of the app icon.
+
+Each theme has light and dark colors. Fax follows the appearance of macOS. A change applies at once, also to the open mail and the editor.
 
 ### Setup file
 

@@ -5,7 +5,7 @@
 Headless tests do not show pixels. If you change the UI, you must look at it.
 
 1. Render the scenes that your change affects, in dark and in light.
-2. Open each image and look at it. Look for overlap, clipped text, wrong colors or contrast, bad alignment, wrong spacing and popups in the wrong place. The colors and sizes must be those of `src/theme.rs`: warm paper and ink neutrals, and one blue.
+2. Open each image and look at it. Look for overlap, clipped text, wrong colors or contrast, bad alignment, wrong spacing and popups in the wrong place. The colors and sizes must be those of the theme in `src/theme.rs`. A scene shows the default theme, Graphite: neutral greys and one blue. The `theme-…` scenes show the other themes.
 3. Fix what is wrong. Then render again.
 4. If your change adds a UI state, add a scene for it, or change a scene.
 5. In your report, name each image that you looked at.
