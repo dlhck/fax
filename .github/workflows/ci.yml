@@ -1,5 +1,7 @@
 # Tests, lints and a release build on each pull request and push.
-# The three checks run as parallel jobs. Each job has its own cache.
+# The checks run in one job, because GitHub has too few macOS runners: a job
+# that gets no runner fails the run, so each more job makes a failure more
+# probable. retry.yml starts a run again that got no runner.
 # The screenshot captures and the editor checks do not run here. See CONTRIBUTING.md.
 name: CI
 
@@ -17,18 +19,8 @@ concurrency:
 
 jobs:
   check:
-    name: ${{ matrix.name }}
     runs-on: macos-15
     timeout-minutes: 60
-    strategy:
-      matrix:
-        include:
-          - name: test
-            run: cargo test --locked --offline
-          - name: clippy
-            run: cargo clippy --locked --offline --all-targets -- -D warnings
-          - name: release-build
-            run: cargo build --locked --offline --release
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -43,9 +35,16 @@ jobs:
       # so a pull request from a fork cannot write a cache that main reads.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: ${{ matrix.name }}
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - name: Fetch crates
         run: cargo fetch --locked
-      - name: ${{ matrix.name }}
-        run: ${{ matrix.run }}
+      # Each check runs also when a check before it failed.
+      - name: clippy
+        id: clippy
+        run: cargo clippy --locked --offline --all-targets -- -D warnings
+      - name: test
+        if: ${{ !cancelled() && steps.clippy.outcome != 'skipped' }}
+        run: cargo test --locked --offline
+      - name: release-build
+        if: ${{ !cancelled() && steps.clippy.outcome != 'skipped' }}
+        run: cargo build --locked --offline --release

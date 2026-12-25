@@ -1,0 +1,56 @@
+# Start a run again when GitHub had no macOS runner for it. GitHub cancels a
+# job that gets no runner after 15 to 25 minutes, and the run fails. Such a job
+# has no steps. A run with a real failure does not start again.
+#
+# This workflow runs with the file on main and never checks out code, so a
+# pull request from a fork cannot change what it does.
+name: Retry
+
+on:
+  workflow_run:
+    workflows: [CI, Release, Build app]
+    types: [completed]
+
+permissions:
+  actions: write
+  pull-requests: read
+
+jobs:
+  retry:
+    if: github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.run_attempt < 5
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN_ID: ${{ github.event.workflow_run.id }}
+      ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+      EVENT: ${{ github.event.workflow_run.event }}
+      SHA: ${{ github.event.workflow_run.head_sha }}
+      BRANCH: ${{ github.event.workflow_run.head_branch }}
+      WORKFLOW_ID: ${{ github.event.workflow_run.workflow_id }}
+    steps:
+      - name: Start the run again if it got no runner
+        run: |
+          no_runner=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID/attempts/$ATTEMPT/jobs" --jq '
+              all(.jobs[]; .conclusion == "success" or (.conclusion == "cancelled" and (.steps | length) == 0))')
+          if [ "$no_runner" != true ]; then
+              echo "A job failed on a runner. No retry."
+              exit 0
+          fi
+          # A retry would cancel a newer run of the same branch (concurrency in ci.yml).
+          newest=$(gh api --method GET "repos/$GH_REPO/actions/workflows/$WORKFLOW_ID/runs" \
+              -f branch="$BRANCH" -f event="$EVENT" -f per_page=1 --jq '.workflow_runs[0].id')
+          if [ "$newest" != "$RUN_ID" ]; then
+              echo "The branch has a newer run. No retry."
+              exit 0
+          fi
+          # The run of a merged pull request only takes a runner from the run of main.
+          if [ "$EVENT" = pull_request ]; then
+              open=$(gh api "repos/$GH_REPO/commits/$SHA/pulls" --jq 'any(.[]; .state == "open")')
+              if [ "$open" != true ]; then
+                  echo "The pull request is closed. No retry."
+                  exit 0
+              fi
+          fi
+          gh run rerun "$RUN_ID"
