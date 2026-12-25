@@ -96,6 +96,6 @@ Report a bug or an idea in the [issues](https://github.com/dlhck/fax/issues), or
 
 ## License
 
-[Apache License 2.0](LICENSE). Copyright Vendure GmbH. [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) lists the licenses of the crates, the fonts and the icons.
+[Apache License 2.0](LICENSE). Copyright David Höck. [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) lists the licenses of the crates, the fonts and the icons.
 
 Fax is not affiliated with Google. Gmail is a trademark of Google LLC.
