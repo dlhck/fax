@@ -15,10 +15,10 @@ chrono = "0.4.45"
 dirs = "7.0.0"
 # Updates: the archive of a release is a tar.gz file.
 flate2 = "1.1.11"
-gpui-kit = "0.11.0"
-gpui-webview = "0.11.0"
-# The wry fork that gpui-webview builds on. gpui-webview does not re-export it.
-wry = { package = "lb-wry", version = "0.53.3" }
+gpui-kit = "1.1.0"
+gpui-webview = "1.1.0"
+# The web view that gpui-webview builds on. gpui-webview does not re-export it.
+wry = "0.57.3"
 html2text = "0.17.4"
 # The image of a page behind a dialog. GPUI already builds this crate.
 image = { version = "0.25.10", default-features = false }
@@ -48,4 +48,4 @@ ureq = { version = "3.5.2", features = ["json"] }
 webpki-roots = "1.0.12"
 
 [dev-dependencies]
-gpui-kit = { version = "0.11.0", features = ["test-support"] }
+gpui-kit = { version = "1.1.0", features = ["test-support"] }

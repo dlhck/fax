@@ -513,6 +513,7 @@ mod tests {
     use gpui_kit::{AppContext, Entity, TestAppContext, WindowAppearance, WindowOptions};
 
     use super::State;
+    use crate::ui::test_support::opened;
     use crate::ui::Fax;
     use crate::ui::scenes::find;
     use crate::update::{Channel, Version};
@@ -523,12 +524,12 @@ mod tests {
             crate::theme::apply(Default::default(), WindowAppearance::Dark, cx);
         });
         let scene = find("inbox").unwrap();
-        let (_, fax) = cx.update(|cx| {
+        let opening = cx.update(|cx| {
             gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
                 cx.new(|cx| Fax::demo(scene, None, window, cx))
             })
-            .unwrap()
         });
+        let (_, fax) = opened(cx, opening);
         fax
     }
 

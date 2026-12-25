@@ -1105,6 +1105,7 @@ mod tests {
     use gpui_kit::{AppContext as _, TestAppContext, WindowOptions};
 
     use super::{CSP, Editor, EditorEvent, Kind, Message, SignatureState, js_string, page, parse};
+    use crate::ui::test_support::opened;
 
     #[test]
     fn the_page_has_no_script_source_and_no_content() {
@@ -1189,14 +1190,14 @@ mod tests {
 
     #[gpui_kit::test]
     fn takes_the_parts_only_after_it_asked_for_them(cx: &mut TestAppContext) {
-        let (window, editor) = cx.update(|cx| {
+        let opening = cx.update(|cx| {
             gpui_kit::init(cx);
             crate::theme::apply(Default::default(), gpui_kit::WindowAppearance::Dark, cx);
             gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
                 cx.new(|cx| Editor::new(Kind::Compose, None, window, cx))
             })
-            .unwrap()
         });
+        let (window, editor) = opened(cx, opening);
         let events: Rc<RefCell<Vec<EditorEvent>>> = Rc::default();
         let _events = cx.update(|cx| {
             let events = events.clone();
@@ -1236,15 +1237,15 @@ mod tests {
 
     #[gpui_kit::test]
     fn inserts_markdown_at_the_caret_and_gives_the_body_without_the_signature(cx: &mut TestAppContext) {
-        let (window, editor) = cx.update(|cx| {
+        let opening = cx.update(|cx| {
             gpui_kit::init(cx);
             crate::theme::apply(Default::default(), gpui_kit::WindowAppearance::Dark, cx);
             gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
                 let signature = Some(crate::signature::Signature::new("<p>Ann Lee</p>".into()));
                 cx.new(|cx| Editor::new(Kind::Compose, signature, window, cx))
             })
-            .unwrap()
         });
+        let (window, editor) = opened(cx, opening);
         let events: Rc<RefCell<Vec<EditorEvent>>> = Rc::default();
         let _events = cx.update(|cx| {
             let events = events.clone();

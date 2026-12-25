@@ -1863,6 +1863,7 @@ mod tests {
         Ask, Composer, ComposerEvent, Field, Outgoing, Recipient, Resolution, Suggest, address, parse_address,
         split_addresses,
     };
+    use crate::ui::test_support::opened;
     use crate::theme;
 
     fn recipient(name: &str, email: &str) -> Recipient {
@@ -1879,7 +1880,7 @@ mod tests {
         signature: Option<&str>,
     ) -> (AnyWindowHandle, Entity<Composer>, Events) {
         let signature = signature.map(|html| super::Signature::new(html.into()));
-        let (window, composer) = cx.update(|cx| {
+        let opening = cx.update(|cx| {
             gpui_kit::init(cx);
             theme::load_fonts(cx);
             theme::apply(Default::default(), WindowAppearance::Dark, cx);
@@ -1898,8 +1899,8 @@ mod tests {
             gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
                 cx.new(|cx| Composer::new(suggest, signature, window, cx))
             })
-            .unwrap()
         });
+        let (window, composer) = opened(cx, opening);
         let events = Events::default();
         cx.update(|cx| {
             let events = events.clone();

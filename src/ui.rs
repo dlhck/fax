@@ -82,7 +82,7 @@ mod sound;
 mod sweep;
 pub(crate) mod templates;
 #[cfg(test)]
-mod test_support;
+pub(crate) mod test_support;
 #[cfg(test)]
 mod tests;
 mod undo_send;

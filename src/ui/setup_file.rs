@@ -756,6 +756,7 @@ mod app_tests {
     use gpui_kit::{AnyWindowHandle, AppContext, Entity, TestAppContext, WindowAppearance, WindowOptions};
 
     use super::Dialog;
+    use crate::ui::test_support::opened;
     use crate::config::{Config, KeySource};
     use crate::setup_file::SetupFile;
     use crate::ui::Fax;
@@ -765,14 +766,14 @@ mod app_tests {
         cx: &mut TestAppContext,
         build: impl FnOnce(&mut gpui_kit::Window, &mut gpui_kit::Context<Fax>) -> Fax + 'static,
     ) -> (AnyWindowHandle, Entity<Fax>) {
-        let (window, fax) = cx.update(|cx| {
+        let opening = cx.update(|cx| {
             gpui_kit::init(cx);
             crate::theme::apply(Default::default(), WindowAppearance::Dark, cx);
             gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
                 cx.new(|cx| build(window, cx))
             })
-            .unwrap()
         });
+        let (window, fax) = opened(cx, opening);
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             fax.update(cx, |fax, cx| fax.focus.focus(window, cx));

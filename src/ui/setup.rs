@@ -404,7 +404,7 @@ mod tests {
     use gpui_kit::{AppContext as _, TestAppContext, WindowAppearance, WindowOptions};
     use crate::ui::Fax;
     use crate::theme;
-    use crate::ui::test_support::{inbox, press};
+    use crate::ui::test_support::{inbox, opened, press};
 
     #[test]
     fn the_steps_name_the_client_type_and_open_the_pages_of_google_cloud() {
@@ -470,7 +470,7 @@ mod tests {
 
     #[gpui_kit::test]
     fn the_setup_screen_saves_no_file_in_a_test_build(cx: &mut TestAppContext) {
-        let (window, fax) = cx.update(|cx| {
+        let opening = cx.update(|cx| {
             gpui_kit::init(cx);
             theme::load_fonts(cx);
             theme::apply(Default::default(), WindowAppearance::Dark, cx);
@@ -481,8 +481,8 @@ mod tests {
                     fax
                 })
             })
-            .unwrap()
         });
+        let (window, fax) = opened(cx, opening);
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             fax.update(cx, |fax, cx| fax.focus_client_id(window, cx));

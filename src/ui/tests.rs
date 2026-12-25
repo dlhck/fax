@@ -12,19 +12,19 @@ use crate::jev::{Category, Triage};
 use crate::net;
 use crate::oauth::Auth;
 use crate::theme;
-use super::test_support::{config, fetch_all, fetched, ids, inbox, label, listed, listed_ids, names, open, order, press, refs, refs_of, run, scroll, thread};
+use super::test_support::{config, fetch_all, fetched, ids, inbox, label, listed, listed_ids, names, open, opened, order, press, refs, refs_of, run, scroll, thread};
 
 #[gpui_kit::test]
 fn groups_the_inbox_and_follows_the_keyboard(cx: &mut TestAppContext) {
-    let (window, fax) = cx.update(|cx| {
+    let opening = cx.update(|cx| {
         gpui_kit::init(cx);
         theme::load_fonts(cx);
         theme::apply(Default::default(), WindowAppearance::Dark, cx);
         gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| Fax::new(Ok(config()), None, window, cx))
         })
-        .unwrap()
     });
+    let (window, fax) = opened(cx, opening);
 
     cx.update_window(window, |_, window, cx| {
         // The welcome screen renders while signed out.
@@ -153,15 +153,15 @@ fn groups_the_inbox_and_follows_the_keyboard(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn a_sync_keeps_the_threads_that_did_not_change(cx: &mut TestAppContext) {
-    let (window, fax) = cx.update(|cx| {
+    let opening = cx.update(|cx| {
         gpui_kit::init(cx);
         theme::load_fonts(cx);
         theme::apply(Default::default(), WindowAppearance::Dark, cx);
         gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| Fax::new(Ok(config()), None, window, cx))
         })
-        .unwrap()
     });
+    let (window, fax) = opened(cx, opening);
     cx.update_window(window, |_, _, cx| {
         fax.update(cx, |fax, cx| {
             // The first sync loads the headers of three threads.
@@ -220,15 +220,15 @@ fn a_sync_keeps_the_threads_that_did_not_change(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn a_label_change_loads_the_thread_at_the_next_sync(cx: &mut TestAppContext) {
-    let (window, fax) = cx.update(|cx| {
+    let opening = cx.update(|cx| {
         gpui_kit::init(cx);
         theme::load_fonts(cx);
         theme::apply(Default::default(), WindowAppearance::Dark, cx);
         gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| Fax::new(Ok(config()), None, window, cx))
         })
-        .unwrap()
     });
+    let (window, fax) = opened(cx, opening);
     cx.update_window(window, |_, _, cx| {
         fax.update(cx, |fax, cx| {
             fax.set_listed(vec![listed("a", "1")], vec![fetched("a", "1", true)], cx);
@@ -277,15 +277,15 @@ fn with_fax(
     cx: &mut TestAppContext,
     check: impl FnOnce(&mut Fax, &mut gpui_kit::Context<Fax>) + 'static,
 ) {
-    let (window, fax) = cx.update(|cx| {
+    let opening = cx.update(|cx| {
         gpui_kit::init(cx);
         theme::load_fonts(cx);
         theme::apply(Default::default(), WindowAppearance::Dark, cx);
         gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| Fax::new(Ok(config()), None, window, cx))
         })
-        .unwrap()
     });
+    let (window, fax) = opened(cx, opening);
     cx.update_window(window, |_, _, cx| fax.update(cx, check))
         .unwrap();
 }
@@ -963,9 +963,9 @@ fn the_mail_row_has_the_edges_of_the_mail_page(cx: &mut TestAppContext) {
             ..Default::default()
         };
         let probe = seen.clone();
-        let (window, _) = cx
-            .update(|cx| gpui_kit::open_window(options, cx, |_, cx| cx.new(|_| Probe(probe))))
-            .unwrap();
+        let opening =
+            cx.update(|cx| gpui_kit::open_window(options, cx, |_, cx| cx.new(|_| Probe(probe))));
+        let (window, _) = opened(cx, opening);
         cx.update_window(window, |_, window, cx| window.render_frame(cx))
             .unwrap();
         let bounds = seen.borrow().expect("the probe painted");

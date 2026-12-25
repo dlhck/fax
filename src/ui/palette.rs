@@ -868,20 +868,21 @@ mod tests {
     use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext, WindowAppearance, WindowOptions};
 
     use super::{DEBOUNCE, Remote};
+    use crate::ui::test_support::opened;
     use crate::gmail::Source;
     use crate::ui::scenes::find;
     use crate::ui::{Fax, View};
 
     fn demo(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<Fax>) {
         let scene = find("inbox").unwrap();
-        let (window, fax) = cx.update(|cx| {
+        let opening = cx.update(|cx| {
             gpui_kit::init(cx);
             crate::theme::apply(Default::default(), WindowAppearance::Dark, cx);
             gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
                 cx.new(|cx| Fax::demo(scene, None, window, cx))
             })
-            .unwrap()
         });
+        let (window, fax) = opened(cx, opening);
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             fax.update(cx, |fax, cx| fax.focus.focus(window, cx));

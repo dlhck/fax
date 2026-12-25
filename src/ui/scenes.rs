@@ -1020,6 +1020,7 @@ mod tests {
     };
 
     use super::all;
+    use crate::ui::test_support::opened;
     use crate::ui::Fax;
     use crate::theme;
 
@@ -1039,12 +1040,12 @@ mod tests {
             theme::apply(Default::default(), WindowAppearance::Dark, cx);
         });
         for scene in all() {
-            let (window, fax) = cx.update(|cx| {
+            let opening = cx.update(|cx| {
                 gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
                     cx.new(|cx| Fax::demo(scene, None, window, cx))
                 })
-                .unwrap()
             });
+            let (window, fax) = opened(cx, opening);
             // Time for each step to play, so that the scene ends before
             // the next one starts.
             for _ in 0..scene.steps.len() * 2 + 10 {
