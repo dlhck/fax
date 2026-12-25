@@ -74,7 +74,7 @@ cat > "$app/Contents/Info.plist" <<EOF
     <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
     <key>LSMinimumSystemVersion</key><string>13.0</string>
     <key>NSHighResolutionCapable</key><true/>
-    <key>NSHumanReadableCopyright</key><string>Copyright Vendure GmbH. Apache License 2.0.</string>
+    <key>NSHumanReadableCopyright</key><string>Copyright David Höck. Apache License 2.0.</string>
     <key>CFBundleURLTypes</key>
     <array>
         <dict>
