@@ -19,7 +19,7 @@ fn groups_the_inbox_and_follows_the_keyboard(cx: &mut TestAppContext) {
     let (window, fax) = cx.update(|cx| {
         gpui_kit::init(cx);
         theme::load_fonts(cx);
-        theme::apply(WindowAppearance::Dark, cx);
+        theme::apply(Default::default(), WindowAppearance::Dark, cx);
         gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| Fax::new(Ok(config()), None, window, cx))
         })
@@ -156,7 +156,7 @@ fn a_sync_keeps_the_threads_that_did_not_change(cx: &mut TestAppContext) {
     let (window, fax) = cx.update(|cx| {
         gpui_kit::init(cx);
         theme::load_fonts(cx);
-        theme::apply(WindowAppearance::Dark, cx);
+        theme::apply(Default::default(), WindowAppearance::Dark, cx);
         gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| Fax::new(Ok(config()), None, window, cx))
         })
@@ -223,7 +223,7 @@ fn a_label_change_loads_the_thread_at_the_next_sync(cx: &mut TestAppContext) {
     let (window, fax) = cx.update(|cx| {
         gpui_kit::init(cx);
         theme::load_fonts(cx);
-        theme::apply(WindowAppearance::Dark, cx);
+        theme::apply(Default::default(), WindowAppearance::Dark, cx);
         gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| Fax::new(Ok(config()), None, window, cx))
         })
@@ -280,7 +280,7 @@ fn with_fax(
     let (window, fax) = cx.update(|cx| {
         gpui_kit::init(cx);
         theme::load_fonts(cx);
-        theme::apply(WindowAppearance::Dark, cx);
+        theme::apply(Default::default(), WindowAppearance::Dark, cx);
         gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| Fax::new(Ok(config()), None, window, cx))
         })

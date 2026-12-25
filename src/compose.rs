@@ -1886,7 +1886,7 @@ mod tests {
         let (window, composer) = cx.update(|cx| {
             gpui_kit::init(cx);
             theme::load_fonts(cx);
-            theme::apply(WindowAppearance::Dark, cx);
+            theme::apply(Default::default(), WindowAppearance::Dark, cx);
             let suggest: Suggest = Rc::new(|query: &str| {
                 [
                     recipient("Ann Lee", "ann@example.com"),

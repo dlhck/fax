@@ -18,6 +18,7 @@ use crate::attachments;
 use crate::gmail::{Message, Thread};
 use crate::mail_quote;
 use crate::recipients;
+use crate::theme::{Palette, Scheme, css};
 
 /// The width of the content of the mail column, in points, without the
 /// side padding. The card of an HTML mail has this width.
@@ -29,19 +30,9 @@ pub const COLUMN_PADDING: f32 = 32.;
 /// also when it does not scroll, as `mail_row` in `ui.rs` does.
 pub const SCROLLBAR_WIDTH: f32 = 10.;
 
-/// Colors are those of the panel in `theme.rs`: `--bg` is
-/// `panel`, `--muted` is `selected`. The test `style_uses_the_palette` keeps
-/// them equal. The sizes of `main` and of the scrollbar are the constants
+/// The colors are the custom properties of `colors`. The sizes of `main` and of the scrollbar are the constants
 /// above, and the text sizes are those of `theme.rs`.
 const STYLE: &str = r#"
-:root { color-scheme: light dark; --bg: #fdfbf7; --text: #121110; --secondary: #413f3c;
-  --tertiary: #65635e; --border: rgba(18, 17, 16, 0.0975); --muted: rgba(18, 17, 16, 0.055);
-  --scrollbar: rgba(18, 17, 16, 0.0975); --hover: rgba(18, 17, 16, 0.0275); --destructive: #be241f; }
-@media (prefers-color-scheme: dark) {
-  :root { --bg: #191816; --text: #f2f0eb; --secondary: #d3d1cc; --tertiary: #a5a39d;
-    --border: rgba(255, 255, 255, 0.075); --muted: rgba(242, 240, 235, 0.06);
-    --scrollbar: rgba(255, 255, 255, 0.075); --hover: rgba(242, 240, 235, 0.03); --destructive: #fd736d; }
-}
 html { overflow-y: scroll; }
 ::-webkit-scrollbar { width: 10px; background: transparent; }
 ::-webkit-scrollbar-thumb { border: 2px solid transparent; border-radius: 5px;
@@ -87,7 +78,7 @@ header { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; }
    this text `--secondary`, so the box has no corners. With `original`, the
    mail shows its own colors. */
 @media (prefers-color-scheme: dark) {
-  body:not(.original) .html { background: #fcfbf8; color: #211e18; border-radius: 0; }
+  body:not(.original) .html { background: var(--mail-bg); color: var(--mail-text); border-radius: 0; }
 }
 .files { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
 .file { display: flex; align-items: center; height: 32px; max-width: 100%; min-width: 0;
@@ -130,6 +121,37 @@ header { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; }
 .dots:hover { color: var(--secondary); }
 "#;
 
+/// The custom properties of the page: the colors of the theme for a light and for
+/// a dark page. `--bg` is `panel`, `--muted` is `selected`. The page has both, so
+/// it follows a change of the macOS appearance at once.
+fn colors(scheme: Scheme) -> String {
+    let list = |p: Palette| -> String {
+        [
+            ("bg", p.panel),
+            ("text", p.text),
+            ("secondary", p.text_secondary),
+            ("tertiary", p.text_tertiary),
+            ("border", p.border),
+            ("muted", p.selected),
+            ("scrollbar", p.scrollbar),
+            ("hover", p.hover),
+            ("destructive", p.destructive_text),
+        ]
+        .map(|(name, color)| format!(" --{name}: {};", css(color)))
+        .concat()
+    };
+    let dark = Palette::new(scheme, true);
+    format!(
+        "\n:root {{ color-scheme: light dark;{} }}\n@media (prefers-color-scheme: dark) {{\n  \
+         :root {{{} --invert: {}; --mail-bg: {}; --mail-text: {}; }}\n}}",
+        list(Palette::new(scheme, false)),
+        list(dark),
+        scheme.invert(),
+        css(scheme.dark_source(dark.panel)),
+        css(scheme.dark_source(dark.text_secondary)),
+    )
+}
+
 /// The scheme of the links of the attachment rows.
 const SCHEME: &str = "fax-attachment:";
 /// Names that are longer lose their middle, so that the extension shows.
@@ -162,6 +184,8 @@ pub struct Page<'a> {
     pub recipients: &'a HashSet<String>,
     /// HTML mail shows its own colors also on a dark page.
     pub original_colors: bool,
+    /// The theme of the app.
+    pub scheme: Scheme,
     /// The page ends with the row that answers the newest message. The row
     /// does not show while the reply box is open.
     pub end_row: bool,
@@ -363,7 +387,7 @@ fn page_link(token: &str, kind: &str, id: &str) -> String {
 const DARK: &str = "<style>@media (prefers-color-scheme: dark) { \
     .fax-mail { position: relative; width: fit-content; min-width: 100%; box-sizing: border-box; } \
     .fax-mail::after { content: \"\"; position: absolute; inset: 0; pointer-events: none; \
-    -webkit-backdrop-filter: invert(0.92) hue-rotate(180deg); backdrop-filter: invert(0.92) hue-rotate(180deg); } \
+    -webkit-backdrop-filter: invert(var(--invert)) hue-rotate(180deg); backdrop-filter: invert(var(--invert)) hue-rotate(180deg); } \
     img, [background], [style*=\"url(\" i] { position: relative; z-index: 1; } }</style>";
 
 /// The HTML mail in a shadow root. A shadow root keeps the styles of one
@@ -532,7 +556,8 @@ pub fn document(
          <meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; \
          style-src 'unsafe-inline'; img-src {image_sources}\">\
          <meta name=\"referrer\" content=\"no-referrer\">\
-         <style>{STYLE}</style></head><body{}><main>{messages}{end}</main></body></html>",
+         <style>{}{STYLE}</style></head><body{}><main>{messages}{end}</main></body></html>",
+        colors(page.scheme),
         if page.original_colors { " class=\"original\"" } else { "" },
     )
 }
@@ -706,21 +731,19 @@ mod tests {
 
     #[test]
     fn style_uses_the_palette() {
-        use crate::theme::{self, Palette, css};
-        for p in [Palette::light(), Palette::dark()] {
-            for (name, color) in [
-                ("bg", p.panel),
-                ("text", p.text),
-                ("secondary", p.text_secondary),
-                ("tertiary", p.text_tertiary),
-                ("border", p.border),
-                ("muted", p.selected),
-                ("scrollbar", p.scrollbar),
-                ("hover", p.hover),
-                ("destructive", p.destructive_text),
-            ] {
-                let value = format!("--{name}: {};", css(color));
-                assert!(STYLE.contains(&value), "STYLE has no `{value}`");
+        use crate::theme;
+        for scheme in Scheme::ALL {
+            let html = document(&thread(None), false, |_| String::new(), &Page { scheme, ..page() });
+            let (light, dark) = html.split_once("@media (prefers-color-scheme: dark)").unwrap();
+            for (part, p) in [(light, Palette::new(scheme, false)), (dark, Palette::new(scheme, true))] {
+                for (name, color) in [("bg", p.panel), ("text", p.text), ("destructive", p.destructive_text)] {
+                    let value = format!("--{name}: {};", css(color));
+                    assert!(part.contains(&value), "{scheme:?}: no `{value}`");
+                }
+            }
+            // The page defines each custom property that it uses.
+            for name in html.split("var(--").skip(1).map(|rest| rest.split(')').next().unwrap()) {
+                assert!(html.contains(&format!(" --{name}: ")), "no --{name}");
             }
         }
         let size = |px: gpui_kit::Pixels| f32::from(px);
@@ -741,13 +764,10 @@ mod tests {
 
     #[test]
     fn html_mail_has_the_dark_filter_only_on_a_dark_page() {
-        use crate::theme::{DARK_FILTER, Palette, css, dark_source};
-        let p = Palette::dark();
-        assert!(STYLE.contains(&format!(
-            "@media (prefers-color-scheme: dark) {{\n  body:not(.original) .html {{ background: {}; color: {};",
-            css(dark_source(p.panel)),
-            css(dark_source(p.text_secondary))
-        )));
+        use crate::theme::DARK_FILTER;
+        assert!(STYLE.contains(
+            "@media (prefers-color-scheme: dark) {\n  body:not(.original) .html { background: var(--mail-bg); color: var(--mail-text);"
+        ));
         assert!(DARK.starts_with("<style>@media (prefers-color-scheme: dark) {"));
         assert_eq!(DARK.matches(&format!("backdrop-filter: {DARK_FILTER};")).count(), 2);
         let mail = "<p style=\"color:#000\">Hi</p><img src=\"cid:logo@x\">";
@@ -823,6 +843,7 @@ mod tests {
             quotes: Box::leak(Box::default()),
             recipients: Box::leak(Box::default()),
             original_colors: false,
+            scheme: Scheme::Graphite,
             end_row: true,
         }
     }

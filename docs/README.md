@@ -1,6 +1,6 @@
 # Documentation
 
-- [Setup](setup.md): Requirements, Build from source, Google setup, Configuration, Setup file, Builds with a Google client, Jev.
+- [Setup](setup.md): Requirements, Build from source, Google setup, Configuration, Theme, Setup file, Builds with a Google client, Jev.
 - [Privacy](privacy.md): the services that Fax sends data to, remote images, the files on your Mac, the panic log, Feedback.
 - [Updates](updates.md): the update check, the install of an update and its checks. The first install of a release is in [Install a release](../README.md#install-a-release).
 - [Triage and smart filters](triage.md): Triage, Smart filters, Sync across Macs.

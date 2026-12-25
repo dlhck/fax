@@ -469,7 +469,7 @@ mod tests {
         let (window, fax) = cx.update(|cx| {
             gpui_kit::init(cx);
             theme::load_fonts(cx);
-            theme::apply(WindowAppearance::Dark, cx);
+            theme::apply(Default::default(), WindowAppearance::Dark, cx);
             gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
                 cx.new(|cx| {
                     let mut fax = Fax::new(Err("No Google OAuth client".into()), None, window, cx);

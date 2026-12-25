@@ -210,6 +210,7 @@ impl Fax {
             .child(section(
                 "General",
                 [
+                    self.render_theme_settings(p, cx).into_any_element(),
                     self.render_image_settings(p, cx).into_any_element(),
                     self.render_send_settings(p, cx).into_any_element(),
                     self.render_notify_settings(p, cx).into_any_element(),

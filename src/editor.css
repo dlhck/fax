@@ -41,8 +41,8 @@ html, body { margin: 0; background: var(--bg); -webkit-font-smoothing: antialias
   background: var(--signature-bg); color: var(--signature-text);
   caret-color: var(--signature-text); }
 .dark [data-fax-signature]::after { content: ""; position: absolute; inset: 0;
-  pointer-events: none; -webkit-backdrop-filter: invert(0.92) hue-rotate(180deg);
-  backdrop-filter: invert(0.92) hue-rotate(180deg); }
+  pointer-events: none; -webkit-backdrop-filter: invert(var(--invert)) hue-rotate(180deg);
+  backdrop-filter: invert(var(--invert)) hue-rotate(180deg); }
 .dark #doc [data-fax-signature] a { color: var(--signature-link); }
 .dark [data-fax-signature] img { position: relative; z-index: 1; }
 /* The quote of a reply or a forward. Closed, it shows only the "…"

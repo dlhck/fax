@@ -819,7 +819,7 @@ mod app_tests {
     ) -> (AnyWindowHandle, Entity<Fax>) {
         let (window, fax) = cx.update(|cx| {
             gpui_kit::init(cx);
-            crate::theme::apply(WindowAppearance::Dark, cx);
+            crate::theme::apply(Default::default(), WindowAppearance::Dark, cx);
             gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
                 cx.new(|cx| build(window, cx))
             })

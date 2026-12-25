@@ -138,7 +138,7 @@ mod tests {
     fn a_test_build_asks_for_no_remote_image(cx: &mut TestAppContext) {
         let fax = cx.update(|cx| {
             gpui_kit::init(cx);
-            crate::theme::apply(gpui_kit::WindowAppearance::Dark, cx);
+            crate::theme::apply(Default::default(), gpui_kit::WindowAppearance::Dark, cx);
             gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
                 cx.new(|cx| Fax::new(Err("No client".into()), None, window, cx))
             })
@@ -155,7 +155,7 @@ mod tests {
     fn the_original_colors_are_for_the_open_thread_only(cx: &mut TestAppContext) {
         let fax = cx.update(|cx| {
             gpui_kit::init(cx);
-            crate::theme::apply(gpui_kit::WindowAppearance::Dark, cx);
+            crate::theme::apply(Default::default(), gpui_kit::WindowAppearance::Dark, cx);
             gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
                 cx.new(|cx| Fax::new(Err("No client".into()), None, window, cx))
             })

@@ -870,7 +870,7 @@ mod tests {
         let scene = find("inbox").unwrap();
         let (window, fax) = cx.update(|cx| {
             gpui_kit::init(cx);
-            crate::theme::apply(WindowAppearance::Dark, cx);
+            crate::theme::apply(Default::default(), WindowAppearance::Dark, cx);
             gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
                 cx.new(|cx| Fax::demo(scene, None, window, cx))
             })

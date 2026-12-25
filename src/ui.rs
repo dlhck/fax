@@ -33,6 +33,7 @@ use crate::theme::{self, Palette, palette};
 
 // Keep this list sorted by module name.
 mod actions;
+mod appearance;
 pub(crate) mod attach;
 mod attach_preview;
 mod bulk;
@@ -471,7 +472,7 @@ impl Fax {
             }),
             cx.observe(&reply, |_, _, cx| cx.notify()),
             cx.observe_window_appearance(window, |_, window, cx| {
-                theme::apply(window.appearance(), cx);
+                theme::apply(palette(cx).scheme(), window.appearance(), cx);
             }),
             cx.observe_window_activation(window, |this, window, cx| {
                 this.window_activated(window.is_window_active(), cx);
@@ -2218,6 +2219,7 @@ impl Fax {
             quotes: &quotes,
             recipients: &recipients,
             original_colors: thread.is_some_and(|t| self.original_colors(t)),
+            scheme: palette(cx).scheme(),
             end_row: !self.reply_open,
         };
         if let (Some(web), Some(thread)) = (&self.web, thread) {

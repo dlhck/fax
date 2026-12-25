@@ -101,7 +101,7 @@ pub(super) fn inbox(
     let (window, fax) = cx.update(|cx| {
         gpui_kit::init(cx);
         theme::load_fonts(cx);
-        theme::apply(WindowAppearance::Dark, cx);
+        theme::apply(Default::default(), WindowAppearance::Dark, cx);
         let configured = if demo { Err("Demo mode".into()) } else { Ok(config()) };
         gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| {
             cx.new(|cx| Fax::new(configured, None, window, cx))

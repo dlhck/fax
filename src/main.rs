@@ -136,7 +136,9 @@ fn main() {
                 WindowAppearance::Dark
             }));
         }
-        theme::apply(cx.window_appearance(), cx);
+        // Demo mode reads no configuration.
+        let scheme = if demo.is_some() { Default::default() } else { config::scheme() };
+        theme::apply(scheme, cx.window_appearance(), cx);
 
         let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
         let options = WindowOptions {
