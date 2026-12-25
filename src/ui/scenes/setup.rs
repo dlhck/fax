@@ -16,6 +16,24 @@ impl Act for Setup {
     }
 }
 
+/// Put the focus into the field of the client ID.
+struct FocusId;
+
+impl Act for FocusId {
+    fn play(&self, fax: &mut Fax, window: &mut Window, cx: &mut Context<Fax>) {
+        fax.focus_client_id(window, cx);
+    }
+}
+
+/// Import a client file of Google Cloud with this text.
+struct GoogleFile(&'static str);
+
+impl Act for GoogleFile {
+    fn play(&self, fax: &mut Fax, window: &mut Window, cx: &mut Context<Fax>) {
+        fax.import_google_text(self.0, window, cx);
+    }
+}
+
 /// Remove the Jev key of demo mode. Demo mode starts with a key in the
 /// keychain. The settings page (`⌘,`) adds or removes the key without the
 /// keychain.
@@ -40,7 +58,7 @@ impl Act for SetupFile {
 pub const SCENES: &[Scene] = &[
     Scene {
         name: "setup",
-        about: "The setup screen without a Google client: the steps and the empty fields",
+        about: "The setup screen without a Google client: the steps with their links, the file button and the empty fields",
         steps: &[Do(&Setup)],
     },
     Scene {
@@ -48,6 +66,7 @@ pub const SCENES: &[Scene] = &[
         about: "The setup screen with a client ID and a masked secret typed",
         steps: &[
             Do(&Setup),
+            Do(&FocusId),
             // Not the suffix of a Google client ID. The release workflow stops
             // when the binary contains that suffix.
             Type("123456789012-demo.apps.example.com"),
@@ -96,6 +115,14 @@ pub const SCENES: &[Scene] = &[
         steps: &[
             Do(&Setup),
             Do(&SetupFile(r#"{ "version": 1, "jev_key": "ts_demo_0000", "refresh_token": "demo" }"#)),
+        ],
+    },
+    Scene {
+        name: "setup-google-file-error",
+        about: "An import of the Google Cloud file of a web application: the error names the client type",
+        steps: &[
+            Do(&Setup),
+            Do(&GoogleFile(r#"{ "web": { "client_id": "demo", "client_secret": "demo" } }"#)),
         ],
     },
 ];

@@ -2,12 +2,16 @@
 //! An organization gives the same credentials to its members with it. The file
 //! never holds a token, an account, a mail address or a path. A file from
 //! another person is hostile input, so the parse is strict.
+//!
+//! Fax also reads the JSON file that Google Cloud gives for a new OAuth client.
 
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 pub const EXTENSION: &str = "faxsetup";
+/// The extension of the client file of Google Cloud.
+const GOOGLE_EXTENSION: &str = "json";
 /// The largest file that Fax reads.
 pub const MAX_BYTES: u64 = 16 * 1024;
 const VERSION: u32 = 1;
@@ -44,6 +48,62 @@ struct RawClient {
     secret: String,
 }
 
+/// The client file of Google Cloud: `installed` for a desktop app, `web` for a web
+/// application. Google can add fields, so an unknown field is not an error.
+#[derive(Deserialize)]
+struct Google {
+    installed: Option<GoogleClient>,
+    web: Option<serde::de::IgnoredAny>,
+}
+
+#[derive(Deserialize)]
+struct GoogleClient {
+    client_id: String,
+    client_secret: Option<String>,
+}
+
+/// Parse the client file of Google Cloud. The error texts never contain a value of
+/// the file.
+pub fn parse_google(bytes: &[u8]) -> Result<SetupFile, String> {
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err("The file is larger than 16 kB.".into());
+    }
+    const NOT_CLIENT: &str = "The file is not the client file of Google Cloud.";
+    let file: Google = serde_json::from_slice(bytes).map_err(|_| NOT_CLIENT.to_string())?;
+    let Some(client) = file.installed else {
+        return Err(match file.web {
+            Some(_) => "The client is not a desktop app. Create a client of the type Desktop app.",
+            None => NOT_CLIENT,
+        }
+        .into());
+    };
+    let Some(secret) = client.client_secret else {
+        return Err(
+            "The file has no client secret. Google gives the secret only when you create the \
+             client. Create a new client and download its file."
+                .into(),
+        );
+    };
+    Ok(SetupFile { client: Some(checked(client.client_id, secret)?), jev_key: None })
+}
+
+/// The client, when its ID and its secret have the form of Google.
+fn checked(id: String, secret: String) -> Result<Client, String> {
+    if id.len() > MAX_ID {
+        return Err("The client ID in the file is too long.".into());
+    }
+    if !is_client_id(&id) {
+        return Err("The client ID in the file is not the ID of a Google OAuth client.".into());
+    }
+    if secret.len() > MAX_SECRET {
+        return Err("The client secret in the file is too long.".into());
+    }
+    if !is_token(&secret) {
+        return Err("The client secret in the file has characters that a secret cannot have.".into());
+    }
+    Ok(Client { id, secret })
+}
+
 /// Parse a setup file. The error texts never contain a value of the file.
 pub fn parse(bytes: &[u8]) -> Result<SetupFile, String> {
     const NOT_SETUP: &str = "The file is not a Fax setup file.";
@@ -70,23 +130,7 @@ pub fn parse(bytes: &[u8]) -> Result<SetupFile, String> {
         return Err("The file has no Google client and no Jev key.".into());
     }
     let client = match raw.google_client {
-        Some(client) => {
-            if client.id.len() > MAX_ID {
-                return Err("The client ID in the file is too long.".into());
-            }
-            if !is_client_id(&client.id) {
-                return Err("The client ID in the file is not the ID of a Google OAuth client.".into());
-            }
-            if client.secret.len() > MAX_SECRET {
-                return Err("The client secret in the file is too long.".into());
-            }
-            if !is_token(&client.secret) {
-                return Err(
-                    "The client secret in the file has characters that a secret cannot have.".into(),
-                );
-            }
-            Some(Client { id: client.id, secret: client.secret })
-        }
+        Some(client) => Some(checked(client.id, client.secret)?),
         None => None,
     };
     if let Some(key) = &raw.jev_key {
@@ -136,11 +180,17 @@ pub fn to_json(file: &SetupFile) -> String {
     text
 }
 
-/// Read the setup file at `path`. The error texts never contain the path.
+/// Read the setup file or the client file of Google Cloud at `path`. The extension
+/// tells which. The error texts never contain the path.
 pub fn read(path: &Path) -> Result<SetupFile, String> {
     use std::io::Read;
 
     const NOT_READ: &str = "Fax could not read the file.";
+    let parse = match path.extension().and_then(|extension| extension.to_str()) {
+        Some(EXTENSION) => parse,
+        Some(GOOGLE_EXTENSION) => parse_google,
+        _ => return Err("Choose the JSON file of Google Cloud or a .faxsetup file.".into()),
+    };
     let file = std::fs::File::open(path).map_err(|_| NOT_READ.to_string())?;
     let metadata = file.metadata().map_err(|_| NOT_READ.to_string())?;
     if !metadata.is_file() {
@@ -269,6 +319,43 @@ mod tests {
             "google_client": { "id": id(), "secret": "demo-secret" },
         })));
         assert_eq!(only_client.unwrap().jev_key, None);
+    }
+
+    #[test]
+    fn the_client_file_of_google_gives_the_client() {
+        let file = parse_google(&json(serde_json::json!({ "installed": {
+            "client_id": id(),
+            "project_id": "personal-mode-app",
+            "auth_uri": "https://accounts.example.com/auth",
+            "client_secret": "demo-secret-1234",
+            "redirect_uris": ["http://localhost"],
+        } })))
+        .unwrap();
+        assert_eq!(
+            file,
+            SetupFile {
+                client: Some(Client { id: id(), secret: "demo-secret-1234".into() }),
+                jev_key: None,
+            }
+        );
+    }
+
+    #[test]
+    fn another_client_file_is_an_error_without_its_values() {
+        for (value, part) in [
+            (serde_json::json!({ "web": { "client_id": id(), "client_secret": "hidden-value" } }), "not a desktop app"),
+            (serde_json::json!({ "installed": { "client_id": id() } }), "no client secret"),
+            (serde_json::json!({ "installed": { "client_id": "hidden-value", "client_secret": "s" } }), "not the ID"),
+            (serde_json::json!({ "installed": { "client_id": id(), "client_secret": "hidden-value 1" } }), "characters"),
+            (serde_json::json!({ "type": "service_account", "private_key": "hidden-value" }), "not the client file"),
+            (serde_json::json!(["hidden-value"]), "not the client file"),
+        ] {
+            let error = parse_google(&json(value)).unwrap_err();
+            assert!(error.contains(part), "{error}");
+            assert!(!error.contains("hidden-value"), "{error}");
+        }
+        let large = vec![b' '; MAX_BYTES as usize + 1];
+        assert_eq!(parse_google(&large).unwrap_err(), "The file is larger than 16 kB.");
     }
 
     #[test]
