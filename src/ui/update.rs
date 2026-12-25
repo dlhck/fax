@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
+use super::accounts::{self, Request};
 use super::actions::key_hint;
 use super::{Fax, icon, icon_button, with_tip};
 use crate::config;
@@ -117,7 +118,7 @@ impl Fax {
         }
         let before = std::mem::replace(&mut self.updates.state, State::Checking);
         if shown {
-            self.set_status("Checking for updates…", cx);
+            self.update_status("Checking for updates…", cx);
         }
         cx.spawn(async move |this, cx| {
             let result = cx.background_executor().spawn(async move { update::check(channel) }).await;
@@ -138,7 +139,7 @@ impl Fax {
                     Err(_) => "Fax could not reach GitHub to check for updates".into(),
                 };
                 if shown {
-                    this.set_status(status, cx);
+                    this.update_status(status, cx);
                 }
                 cx.notify();
             })
@@ -164,11 +165,14 @@ impl Fax {
 
     /// `⌘⇧U` and "Check for Updates…" in the app menu. Not on the setup screen.
     pub(super) fn check_for_updates(&mut self, cx: &mut Context<Self>) -> bool {
-        let on = self.gmail.is_some();
-        if on {
-            self.update_key(cx);
+        if self.gmail.is_none() {
+            return false;
         }
-        on
+        match self.updates_in.as_ref().and_then(WeakEntity::upgrade) {
+            Some(fax) => fax.update(cx, |fax, cx| fax.update_key(cx)),
+            None => self.update_key(cx),
+        }
+        true
     }
 
     /// `⌘⇧U`: install the update on offer, or open its release page when Fax
@@ -181,6 +185,13 @@ impl Fax {
             State::Checking | State::Installing(_) => {}
             State::Idle => self.check_updates(true, cx),
         }
+    }
+
+    /// The status of an update, for the session that shows.
+    fn update_status(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
+        let text = text.into();
+        cx.emit(Request::Status(text.clone()));
+        self.set_status(text, cx);
     }
 
     fn open_release(&mut self, cx: &mut Context<Self>) {
@@ -199,7 +210,7 @@ impl Fax {
         };
         let update = update.clone();
         self.updates.state = State::Installing(update.clone());
-        self.set_status(format!("Installing Fax {}…", update.version), cx);
+        self.update_status(format!("Installing Fax {}…", update.version), cx);
         // Demo mode writes no file. A scene shows the next states with `Update`.
         if self.fixture.is_some() {
             return;
@@ -210,14 +221,14 @@ impl Fax {
             this.update(cx, |this, cx| match result {
                 Ok(app) => {
                     this.updates.state = State::Installed { update, app };
-                    this.set_status("", cx);
+                    this.update_status("", cx);
                 }
                 Err(error) => {
                     this.updates.state = State::Available {
                         update,
                         install: Ok(()),
                     };
-                    this.set_status(format!("Update not installed: {error}"), cx);
+                    this.update_status(format!("Update not installed: {error}"), cx);
                 }
             })
             .ok();
@@ -227,32 +238,48 @@ impl Fax {
 
     /// Quit and start the new version. A message that the user writes blocks it.
     fn restart(&mut self, cx: &mut Context<Self>) {
-        let State::Installed { app, .. } = &self.updates.state else {
+        if !matches!(self.updates.state, State::Installed { .. }) {
             return;
-        };
+        }
+        // Each session can block it.
+        if accounts::has_others(self.account, cx) {
+            return cx.emit(Request::Restart);
+        }
+        match self.restart_block(cx) {
+            Some(text) => self.update_status(text, cx),
+            None => self.relaunch(cx),
+        }
+    }
+
+    /// Why the app cannot restart now.
+    pub(super) fn restart_block(&self, cx: &App) -> Option<&'static str> {
         let reply = !self.reply.read(cx).is_empty(cx) || !self.reply_files.is_empty();
         if self.compose.is_some() || reply {
-            return self.set_status("Send or close the message first, then restart", cx);
+            return Some("Send or close the message first, then restart");
         }
         // A held send, or a scheduled send whose request runs, would not finish. A
         // scheduled message that waits for its time is in `scheduled.json`, and the
         // next start sends it.
         let schedule = &self.scheduled.schedule;
         if self.send_held() || schedule.entries().iter().any(|entry| entry.sending) {
-            return self.set_status("Wait until the message is sent, then restart", cx);
+            return Some("Wait until the message is sent, then restart");
         }
         if schedule.asked().is_some() {
-            return self.set_status("Answer the question about the late message first", cx);
+            return Some("Answer the question about the late message first");
         }
-        if let Some(text) = self.smart_blocks_restart() {
-            return self.set_status(text, cx);
-        }
+        self.smart_blocks_restart()
+    }
+
+    pub(super) fn relaunch(&mut self, cx: &mut Context<Self>) {
+        let State::Installed { app, .. } = &self.updates.state else {
+            return;
+        };
         if self.fixture.is_some() {
-            return self.set_status("Demo mode does not restart", cx);
+            return self.update_status("Demo mode does not restart", cx);
         }
         match update::relaunch(app) {
             Ok(()) => cx.quit(),
-            Err(error) => self.set_status(format!("No restart: {error}. Quit and open Fax."), cx),
+            Err(error) => self.update_status(format!("No restart: {error}. Quit and open Fax."), cx),
         }
     }
 
@@ -269,7 +296,7 @@ impl Fax {
         if self.fixture.is_none()
             && let Err(error) = config::save_update_check(on)
         {
-            return self.set_status(format!("Setting not saved: {error}"), cx);
+            return self.update_status(format!("Setting not saved: {error}"), cx);
         }
         self.updates.auto = on;
         cx.notify();
@@ -285,7 +312,7 @@ impl Fax {
         if self.fixture.is_none()
             && let Err(error) = config::save_update_channel(channel)
         {
-            return self.set_status(format!("Setting not saved: {error}"), cx);
+            return self.update_status(format!("Setting not saved: {error}"), cx);
         }
         self.updates.channel = channel;
         if matches!(self.updates.state, State::Available { .. }) {

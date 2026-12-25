@@ -234,9 +234,9 @@ impl Fax {
             .child(section(
                 "Updates",
                 [
-                    self.render_update_settings(p, cx).into_any_element(),
-                    self.render_channel_settings(p, cx).into_any_element(),
-                    self.render_auto_check_settings(p, cx).into_any_element(),
+                    self.in_updates(cx, |fax, cx| fax.render_update_settings(p, cx).into_any_element()),
+                    self.in_updates(cx, |fax, cx| fax.render_channel_settings(p, cx).into_any_element()),
+                    self.in_updates(cx, |fax, cx| fax.render_auto_check_settings(p, cx).into_any_element()),
                 ],
                 p,
             ));

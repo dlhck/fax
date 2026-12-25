@@ -12,6 +12,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
+use crate::accounts::Account;
 use crate::config::Config;
 use crate::net;
 
@@ -45,21 +46,25 @@ fn scope() -> String {
 }
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// The keychain entry of the refresh token. A test build has none, so that no test
+/// The keychain entry of the refresh token of `account`. A test build has none, so that no test
 /// can read, write or delete the token of the user.
-fn keychain() -> Result<keyring::Entry> {
+fn keychain(account: Account) -> Result<keyring::Entry> {
     if cfg!(test) {
         bail!("A test build has no keychain");
     }
-    Ok(keyring::Entry::new("fax", "google-refresh-token")?)
+    Ok(keyring::Entry::new("fax", &account.keychain_name("google-refresh-token"))?)
 }
 
-pub fn stored_refresh_token() -> Option<String> {
-    keychain().ok()?.get_password().ok()
+pub fn stored_refresh_token(account: Account) -> Option<String> {
+    keychain(account).ok()?.get_password().ok()
 }
 
-pub fn sign_out() {
-    if let Ok(entry) = keychain() {
+pub fn store_refresh_token(account: Account, token: &str) -> Result<()> {
+    Ok(keychain(account)?.set_password(token)?)
+}
+
+pub fn sign_out(account: Account) {
+    if let Ok(entry) = keychain(account) {
         let _ = entry.delete_credential();
     }
 }
@@ -107,7 +112,7 @@ pub fn begin_login(config: &Config) -> Result<Login> {
     let state = random_token();
     let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
     let url = format!(
-        "{AUTH_URL}?response_type=code&access_type=offline&prompt=consent\
+        "{AUTH_URL}?response_type=code&access_type=offline&prompt=select_account%20consent\
          &code_challenge_method=S256&client_id={}&redirect_uri={}&scope={}\
          &code_challenge={challenge}&state={state}",
         net::encode(&config.google_client_id),
@@ -125,7 +130,7 @@ pub fn begin_login(config: &Config) -> Result<Login> {
 
 impl Login {
     /// Blocks until the browser returns to the loopback address, then
-    /// exchanges the code and stores the refresh token.
+    /// exchanges the code. It gives the refresh token.
     pub fn finish(self, config: &Config) -> Result<String> {
         // Poll, so that an abandoned sign-in does not hold a thread forever.
         self.listener.set_nonblocking(true)?;
@@ -186,11 +191,7 @@ impl Login {
             ("client_id", &config.google_client_id),
             ("client_secret", &config.google_client_secret),
         ]))?;
-        let refresh_token = tokens
-            .refresh_token
-            .context("Google returned no refresh token")?;
-        keychain()?.set_password(&refresh_token)?;
-        Ok(refresh_token)
+        tokens.refresh_token.context("Google returned no refresh token")
     }
 }
 
@@ -341,10 +342,10 @@ mod tests {
 
     #[test]
     fn a_test_build_has_no_keychain() {
-        assert!(super::keychain().is_err());
-        assert_eq!(super::stored_refresh_token(), None);
+        assert!(super::keychain(super::Account::FIRST).is_err());
+        assert_eq!(super::stored_refresh_token(super::Account::FIRST), None);
         // This deletes nothing.
-        super::sign_out();
+        super::sign_out(super::Account::FIRST);
     }
 
     #[test]

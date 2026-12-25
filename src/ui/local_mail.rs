@@ -106,7 +106,7 @@ impl Fax {
     pub(super) fn open_local_mail(&mut self, cx: &mut Context<Self>) {
         self.local.clear();
         self.local.session = self.local.tick;
-        self.local.store = MailStore::open();
+        self.local.store = MailStore::open(self.account);
         self.evict_if_due(cx);
     }
 
@@ -226,9 +226,9 @@ impl Fax {
         // Demo mode has its store in memory only.
         if self.fixture.is_none() {
             if self.gmail.is_some() {
-                self.local.store = MailStore::open();
+                self.local.store = MailStore::open(self.account);
             } else {
-                result = result.and_then(|()| mail_store::delete_file());
+                result = result.and_then(|()| mail_store::delete_file(self.account));
             }
         }
         // The offline changes have no mail content, and they stay.
@@ -501,7 +501,7 @@ impl Fax {
         let size = if self.gmail.is_some() || self.fixture.is_some() {
             self.local.store.size()
         } else {
-            mail_store::file_size()
+            mail_store::file_size(self.account)
         };
         super::settings::row("hard-drive", "Local mail")
             .help(crate::attachments::size(size))

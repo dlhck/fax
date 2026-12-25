@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::accounts::Account;
 use crate::gmail::parse_address;
 
 /// A contact is not asked for again sooner than this.
@@ -45,17 +46,13 @@ struct Saved {
     entries: Vec<Entry>,
 }
 
-/// The file of the address book. A test build has none, so that no test can read,
+/// The file of the address book of `account`. A test build has none, so that no test can read,
 /// write or delete the file of the user.
-fn path() -> Option<PathBuf> {
+fn path(account: Account) -> Option<PathBuf> {
     if cfg!(test) {
         return None;
     }
-    Some(
-        dirs::cache_dir()
-            .unwrap_or_default()
-            .join("fax/contacts.json"),
-    )
+    Some(account.cache_dir().join("contacts.json"))
 }
 
 pub fn now() -> u64 {
@@ -153,8 +150,8 @@ impl Contacts {
         }
     }
 
-    pub fn load() -> Option<Contacts> {
-        Self::load_from(&path()?)
+    pub fn load(account: Account) -> Option<Contacts> {
+        Self::load_from(&path(account)?)
     }
 
     fn load_from(path: &Path) -> Option<Contacts> {
@@ -166,8 +163,8 @@ impl Contacts {
         })
     }
 
-    pub fn save(&self) {
-        if let Some(path) = path() {
+    pub fn save(&self, account: Account) {
+        if let Some(path) = path(account) {
             self.save_to(&path);
         }
     }
@@ -186,8 +183,8 @@ impl Contacts {
         }
     }
 
-    pub fn delete() {
-        if let Some(path) = path() {
+    pub fn delete(account: Account) {
+        if let Some(path) = path(account) {
             let _ = std::fs::remove_file(path);
         }
     }

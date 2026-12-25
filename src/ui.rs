@@ -16,6 +16,7 @@ use gpui_kit::*;
 use gpui_webview::WebView;
 use wry::{NewWindowResponse, WebViewBuilder};
 
+use crate::accounts::Account;
 use crate::compose::{Composer, ComposerEvent, Outgoing, Recipient, Suggest};
 use crate::config::Config;
 use crate::contacts::{self, Contacts};
@@ -34,6 +35,7 @@ use crate::store::TriageStore;
 use crate::theme::{self, Palette, palette};
 
 // Keep this list sorted by module name.
+pub mod accounts;
 mod actions;
 mod appearance;
 pub(crate) mod attach;
@@ -291,6 +293,8 @@ fn seconds(wait: Duration) -> u64 {
 
 pub struct Fax {
     focus: FocusHandle,
+    /// The account of the session. The places of its files and keychain items come from it.
+    account: Account,
     config: Result<Config, String>,
     gmail: Option<Arc<Gmail>>,
     me: String,
@@ -416,6 +420,10 @@ pub struct Fax {
     /// The open and closed messages of each thread that opened.
     folds: fold::Folds,
     updates: update::Updates,
+    /// The session that has the updates of the app, when it is not this one.
+    updates_in: Option<WeakEntity<Fax>>,
+    /// The open account switcher: the highlighted row. See `accounts`.
+    switcher: Option<usize>,
     /// Demo mode: all fixture threads. A view shows those that have its label.
     fixture: Option<Vec<Thread>>,
     /// A scene shows the hover actions of this row. A capture has no pointer.
@@ -454,6 +462,17 @@ impl Fax {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::open(Account::FIRST, config, refresh_token, window, cx)
+    }
+
+    /// The session of `account`.
+    pub fn open(
+        account: Account,
+        config: Result<Config, String>,
+        refresh_token: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let reply = cx.new(|cx| Editor::new(editor::Kind::Reply, None, window, cx));
         let subscriptions = vec![
             cx.subscribe_in(&reply, window, |this, _, event: &EditorEvent, window, cx| {
@@ -487,10 +506,14 @@ impl Fax {
             cx.observe_window_activation(window, |this, window, cx| {
                 this.window_activated(window.is_window_active(), cx);
             }),
-            cx.observe_self(|this, _| this.update_badge()),
+            cx.observe_self(|this, cx| {
+                this.report(cx);
+                this.update_badge(cx);
+            }),
         ];
         let mut this = Self {
             focus: cx.focus_handle(),
+            account,
             config,
             gmail: None,
             me: String::new(),
@@ -557,6 +580,8 @@ impl Fax {
             settings: None,
             files: files::Files::default(),
             folds: fold::Folds::default(),
+            updates_in: None,
+            switcher: None,
             updates: update::Updates::default(),
             fixture: None,
             hovered: None,
@@ -602,16 +627,32 @@ impl Fax {
             Err(error) => return self.set_status(error.to_string(), cx),
         };
         cx.open_url(&login.url);
+        // Fax must know the address before it keeps the token: another account can have it.
+        let check = accounts::has_others(self.account, cx);
         self.set_status("Waiting for Google in your browser…", cx);
         cx.spawn(async move |this, cx| {
             let exchange_config = config.clone();
             let result = cx
                 .background_executor()
-                .spawn(async move { login.finish(&exchange_config) })
+                .spawn(async move {
+                    let token = login.finish(&exchange_config)?;
+                    let address = if check {
+                        Gmail::new(Auth::new(exchange_config, token.clone())).profile_email()?
+                    } else {
+                        String::new()
+                    };
+                    anyhow::Ok((token, address))
+                })
                 .await;
-            this.update(cx, |this, cx| match result {
-                Ok(token) => this.connect(config, token, cx),
-                Err(error) => this.set_status(error.to_string(), cx),
+            this.update(cx, |this, cx| {
+                let result = result.and_then(|(token, address)| {
+                    this.accept_login(&token, &address, cx)?;
+                    Ok(token)
+                });
+                match result {
+                    Ok(token) => this.connect(config, token, cx),
+                    Err(error) => this.set_status(error.to_string(), cx),
+                }
             })
             .ok();
         })
@@ -621,27 +662,26 @@ impl Fax {
     fn connect(&mut self, config: Config, refresh_token: String, cx: &mut Context<Self>) {
         let gmail = Arc::new(Gmail::new(Auth::new(config, refresh_token)));
         self.gmail = Some(gmail.clone());
-        self.cache = TriageStore::load();
-        self.smart.store = crate::smart::SmartStore::load();
-        self.smart.log = crate::smart_log::Log::load();
-        self.smart.sync.state = crate::smart_sync::SyncState::load();
+        self.cache = TriageStore::load(self.account);
+        self.smart.store = crate::smart::SmartStore::load(self.account);
+        self.smart.log = crate::smart_log::Log::load(self.account);
+        self.smart.sync.state = crate::smart_sync::SyncState::load(self.account);
         self.open_local_mail(cx);
         self.show_stored(cx);
         self.load_queue(cx);
         self.load_examples(cx);
-        if let Some(saved) = Contacts::load() {
+        if let Some(saved) = Contacts::load(self.account) {
             self.contacts.set(saved).ok();
         }
         self.sync(cx);
         self.start_poll(cx);
         self.load_aliases(gmail.clone(), cx);
         self.load_photo(gmail, cx);
-        self.drafts.undo_send = crate::config::undo_send_seconds();
-        self.show_images = crate::config::shows_images();
-        self.notify = notify::Notify::load();
-        self.drafts.held = crate::hold::Records::load();
+        self.notify.forget();
+        self.load_settings();
+        self.drafts.held = crate::hold::Records::load(self.account);
         cx.set_global(crate::templates::Templates::load());
-        cx.set_global(crate::signatures::Signatures::load());
+        self.load_signatures(cx);
         self.unsent_at_start(cx);
         self.load_schedule(cx);
     }
@@ -736,7 +776,7 @@ impl Fax {
                         };
                         // A refresh that had too much to read reaches only to `until`.
                         book.set_refreshed(until.unwrap_or(now), now);
-                        book.save();
+                        book.save(this.account);
                     }
                     Err(error) => this.set_status(format!("No contacts: {error}"), cx),
                 }
@@ -770,7 +810,7 @@ impl Fax {
     fn end_session(&mut self, end: SessionEnd, cx: &mut Context<Self>) {
         // Demo mode has no configuration and must not touch the keychain.
         if self.config.is_ok() {
-            oauth::sign_out();
+            oauth::sign_out(self.account);
         }
         // Background work of the session sends no more requests.
         if let Some(gmail) = &self.gmail {
@@ -782,7 +822,7 @@ impl Fax {
         }
         // A missing scope keeps the files, so the next sign-in continues with them.
         if self.config.is_ok() && end == SessionEnd::SignOut {
-            Contacts::delete();
+            Contacts::delete(self.account);
             // The triage results and the smart filters belong to the account.
             self.cache.delete();
             self.smart.store.delete();
@@ -2508,7 +2548,7 @@ impl Fax {
         if self.setup_file_key(event, window, cx) {
             return;
         }
-        if self.context_menu_key(key, window, cx) {
+        if self.switcher_key(event, window, cx) || self.context_menu_key(key, window, cx) {
             return cx.stop_propagation();
         }
         // Stop the key, or AppKit also gives it to the app menu.
@@ -2704,7 +2744,7 @@ impl Fax {
         if self.asked.is_some() {
             return self.close_question(cx);
         }
-        if self.close_context_menu(cx) {
+        if self.close_switcher(cx) || self.close_context_menu(cx) {
             return;
         }
         if self.palette.is_open() {
@@ -3444,7 +3484,7 @@ impl Fax {
                 div()
                     .text_size(theme::TEXT_TITLE)
                     .font_weight(theme::WEIGHT_SEMIBOLD)
-                    .child("Sign in to Fax"),
+                    .child(self.welcome_title(cx)),
             );
         let column = column.child(
             primary_button("sign-in", "Continue with Google", p)
@@ -3461,7 +3501,7 @@ impl Fax {
             .items_center()
             .justify_center()
             .window_control_area(WindowControlArea::Drag)
-            .child(column.child(status))
+            .child(column.child(status).children(self.render_other_accounts(p, cx)))
     }
 
     /// The icon of the active view is the brand mark.
@@ -3570,7 +3610,7 @@ impl Fax {
                     .h(px(44.))
                     .pl_4()
                     .pr_2()
-                    .child(profile::profile(&self.me_name, &self.me, self.photo.clone(), p))
+                    .child(self.render_profile(p, cx))
                     .child(with_tip(
                         icon_button("compose", "square-pen", p).on_click(cx.listener(
                             |this, _, window, cx| {
@@ -3631,7 +3671,7 @@ impl Fax {
                     .children(self.render_smart_nav(p, cx))
                     .child(self.render_label_nav(p, cx)),
             )
-            .children(self.render_update(p, cx))
+            .children(self.in_updates(cx, |fax, cx| fax.render_update(p, cx)))
             .children(self.render_offline(p))
             .children(self.render_outbox_line(p, cx))
             .child(
@@ -4402,6 +4442,7 @@ impl Render for Fax {
             .children(self.render_feedback(p, cx))
             .children(self.render_question(p, cx))
             .children(self.render_context_menu(window, p, cx))
+            .children(self.render_switcher(p, cx))
             .children(self.compose.as_ref().map(|compose| compose.view.clone()))
     }
 }

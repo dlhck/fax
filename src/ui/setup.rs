@@ -147,6 +147,7 @@ impl Fax {
             return self.set_status(format!("Not saved: {error}"), cx);
         }
         self.config = config::load();
+        cx.emit(super::accounts::Request::Config);
         if self.config.is_ok() {
             self.setup.close_form();
             self.focus.focus(window, cx);
@@ -308,6 +309,7 @@ impl Fax {
         self.reset_jev(window, cx);
         self.focus.focus(window, cx);
         self.set_status("Jev key saved", cx);
+        cx.emit(super::accounts::Request::Config);
         self.triage_unsorted(cx);
     }
 
@@ -327,6 +329,7 @@ impl Fax {
         }
         self.reset_jev(window, cx);
         self.set_status("Jev key removed", cx);
+        cx.emit(super::accounts::Request::Config);
     }
 
     /// The line at the bottom of the sidebar while Jev has no key.

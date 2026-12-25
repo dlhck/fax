@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
+use super::accounts::Request;
 use super::actions::{kbd, key_hint};
 use super::confirm::Question;
 use super::{Fax, cancel_button, icon, primary_button, settings};
@@ -325,7 +326,9 @@ impl Fax {
         // messages of the old account must not go out through the new client.
         if old.map(|(id, _)| id) != new {
             self.sign_out(cx);
+            cx.emit(Request::Client);
         }
+        cx.emit(Request::Config);
         self.close_setup_file(window, cx);
         if self.config.is_ok() {
             self.setup.close_form();
@@ -341,6 +344,7 @@ impl Fax {
     pub(super) fn settings_sign_out(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_settings(window, cx);
         self.sign_out(cx);
+        cx.emit(Request::Remove);
     }
 
     /// Remove the Google client of `config.json` and its secret, and sign out.
@@ -356,6 +360,7 @@ impl Fax {
         }
         self.close_settings(window, cx);
         self.sign_out(cx);
+        cx.emit(Request::Client);
         self.config = config::load();
         if self.config.is_err() {
             self.open_setup(window, cx);
@@ -566,7 +571,7 @@ impl Fax {
                                 div().text_color(p.text_secondary).child(line)
                             })),
                     )
-                    .when_some(self.drop_warning(), |body, warning| {
+                    .when_some(self.drop_warning(cx), |body, warning| {
                         body.child(
                             div()
                                 .flex()
@@ -666,7 +671,7 @@ impl Fax {
 /// A button with a border, as "Check now" of the updates.
 pub(super) fn button(
     id: &'static str,
-    label: &'static str,
+    label: impl Into<SharedString>,
     key: Option<&'static str>,
     color: Hsla,
     p: Palette,
@@ -688,7 +693,7 @@ pub(super) fn button(
         .cursor_pointer()
         .hover(|style| style.bg(p.hover))
         .control(p)
-        .child(label)
+        .child(label.into())
         .children(key.map(|key| key_hint(key, p.text_tertiary)))
 }
 

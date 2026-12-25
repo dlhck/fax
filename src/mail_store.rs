@@ -21,6 +21,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
 
+use crate::accounts::Account;
 use crate::gmail::{AttachmentBody, Op, SPAM, TRASH, Thread, ThreadRef};
 
 /// Above this many bytes of thread data, eviction removes the threads that were
@@ -268,16 +269,16 @@ fn to_rebuild(error: &anyhow::Error) -> bool {
         )
 }
 
-/// The path of the store of the user. A test build and a capture have none.
-fn user_path() -> Option<PathBuf> {
+/// The path of the store of `account`. A test build and a capture have none.
+fn user_path(account: Account) -> Option<PathBuf> {
     let guarded = cfg!(test) || crate::focus_guard::in_capture();
-    (!guarded).then(|| crate::config::dir().join(FILE))
+    (!guarded).then(|| account.dir().join(FILE))
 }
 
-/// The actions in the offline queue of the store file of the user, while no store has
+/// The actions in the offline queue of the store file of `account`, while no store has
 /// it open. It opens the file read-only and does not make a file.
-pub fn queued_in_file() -> usize {
-    let Some(path) = user_path().filter(|path| path.exists()) else {
+pub fn queued_in_file(account: Account) -> usize {
+    let Some(path) = user_path(account).filter(|path| path.exists()) else {
         return 0;
     };
     Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
@@ -285,10 +286,10 @@ pub fn queued_in_file() -> usize {
         .map_or(0, |count| count as usize)
 }
 
-/// The messages in the outbox of the store file of the user, while no store has it
+/// The messages in the outbox of the store file of `account`, while no store has it
 /// open. It opens the file read-only and does not make a file.
-pub fn unsent_in_file() -> usize {
-    let Some(path) = user_path().filter(|path| path.exists()) else {
+pub fn unsent_in_file(account: Account) -> usize {
+    let Some(path) = user_path(account).filter(|path| path.exists()) else {
         return 0;
     };
     Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
@@ -296,10 +297,10 @@ pub fn unsent_in_file() -> usize {
         .map_or(0, |count| count as usize)
 }
 
-/// Delete the store file of the user while no store has it open: after a sign-out
+/// Delete the store file of `account` while no store has it open: after a sign-out
 /// that kept it, the settings can still clear it.
-pub fn delete_file() -> std::io::Result<()> {
-    user_path().map_or(Ok(()), |path| remove_files(&path))
+pub fn delete_file(account: Account) -> std::io::Result<()> {
+    user_path(account).map_or(Ok(()), |path| remove_files(&path))
 }
 
 /// Above `limit` bytes of thread data, remove the threads that were opened or stored
@@ -364,9 +365,9 @@ impl Eviction {
     }
 }
 
-/// The bytes of the store file of the user and of its `-wal` and `-shm` files.
-pub fn file_size() -> u64 {
-    user_path().map_or(0, |path| {
+/// The bytes of the store file of `account` and of its `-wal` and `-shm` files.
+pub fn file_size(account: Account) -> u64 {
+    user_path(account).map_or(0, |path| {
         files(&path)
             .iter()
             .filter_map(|file| std::fs::metadata(file).ok())
@@ -453,10 +454,10 @@ impl MailStore {
         }
     }
 
-    /// The store of the user. A test build and a capture get a store in memory, so that
+    /// The store of `account`. A test build and a capture get a store in memory, so that
     /// they open no file of the user.
-    pub fn open() -> Self {
-        user_path().map_or_else(Self::memory, Self::at)
+    pub fn open(account: Account) -> Self {
+        user_path(account).map_or_else(Self::memory, Self::at)
     }
 
     /// Open the file at `path`. A file of another schema version, or a file that is not a
@@ -1179,11 +1180,11 @@ mod tests {
 
     #[test]
     fn a_test_build_opens_no_file() {
-        let store = MailStore::open();
+        let store = MailStore::open(Account::FIRST);
         assert!(store.path.is_none());
-        assert!(user_path().is_none());
-        assert_eq!(file_size(), 0);
-        delete_file().unwrap();
+        assert!(user_path(Account::FIRST).is_none());
+        assert_eq!(file_size(Account::FIRST), 0);
+        delete_file(Account::FIRST).unwrap();
     }
 
     #[test]
@@ -1315,7 +1316,7 @@ mod tests {
             assert_eq!(mode, 0o600, "{}", file.display());
         }
         // A test build reads no file of the user.
-        assert_eq!(queued_in_file(), 0);
+        assert_eq!(queued_in_file(Account::FIRST), 0);
     }
 
     #[test]
@@ -1386,7 +1387,7 @@ mod tests {
         let mut fresh = MailStore::memory();
         assert_eq!(fresh.put_unsent(ME, &Unsent { id: 7, ..unsent("x") }), Some(7));
         // A test build reads no file of the user.
-        assert_eq!(unsent_in_file(), 0);
+        assert_eq!(unsent_in_file(Account::FIRST), 0);
     }
 
     #[test]
