@@ -248,13 +248,9 @@ impl Fax {
         let Some(path) = paths.first() else {
             return;
         };
-        let dialog = if path.extension().is_none_or(|extension| extension != setup_file::EXTENSION) {
-            Dialog::Error(format!("Choose a file that ends in .{}.", setup_file::EXTENSION))
-        } else {
-            match setup_file::read(path) {
-                Ok(file) => Dialog::Confirm(file),
-                Err(error) => Dialog::Error(error),
-            }
+        let dialog = match setup_file::read(path) {
+            Ok(file) => Dialog::Confirm(file),
+            Err(error) => Dialog::Error(error),
         };
         self.show_setup_file(dialog, window, cx);
     }
@@ -274,6 +270,15 @@ impl Fax {
     /// Show the text of a setup file as an import. Only scenes use it.
     pub(super) fn import_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         let dialog = match setup_file::parse(text.as_bytes()) {
+            Ok(file) => Dialog::Confirm(file),
+            Err(error) => Dialog::Error(error),
+        };
+        self.show_setup_file(dialog, window, cx);
+    }
+
+    /// Show the text of a client file of Google Cloud as an import. Only scenes use it.
+    pub(super) fn import_google_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let dialog = match setup_file::parse_google(text.as_bytes()) {
             Ok(file) => Dialog::Confirm(file),
             Err(error) => Dialog::Error(error),
         };
@@ -323,7 +328,7 @@ impl Fax {
         if self.config.is_ok() {
             self.setup.close_form();
         }
-        self.set_status("Setup file imported", cx);
+        self.set_status("File imported", cx);
         if jev_added && self.gmail.is_some() {
             self.triage_unsorted(cx);
         }
@@ -423,14 +428,15 @@ impl Fax {
             .render(p)
     }
 
-    /// The button and the hint of the setup screen.
+    /// The button of the setup screen and the hint of the drop.
     pub(super) fn render_setup_import(&self, p: Palette, cx: &mut Context<Self>) -> Div {
         div()
             .flex()
             .items_center()
             .gap_3()
             .child(
-                button("setup-import", "Import setup file…", Some("⌘O"), p.text, p)
+                primary_button("setup-import", "Choose file…", p)
+                    .child(key_hint("⌘O", p.primary_text.opacity(0.7)).ml(px(6.)))
                     .on_click(cx.listener(|this, _, window, cx| this.import_setup_file(window, cx))),
             )
             .child(
@@ -439,7 +445,7 @@ impl Fax {
                     .min_w_0()
                     .text_size(theme::TEXT_MINI)
                     .text_color(p.text_tertiary)
-                    .child("Or drop a .faxsetup file here."),
+                    .child("Or drop it on this window. A .faxsetup file of your organization works too."),
             )
     }
 
@@ -582,10 +588,14 @@ impl Fax {
                             .text_color(p.text_tertiary)
                             .child("The import sends no request and does not sign in."),
                     );
-                ("Import setup file", body, Some("Import"))
+                let title = match file.jev_key {
+                    Some(_) => "Import setup file",
+                    None => "Import Google client",
+                };
+                (title, body, Some("Import"))
             }
             Dialog::Error(error) => (
-                "Setup file not imported",
+                "File not imported",
                 div().text_color(p.destructive_text).child(error.clone()),
                 None,
             ),
@@ -932,7 +942,29 @@ mod app_tests {
         std::fs::write(&wrong, "{}").unwrap();
 
         with(cx, window, &fax, |fax, window, cx| fax.import_paths(vec![wrong], window, cx));
-        assert_eq!(dialog(cx, &fax).as_deref(), Some("error Choose a file that ends in .faxsetup."));
+        assert_eq!(dialog(cx, &fax).as_deref(), Some("error The file is not the client file of Google Cloud."));
+
+        let other = dir.join("Team.txt");
+        with(cx, window, &fax, |fax, window, cx| fax.import_paths(vec![other], window, cx));
+        assert_eq!(
+            dialog(cx, &fax).as_deref(),
+            Some("error Choose the JSON file of Google Cloud or a .faxsetup file.")
+        );
+
+        // The suffix is put together here, so that the binary has no client ID.
+        let id = format!("1-abc.{}", ["apps", "googleusercontent", "com"].join("."));
+        let google = dir.join("client_secret.json");
+        std::fs::write(
+            &google,
+            format!(r#"{{ "installed": {{ "client_id": "{id}", "client_secret": "demo-secret" }} }}"#),
+        )
+        .unwrap();
+        with(cx, window, &fax, |fax, window, cx| fax.import_paths(vec![google], window, cx));
+        assert_eq!(dialog(cx, &fax).as_deref(), Some("confirm true false"));
+        cx.update(|cx| {
+            let config = fax.read(cx).config.as_ref().unwrap();
+            assert_eq!(config.google_client_id, "1-old.apps.example.com");
+        });
 
         let url = format!("file://{}", path.display());
         with(cx, window, &fax, |fax, window, cx| fax.open_urls(vec![url], window, cx));

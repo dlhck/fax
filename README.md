@@ -75,9 +75,9 @@ After that, Fax [updates itself](docs/updates.md) when you click Install. It che
 
 ## Connect Gmail
 
-Fax has no shared Google client, so you create one in Google Cloud. The setup screen of the app shows the steps, and [Google setup](docs/setup.md#google-setup) explains each one.
+Fax has no shared Google client, so you create one in Google Cloud. The setup screen of the app has three steps with links to the pages of Google Cloud, and [Google setup](docs/setup.md#google-setup) explains each one.
 
-With a personal Gmail account, Google ends the sign-in after 7 days, and you sign in again each week. A Google Workspace organization can use an Internal client, which does not have this limit.
+Your client is for your own Google account only. A Google Workspace organization can make one client for all its members and share it with a setup file.
 
 ## Privacy
 

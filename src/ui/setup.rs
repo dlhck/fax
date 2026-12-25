@@ -1,5 +1,6 @@
 //! Setup. The setup screen shows when no Google OAuth client is configured: the
-//! steps in Google Cloud and two fields for the client. The row "Jev key" of the
+//! steps in Google Cloud with their links, the import of the client file and two
+//! fields for the client. The row "Jev key" of the
 //! settings page (`settings.rs`) adds the TypeSafe API key to the keychain, or
 //! removes it.
 
@@ -7,6 +8,7 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
+use super::setup_file::button;
 use super::{Fax, icon, primary_button};
 use crate::config::{self, KeySource};
 use crate::theme::{self, Palette};
@@ -23,16 +25,53 @@ fn shown(path: &std::path::Path) -> String {
 /// The section of `docs/setup.md` with the steps in Google Cloud.
 const GUIDE: &str = "https://github.com/dlhck/fax/blob/main/docs/setup.md#google-setup";
 
-const STEPS: [&str; 6] = [
-    "In the Google Cloud console, create a project.",
-    "Enable the Gmail API and the Google Calendar API.",
-    "Configure the OAuth consent screen. Use Internal for a Google Workspace organization. \
-     Use External in testing for a personal account, and add your address as a test user.",
-    "Add the scopes gmail.modify, gmail.settings.basic, userinfo.profile, calendar.events and \
-     https://mail.google.com/ to the consent screen.",
-    "Create an OAuth client ID of type Desktop app.",
-    "Paste its client ID and client secret here.",
+/// A step in Google Cloud, with the pages that it needs.
+struct Step {
+    text: &'static str,
+    links: &'static [(&'static str, &'static str)],
+}
+
+/// The steps for one person: a client in Personal mode. Only the Google account that
+/// made it can sign in. It has no consent screen to set up and no weekly sign-in. The
+/// guide has the steps for an organization.
+const STEPS: [Step; 3] = [
+    Step {
+        text: "Open Google Cloud with the account that you want to use in Fax. Choose Desktop \
+               app, create the client, and click Download JSON.",
+        links: &[("Open Google Cloud", "https://console.cloud.google.com/auth/overview/personal")],
+    },
+    Step {
+        text: "Enable these two APIs in the same project.",
+        links: &[
+            ("Gmail API", "https://console.cloud.google.com/apis/enableflow;apiid=gmail.googleapis.com"),
+            (
+                "Google Calendar API",
+                "https://console.cloud.google.com/apis/enableflow;apiid=calendar-json.googleapis.com",
+            ),
+        ],
+    },
+    Step { text: "Give the JSON file to Fax.", links: &[] },
 ];
+
+/// A link that opens `url` in the browser.
+fn link(id: &'static str, label: &'static str, url: &'static str, p: Palette) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .gap_1()
+        .text_color(p.brand_text)
+        .cursor_pointer()
+        .hover(|style| style.underline())
+        .child(label)
+        .child(icon("external-link", p.brand_text).size(px(12.)))
+        .on_click(move |_, _, cx| {
+            // In a capture, the browser would take the focus.
+            if !crate::focus_guard::in_capture() {
+                cx.open_url(url);
+            }
+        })
+}
 
 #[derive(Default)]
 pub(super) struct Setup {
@@ -76,9 +115,15 @@ impl Fax {
                 });
             self.setup._events.push(events);
         }
-        id.update(cx, |input, cx| input.focus(window, cx));
         self.setup.form = Some(Form { id, secret });
         cx.notify();
+    }
+
+    /// Put the focus into the field of the client ID.
+    pub(super) fn focus_client_id(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(form) = &self.setup.form {
+            form.id.update(cx, |input, cx| input.focus(window, cx));
+        }
     }
 
     fn save_client(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -108,6 +153,8 @@ impl Fax {
 
     /// The setup screen: what is missing, the steps in Google Cloud and the fields.
     pub(super) fn render_setup(&self, problem: &str, p: Palette, cx: &mut Context<Self>) -> Div {
+        let last = STEPS.len() - 1;
+        let mut import = Some(self.render_setup_import(p, cx));
         let steps = STEPS.iter().enumerate().map(|(index, step)| {
             div()
                 .flex()
@@ -129,23 +176,19 @@ impl Fax {
                     div()
                         .flex_1()
                         .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
                         .text_color(p.text_secondary)
-                        .child(*step),
+                        .child(step.text)
+                        .when(!step.links.is_empty(), |body| {
+                            body.child(div().flex().gap_4().children(
+                                step.links.iter().map(|(label, url)| link(label, label, url, p)),
+                            ))
+                        })
+                        .children(import.take_if(|_| index == last)),
                 )
         });
-        let field = |label: &'static str, input: &Entity<InputState>| {
-            div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(
-                    div()
-                        .text_size(theme::TEXT_MINI)
-                        .text_color(p.text_tertiary)
-                        .child(label),
-                )
-                .child(Input::new(input))
-        };
         div()
             .flex()
             .flex_col()
@@ -166,49 +209,52 @@ impl Fax {
                         "{problem}. Fax needs an OAuth client of your own to read Gmail."
                     ))),
             )
-            .child(div().flex().flex_col().gap_3().children(steps))
+            .child(div().flex().flex_col().gap_4().children(steps))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_1()
+                    .text_color(p.text_tertiary)
+                    .child("For a Google Workspace organization, use the")
+                    .child(link("setup-guide", "setup guide", GUIDE, p)),
+            )
             .when_some(self.setup.form.as_ref(), |column, form| {
-                column
-                    .child(field("Client ID", &form.id))
-                    .child(field("Client secret", &form.secret))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .id("setup-guide")
-                                    .flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .text_color(p.text_tertiary)
-                                    .cursor_pointer()
-                                    .hover(|style| style.text_color(p.text_secondary))
-                                    .child("Setup guide")
-                                    .child(icon("external-link", p.text_tertiary).size(px(12.)))
-                                    .on_click(|_, _, cx| {
-                                        // In a capture, the browser would take the focus.
-                                        if !crate::focus_guard::in_capture() {
-                                            cx.open_url(GUIDE);
-                                        }
-                                    }),
-                            )
-                            .child(primary_button("setup-save", "Save", p).on_click(
-                                cx.listener(|this, _, window, cx| this.save_client(window, cx)),
-                            )),
-                    )
-                    .child(
-                        div()
-                            .text_size(theme::TEXT_MINI)
-                            .text_color(p.text_tertiary)
-                            .child(format!(
-                                "Fax saves the client secret in the macOS keychain and the \
-                                 client ID in {}.",
-                                shown(&config::path())
-                            )),
-                    )
-                    .child(self.render_setup_import(p, cx))
+                column.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .pt_5()
+                        .border_t_1()
+                        .border_color(p.border)
+                        .child(
+                            div()
+                                .text_color(p.text_secondary)
+                                .child("Or paste the client ID and the client secret."),
+                        )
+                        .child(Input::new(&form.id))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(div().flex_1().min_w_0().child(Input::new(&form.secret)))
+                                .child(button("setup-save", "Save", None, p.text, p).on_click(
+                                    cx.listener(|this, _, window, cx| this.save_client(window, cx)),
+                                )),
+                        )
+                        .child(
+                            div()
+                                .text_size(theme::TEXT_MINI)
+                                .text_color(p.text_tertiary)
+                                .child(format!(
+                                    "Fax saves the client secret in the macOS keychain and the \
+                                     client ID in {}.",
+                                    shown(&config::path())
+                                )),
+                        ),
+                )
             })
     }
 
@@ -359,23 +405,16 @@ mod tests {
     use crate::ui::test_support::{inbox, press};
 
     #[test]
-    fn the_steps_name_the_client_type_the_scopes_and_both_audiences() {
-        let text = STEPS.join(" ");
-        for part in [
-            "Gmail API",
-            "Google Calendar API",
-            "Internal",
-            "External",
-            "test user",
-            "gmail.modify",
-            "gmail.settings.basic",
-            "userinfo.profile",
-            "calendar.events",
-            "https://mail.google.com/",
-            "Desktop app",
-        ] {
+    fn the_steps_name_the_client_type_and_open_the_pages_of_google_cloud() {
+        let text = STEPS.map(|step| step.text).join(" ");
+        for part in ["account that you want to use", "Desktop app", "Download JSON", "same project"] {
             assert!(text.contains(part), "{part}");
         }
+        let links: Vec<_> = STEPS.iter().flat_map(|step| step.links).collect();
+        for part in ["/auth/overview/personal", "=gmail.googleapis.com", "=calendar-json.googleapis.com"] {
+            assert!(links.iter().any(|(_, url)| url.ends_with(part)), "{part}");
+        }
+        assert!(links.iter().all(|(_, url)| url.starts_with("https://console.cloud.google.com/")));
     }
 
     fn jev_key(cx: &mut TestAppContext, fax: &gpui_kit::Entity<Fax>) -> Option<crate::config::KeySource> {
@@ -442,6 +481,7 @@ mod tests {
         });
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
+            fax.update(cx, |fax, cx| fax.focus_client_id(window, cx));
             window.input("123-abc.apps.googleusercontent.com", cx);
         })
         .unwrap();

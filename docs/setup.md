@@ -16,7 +16,7 @@ cd fax
 cargo run --release
 ```
 
-A build from source has no Google client. At the first start, Fax shows a setup screen. Do the steps of [Google setup](#google-setup), paste the client ID and the client secret, and click **Save**. Or import a setup file of your organization (see [Setup file](#setup-file)). Fax saves the client secret in the macOS keychain and the client ID in `~/Library/Application Support/fax/config.json` with mode 0600. Then click **Continue with Google** and sign in in your browser.
+A build from source has no Google client. At the first start, Fax shows a setup screen. Do the steps of [Google setup](#google-setup) and import the JSON file of Google. You can also paste the client ID and the client secret and click **Save**. Or import a setup file of your organization (see [Setup file](#setup-file)). Fax saves the client secret in the macOS keychain and the client ID in `~/Library/Application Support/fax/config.json` with mode 0600. Then click **Continue with Google** and sign in in your browser.
 
 `scripts/build-app` builds `Fax.app` in `dist/`. See [Builds with a Google client](#builds-with-a-google-client).
 
@@ -24,27 +24,46 @@ A build from source has no Google client. At the first start, Fax shows a setup 
 
 Fax uses the OAuth flow for installed apps: a loopback redirect with PKCE. Each organization or person uses an OAuth client of their own. Fax ships with none.
 
-1. In the [Google Cloud console](https://console.cloud.google.com/), create a project.
-2. Enable the Gmail API and the Google Calendar API for the project. Fax uses the Calendar API only for the answers to invites.
-3. Configure the OAuth consent screen (Google Auth Platform, "Audience"):
-   - **Internal**, for a Google Workspace organization. Only the users of the organization can sign in. The project must belong to the organization.
-   - **External**, for a personal Gmail account. Keep the publishing status "Testing", and add each address that signs in as a test user.
-4. Add the scopes to the consent screen (Google Auth Platform, "Data Access"): the two Gmail scopes `https://www.googleapis.com/auth/gmail.modify` and `https://www.googleapis.com/auth/gmail.settings.basic`, `https://www.googleapis.com/auth/userinfo.profile` for the photo of the account, `https://mail.google.com/` for the IMAP signal of new mail, and `https://www.googleapis.com/auth/calendar.events` for the answers to calendar invites.
-5. Create an OAuth client ID of type **Desktop app**. Copy the client ID and the client secret.
-6. Give them to Fax: on the setup screen, with a setup file, in the environment variables, or in a build. See [Configuration](#configuration).
+### For one person
 
-What Google says about these choices:
+This is for one Google account, personal or Workspace. The client is in "Personal mode": only the account that made it can sign in. It has no consent screen to configure, no "unverified app" screen and no sign-in each week.
+
+1. Open the [Personal mode page](https://console.cloud.google.com/auth/overview/personal) of Google Cloud. Use the Google account that you want to use in Fax. Select or create a project, choose **Desktop app**, and click **Continue**. Then click **Download JSON**. Google shows the client secret only at this time.
+2. In the same project, enable the [Gmail API](https://console.cloud.google.com/apis/enableflow;apiid=gmail.googleapis.com) and the [Google Calendar API](https://console.cloud.google.com/apis/enableflow;apiid=calendar-json.googleapis.com). Fax uses the Calendar API only for the answers to invites.
+3. Drop the JSON file on the setup screen of Fax, or click **Choose file…** (`⌘O`). Click **Import**, then **Continue with Google**.
+
+After the import, Fax does not need the JSON file. It contains the client secret, so delete it.
+
+For a Workspace account, the administrator of the organization can block the access to Gmail. Then the administrator must permit the client, or make a client for the organization.
+
+### For an organization
+
+1. In the [Google Cloud console](https://console.cloud.google.com/), create a project that belongs to the Google Workspace organization.
+2. Enable the Gmail API and the Google Calendar API for the project, with the links above.
+3. Configure the OAuth consent screen (Google Auth Platform, "Audience") as **Internal**. Only the users of the organization can sign in.
+4. Create an OAuth client ID of type **Desktop app**, and download its JSON file.
+5. Import the JSON file into Fax. Then export a [setup file](#setup-file) for the members of the organization.
+
+### For some other accounts
+
+A Personal client permits one account, and an Internal client permits one organization. For other cases, use an **External** client with the publishing status "Testing":
+
+1. Do the steps for an organization, but choose **External** in step 3, and add each address that signs in as a test user.
+2. Add the scopes to the consent screen (Google Auth Platform, "Data Access"): `https://www.googleapis.com/auth/gmail.modify`, `https://www.googleapis.com/auth/gmail.settings.basic`, `https://www.googleapis.com/auth/userinfo.profile` for the photo of the account, `https://mail.google.com/` for the IMAP signal of new mail, and `https://www.googleapis.com/auth/calendar.events` for the answers to calendar invites.
+
+Each user must sign in again every 7 days.
+
+### What Google says
 
 - **The client secret of a desktop app is not a secret.** "Desktop apps are public clients and cannot keep secrets confidential. Always use PKCE" ([OAuth 2.0 for iOS & Desktop Apps](https://developers.google.com/identity/protocols/oauth2/native-app)). "In this context, the client secret is obviously not treated as a secret" ([Using OAuth 2.0](https://developers.google.com/identity/protocols/oauth2)). The same page marks `client_secret` as "Optional" in the token requests. Fax always sends it.
 - **Both scopes are restricted.** The [Gmail API scopes](https://developers.google.com/workspace/gmail/api/auth/scopes) page lists `gmail.modify` ("Read, compose, and send emails from your Gmail account") and `gmail.settings.basic` ("See, edit, create, or change your email settings and filters in Gmail") in the table of restricted scopes. Restricted scopes "provide wide access to Google user data and require restricted scope OAuth App Verification". Fax needs `gmail.modify` to read, label, archive, trash and send mail. It does not permit a permanent delete, so Fax never deletes mail. `gmail.settings.basic` is for Gmail filters.
 - **`https://mail.google.com/` is restricted too.** The scopes page describes it as "Read, compose, send, and permanently delete all your email from Gmail". "The scope for IMAP, POP, and SMTP access is https://mail.google.com/" ([OAuth 2.0 mechanism](https://developers.google.com/workspace/gmail/imap/xoauth2-protocol)). Fax uses it only to sign in to IMAP for the signal of new mail (see [Sync and Gmail quota](sync-and-quota.md)). The Gmail API requests still use `gmail.modify`, so Fax never deletes mail permanently. A sign-in from before this scope keeps the check each minute. Sign out and sign in again to turn the signal on. When the consent screen does not have this scope, or the user does not grant it, the sign-in works without the signal.
 - **`calendar.events`** is described as "View and edit events on all your calendars" ([Calendar API scopes](https://developers.google.com/workspace/calendar/api/auth)). Fax uses it to find the event of an open invite and to set your answer (see [Calendar invites](mail.md#calendar-invites)). It never deletes an event. A sign-in from before this scope shows invites without the answer buttons. Sign out and sign in again to turn them on. When the project does not have the Calendar API, the card says "The Google Calendar API is off for this Google client". To turn it on, open [APIs & Services, Library](https://console.cloud.google.com/apis/library/calendar-json.googleapis.com) in the Google Cloud console, select the project of the client, and click **Enable**. Then open the invite again. Google can need a few minutes until the change applies.
 - **`userinfo.profile` is not sensitive.** It gives the name and the photo of the account. Fax uses only the photo, in the sidebar. A sign-in from before this scope has no photo: the sidebar shows the initial. Sign out and sign in again to get the photo.
+- **Personal.** "Projects configured with a user type of Personal limit authorization requests exclusively to the single Google Account that created the application." They "do not display the unverified app screen" and "do not require OAuth app verification". The limit of 100 users and the end of the sign-in after 7 days do not apply ([Manage App Audience](https://support.google.com/cloud/answer/15549945)). You choose this type when you configure a new project. A project cannot change to it or from it later ([Get started](https://support.google.com/cloud/answer/15544987)).
 - **Internal.** "For apps used only internally by your Google Workspace organization, scopes aren't listed on the consent screen and use of restricted or sensitive scopes doesn't require further review by Google" ([Configure the OAuth consent screen](https://developers.google.com/workspace/guides/configure-oauth-consent)).
 - **External in testing.** At most 100 test users. "Authorizations by a test user will expire seven days from the time of consent", and so does the refresh token ([Manage App Audience](https://support.google.com/cloud/answer/15549945), [token expiration](https://developers.google.com/identity/protocols/oauth2#expiration)). You must sign in again each week.
 - **External in production.** A restricted scope needs OAuth app verification, again each year ([Unverified apps](https://support.google.com/cloud/answer/9110914)). An app that can reach the data through a server of its own also needs a security assessment (CASA) each year ([Restricted scope verification](https://developers.google.com/identity/protocols/oauth2/production-readiness/restricted-scope-verification)). Until then, Google shows the "unverified app" screen, and at most 100 new users can sign in ([Unverified apps](https://support.google.com/cloud/answer/7454865)).
-
-So: an organization on Google Workspace uses an Internal client. A single person uses an External client in testing, with their own address as the test user, and signs in again every 7 days.
 
 ## Configuration
 
@@ -83,7 +102,9 @@ An organization gives the same Google client and Jev key to its members with a s
 Each of `google_client` and `jev_key` is optional, but a file has at least one. The file never holds a token, an account, a mail address or a path. Fax refuses a file with an unknown field, another `version`, a value that is too long, a client ID that is not the ID of a Google OAuth client, or more than 16 kB.
 
 - **Export.** In the section **Data** of the settings page (`⌘,`), click **Export…** (`⌘S`). Choose the parts (`C` for the client, `J` for the Jev key) and press `Enter`. Fax writes the file with mode 0600 to the place that you choose. The file contains the client secret and the Jev key as plain text. Share it in a password manager, not by mail or chat.
-- **Import.** Click **Import…** (`⌘O`) in the settings or **Import setup file…** on the setup screen, drop the file on the setup screen, or open it in Finder. Fax shows the client ID, the last 4 characters of the secret and of the key, and what the import adds or replaces on this Mac. Nothing changes before you press `Enter` or click **Import**. The import saves the secret and the key in the keychain and the client ID in `config.json`. It sends no request and does not sign in. When it replaces the client of a signed-in account with another client, Fax signs out. When changes [wait for Gmail](mail.md#offline-changes) or messages wait in the [outbox](writing.md#outbox), the first import of such a file does not act: the status line says how many are not in Gmail yet, and a second import in the next 10 seconds goes on and drops them. A client of the environment variables and a Jev key of `TYPESAFE_API_KEY` or `config.json` stay, and the confirmation says so.
+- **Import.** Click **Import…** (`⌘O`) in the settings or **Choose file…** (`⌘O`) on the setup screen, drop the file on the setup screen, or open it in Finder. Fax shows the client ID, the last 4 characters of the secret and of the key, and what the import adds or replaces on this Mac. Nothing changes before you press `Enter` or click **Import**. The import saves the secret and the key in the keychain and the client ID in `config.json`. It sends no request and does not sign in. When it replaces the client of a signed-in account with another client, Fax signs out. When changes [wait for Gmail](mail.md#offline-changes) or messages wait in the [outbox](writing.md#outbox), the first import of such a file does not act: the status line says how many are not in Gmail yet, and a second import in the next 10 seconds goes on and drops them. A client of the environment variables and a Jev key of `TYPESAFE_API_KEY` or `config.json` stay, and the confirmation says so.
+
+The import also reads the JSON file that Google Cloud gives for a new client of the type Desktop app. It takes only the client ID and the client secret from the file. Fax refuses the file of a web application and a file without a client secret.
 
 Finder opens a `.faxsetup` file with Fax only in a build of `scripts/build-app`, which declares the file type in `Info.plist`.
 
