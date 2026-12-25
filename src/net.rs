@@ -249,10 +249,17 @@ pub fn backoff(retry: u32, retry_after: Option<Duration>, jitter: f64) -> Durati
     delay.max(retry_after.unwrap_or_default())
 }
 
+/// The error when the project of the Google client does not have the Gmail API.
+const GMAIL_OFF: &str =
+    "The Gmail API is off for this Google client. Turn it on in Google Cloud, then sync again";
+
 /// `HTTP 403 rateLimitExceeded: Rate Limit Exceeded`. Other bodies go in as text.
 pub fn error_text(reply: &Reply) -> String {
     let status = reply.status;
     match google_error(&reply.body) {
+        Some((Some(message), _, _)) if message.starts_with("Gmail API has not been used") => {
+            GMAIL_OFF.into()
+        }
         Some((message, reason, _)) => {
             let reason = reason
                 .map(|reason| format!(" {reason}"))
@@ -709,6 +716,13 @@ mod tests {
         );
         assert!(result.is_ok());
         assert_eq!((tries, waits.len()), (3, 2));
+    }
+
+    #[test]
+    fn a_project_without_the_gmail_api_has_a_clear_error() {
+        let body = r#"{"error": {"code": 403, "message": "Gmail API has not been used in project 123456 before or it is disabled. Enable it by visiting https://console.developers.google.com then retry.",
+            "errors": [{"reason": "accessNotConfigured"}], "status": "PERMISSION_DENIED"}}"#;
+        assert_eq!(error_text(&Reply { status: 403, retry_after: None, body: body.into() }), GMAIL_OFF);
     }
 
     #[test]
