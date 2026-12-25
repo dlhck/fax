@@ -16,6 +16,7 @@ use gpui_kit::*;
 
 use super::actions::key_hint;
 use super::{Fax, from, icon, icon_button, primary_button, with_tip};
+use crate::control::Control as _;
 use crate::editor::{self, Editor, EditorEvent};
 use crate::signature::Signature;
 use crate::signatures::{self, Choice, Item, Signatures, Use};
@@ -91,6 +92,7 @@ pub(crate) fn menu<T: 'static>(
                 .cursor_pointer()
                 .when(index == picker.highlighted, |row| row.bg(p.selected))
                 .hover(|row| row.bg(p.hover))
+                .pressable(p)
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, window, cx| pick(this, index, window, cx)),
@@ -177,12 +179,25 @@ impl Fax {
         cx.notify();
     }
 
-    /// The menu of the reply box, below its footer.
-    pub(super) fn render_reply_signatures(&self, p: Palette, cx: &mut Context<Self>) -> Option<Div> {
+    /// A popup of the reply box is over the text and the mail.
+    pub(super) fn reply_popup_open(&self) -> bool {
+        self.reply_picker.is_some() || self.signatures.reply_menu.is_some()
+    }
+
+    /// A click beside a popup of the reply box.
+    pub(super) fn close_reply_popups(&mut self, _: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.reply_picker = None;
+        self.signatures.reply_menu = None;
+        self.reply.update(cx, |reply, cx| reply.focus(window, cx));
+        cx.notify();
+    }
+
+    /// The menu of the reply box, above its footer.
+    pub(super) fn render_reply_signatures(&self, p: Palette, cx: &mut Context<Self>) -> Option<Deferred> {
         let picker = self.signatures.reply_menu.as_ref()?;
         let items = self.signature_items(cx);
         Some(
-            div().flex().px(px(10.)).pb(px(4.)).child(
+            super::above_reply_footer(
                 menu(
                     "reply-signature-menu",
                     &items,
@@ -239,6 +254,7 @@ impl Fax {
                 .text_color(p.brand_text)
                 .cursor_pointer()
                 .hover(|style| style.bg(p.hover))
+                .control(p)
                 .on_click(|_, _, cx| {
                     if !cfg!(test) && !crate::focus_guard::in_capture() {
                         cx.open_url(GMAIL_SETTINGS);
@@ -309,7 +325,8 @@ impl Fax {
                 }));
             let delete = text_button(("signature-delete-confirm", hash(&id)), "Delete", p.destructive_foreground, p)
                 .bg(p.destructive)
-                .hover(|style| style.bg(p.destructive))
+                .hover(|style| style.bg(p.destructive_hover))
+                .control_on(p.destructive_active, p)
                 .on_click(cx.listener({
                     let id = id.clone();
                     move |this, _, _, cx| {
@@ -367,6 +384,7 @@ impl Fax {
             .text_color(p.text_secondary)
             .cursor_pointer()
             .hover(|style| style.bg(p.hover).text_color(p.text))
+            .control(p)
             .on_click(cx.listener(move |this, _, _, cx| {
                 let list = &mut this.signatures.list;
                 *list = if list.as_ref() == Some(&target) { None } else { Some(target.clone()) };
@@ -407,6 +425,7 @@ impl Fax {
                     .rounded(theme::RADIUS_6)
                     .cursor_pointer()
                     .hover(|row| row.bg(p.hover))
+                    .pressable(p)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.signatures.list = None;
                         let result = cx.default_global::<Signatures>().set_default(&email, kind, chosen.clone());
@@ -581,6 +600,7 @@ impl Fax {
                     .text_color(p.text_tertiary)
                     .cursor_pointer()
                     .hover(|style| style.bg(p.hover).text_color(p.text_secondary))
+                    .control(p)
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.close_signature_editor(window, cx);
                     }))
@@ -659,6 +679,7 @@ fn text_button(id: impl Into<ElementId>, label: &'static str, color: Hsla, p: Pa
         .font_weight(theme::WEIGHT_MEDIUM)
         .cursor_pointer()
         .hover(|style| style.bg(p.hover))
+        .control(p)
         .child(label)
 }
 

@@ -20,6 +20,8 @@ gpui-webview = "0.11.0"
 # The wry fork that gpui-webview builds on. gpui-webview does not re-export it.
 wry = { package = "lb-wry", version = "0.53.3" }
 html2text = "0.17.4"
+# The image of a page behind a dialog. GPUI already builds this crate.
+image = { version = "0.25.10", default-features = false }
 keyring = "4.2.0"
 # Updates: `renamex_np` with `RENAME_SWAP` replaces the app in one step.
 libc = "0.2.191"

@@ -11,6 +11,7 @@ use gpui_kit::*;
 use super::actions::Kind;
 use super::label_edit::{self, Apply};
 use super::{Fax, dot, icon, label_color};
+use crate::control::Control as _;
 use crate::gmail::Label;
 use crate::theme::{self, Palette};
 
@@ -164,6 +165,7 @@ impl Fax {
                 .cursor_pointer()
                 .when(picker.highlight == labels.len(), |row| row.bg(p.selected))
                 .hover(|style| style.bg(p.hover))
+                .pressable(p)
                 .on_click(cx.listener(|this, _, window, cx| this.create_from_picker(window, cx)))
                 .child(
                     div()
@@ -201,6 +203,7 @@ impl Fax {
                 .cursor_pointer()
                 .when(index == picker.highlight, |row| row.bg(p.selected))
                 .hover(|style| style.bg(p.hover))
+                .pressable(p)
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.toggle_label(id.clone(), window, cx)
                 }))

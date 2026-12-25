@@ -19,6 +19,7 @@ use gpui_kit::*;
 use super::Fax;
 use super::actions::kbd;
 use crate::attachments::{self, MAX_IMAGE, MAX_IMAGES};
+use crate::control::Control as _;
 use crate::gmail::{Attachment, Gmail, Thread};
 use crate::mail_html::{self, FileAction};
 use crate::quick_look::{self, Event};
@@ -567,6 +568,7 @@ impl Fax {
                 .cursor_pointer()
                 .when(index == picker.highlight, |row| row.bg(p.selected))
                 .hover(|style| style.bg(p.hover))
+                .pressable(p)
                 .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                     if event.modifiers().platform {
                         this.open_in_app(index, window, cx);
@@ -610,7 +612,7 @@ impl Fax {
                     )
                     .test_support(),
                 )
-                .child(
+                .child(super::with_tip(
                     super::icon_button(
                         SharedString::from(format!("save-{}-{}", message, attachment.part_id)),
                         if busy == Some(FileAction::Save) { "loader-circle" } else { "download" },
@@ -620,7 +622,9 @@ impl Fax {
                         cx.stop_propagation();
                         this.file_action(&save_key.0, &save_key.1, FileAction::Save, window, cx)
                     })),
-                )
+                    "Save to Downloads",
+                    "⌘↵",
+                ))
                 .test_support()
         });
         let list = div()

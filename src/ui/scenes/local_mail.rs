@@ -1,7 +1,9 @@
 //! Local mail: the row of the settings page that shows the size of the local mail
 //! store and clears it. In a scene, the store is in memory.
 
+use super::confirm::Ask;
 use super::*;
+use crate::ui::confirm::Question;
 use super::settings::End;
 
 /// Put the fixture threads into the store in memory, as caching runs do.
@@ -13,15 +15,6 @@ impl Act for Stored {
         let threads: Vec<_> = threads.iter().map(|t| (t, "1")).collect();
         fax.local.store.put(demo::ME, &threads);
         cx.notify();
-    }
-}
-
-/// Click Clear local mail.
-struct Clear;
-
-impl Act for Clear {
-    fn play(&self, fax: &mut Fax, _: &mut Window, cx: &mut Context<Fax>) {
-        fax.clear_local_mail(cx);
     }
 }
 
@@ -39,7 +32,8 @@ pub const SCENES: &[Scene] = &[
             Open("contract"),
             Press("cmd-,"),
             Do(&End),
-            Do(&Clear),
+            Do(&Ask(Question::ClearLocalMail)),
+            Press("enter"),
         ],
     },
 ];

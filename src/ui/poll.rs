@@ -200,6 +200,7 @@ impl Fax {
         if self.poll.activated(active, || begin_mail_activity(self.fixture.is_some(), cx)) {
             self.check(cx);
         }
+        self.run_notice(cx);
     }
 
     /// Start a check now, unless one runs. True when one starts.

@@ -279,6 +279,24 @@ pub fn error_text(reply: &Reply) -> String {
     }
 }
 
+/// `text` with its raw HTTP error as a sentence for the user, such as "Not sent: Gmail
+/// has a problem. Try again later." `None` when `text` has no HTTP error. See `error_text`.
+pub fn plain(text: &str) -> Option<String> {
+    let at = text.find("HTTP ").filter(|at| *at == 0 || text[..*at].ends_with([' ', '\n']))?;
+    let raw = &text[at + 5..];
+    let status: u16 = raw.get(..3)?.parse().ok()?;
+    let sentence = match status {
+        401 => "Google did not accept the sign-in. Sign out and sign in again.",
+        429 => "Gmail gets too many requests. Try again in a minute.",
+        403 if raw.contains("ateLimitExceeded") => "Gmail gets too many requests. Try again in a minute.",
+        403 => "Google does not permit this for your account.",
+        404 => "Gmail does not have it any more. Press ⌘R to sync.",
+        500..=599 => "Gmail has a problem. Try again later.",
+        _ => "Gmail did not accept the request.",
+    };
+    Some(format!("{}{sentence}", &text[..at]))
+}
+
 /// Send a request again after backoff when Gmail asks for it. `repeatable` is true
 /// when a request that may have run already is safe to send again. A wait that is
 /// longer than `wait` allows ends the request with an error at once.
@@ -426,6 +444,22 @@ pub fn decode(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_http_error_is_a_sentence_with_the_text_before_it() {
+        let plain = super::plain;
+        assert_eq!(
+            plain("HTTP 429 rateLimitExceeded: User-rate limit exceeded").as_deref(),
+            Some("Gmail gets too many requests. Try again in a minute.")
+        );
+        assert_eq!(
+            plain("HTTP 403 userRateLimitExceeded: x").as_deref(),
+            Some("Gmail gets too many requests. Try again in a minute.")
+        );
+        assert_eq!(plain("Not sent: HTTP 503").as_deref(), Some("Not sent: Gmail has a problem. Try again later."));
+        assert_eq!(plain("Synced 09:30"), None);
+        assert_eq!(plain("HTTP x"), None);
+    }
 
     #[test]
     fn encode_and_decode_round_trip() {

@@ -35,6 +35,7 @@ use crate::markdown;
 use crate::menu::PasteAndMatchStyle;
 use crate::reply::{Quote, Respond};
 use crate::signature::{self, Signature};
+use crate::still::Still;
 use crate::theme::{self, Palette, palette};
 
 const SCRIPT: &str = include_str!("editor.js");
@@ -265,7 +266,7 @@ fn properties(kind: Kind, p: Palette, dark: bool) -> String {
 }
 
 enum Body {
-    Web(Entity<WebView>),
+    Web(Entity<WebView>, Entity<Still>),
     /// See the module comment.
     Text(Entity<TextareaState>),
 }
@@ -340,7 +341,10 @@ impl Editor {
             cx.observe_global_in::<Palette>(window, |this, window, cx| this.style(window, cx)),
         ];
         let body = match Self::web_view(window, cx) {
-            Some(view) => Body::Web(view),
+            Some(view) => {
+                let still = cx.new(|_| Still::new(view.clone()));
+                Body::Web(view, still)
+            }
             None => {
                 let text = cx.new(|cx| TextareaState::new(window, cx).auto_grow(3, 12));
                 subscriptions.push(cx.subscribe(&text, |_, _, event: &InputEvent, cx| match event {
@@ -453,7 +457,7 @@ impl Editor {
     }
 
     fn eval(&mut self, script: String, cx: &App) {
-        let Body::Web(view) = &self.body else {
+        let Body::Web(view, _) = &self.body else {
             return;
         };
         if !self.ready {
@@ -554,7 +558,7 @@ impl Editor {
 
     fn take_keys(&mut self, cx: &mut Context<Self>) {
         match &self.body {
-            Body::Web(view) => {
+            Body::Web(view, _) => {
                 let _ = view.read(cx).raw().focus();
                 self.focused = true;
                 self.eval("fax.focus()".into(), cx);
@@ -566,7 +570,7 @@ impl Editor {
 
     /// Before a GPUI element gets the keys.
     fn give_back_keys(&mut self, cx: &mut Context<Self>) {
-        if let Body::Web(view) = &self.body
+        if let Body::Web(view, _) = &self.body
             && self.focused
         {
             let _ = view.read(cx).raw().focus_parent();
@@ -577,7 +581,7 @@ impl Editor {
     /// Put the caret into the document.
     pub fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match &self.body {
-            Body::Web(_) => {
+            Body::Web(..) => {
                 self.focus.focus(window, cx);
                 // GPUI gives focus events only to an active window, and a
                 // capture window is never active.
@@ -589,7 +593,7 @@ impl Editor {
 
     pub fn is_empty(&self, cx: &App) -> bool {
         match &self.body {
-            Body::Web(_) => self.empty,
+            Body::Web(..) => self.empty,
             Body::Text(text) => text.read(cx).value().trim().is_empty(),
         }
     }
@@ -619,7 +623,7 @@ impl Editor {
     /// into the body, also when the caret is in the signature or the quote.
     pub fn insert(&mut self, markdown: &str, window: &mut Window, cx: &mut Context<Self>) {
         match &self.body {
-            Body::Web(_) => {
+            Body::Web(..) => {
                 let html = js_string(&markdown::to_html(markdown));
                 self.eval(format!("fax.insert({html})"), cx);
             }
@@ -630,7 +634,7 @@ impl Editor {
     fn ask(&mut self, ask: Ask, cx: &mut Context<Self>) {
         self.asked.push_back(ask);
         match &self.body {
-            Body::Web(_) => self.eval("fax.send()".into(), cx),
+            Body::Web(..) => self.eval("fax.send()".into(), cx),
             Body::Text(text) if ask == Ask::Body => {
                 let markdown = text.read(cx).value().to_string();
                 self.asked.pop_back();
@@ -748,7 +752,7 @@ impl Editor {
         self.asked.retain(|ask| *ask == Ask::Save);
         self.set_below(below_quote(cx), cx);
         match &self.body {
-            Body::Web(_) => {
+            Body::Web(..) => {
                 self.eval(format!("fax.reset({})", signature_args(signature.as_ref())), cx);
             }
             Body::Text(text) => text.update(cx, |text, cx| text.set_value("", window, cx)),
@@ -782,7 +786,7 @@ impl Editor {
         self.quoted = true;
         self.set_below(below, cx);
         match &self.body {
-            Body::Web(_) => {
+            Body::Web(..) => {
                 let (head, html, forward, open) = match &quote {
                     Some((quote, open)) => (
                         js_string(&quote.head_text),
@@ -821,7 +825,7 @@ impl Editor {
     /// removed stays as it is.
     pub fn swap_signature(&mut self, signature: Option<Signature>, cx: &mut Context<Self>) {
         match &self.body {
-            Body::Web(_) => {
+            Body::Web(..) => {
                 self.eval(format!("fax.swapSignature({})", signature_args(signature.as_ref())), cx);
                 // The page tells at send whether it has this signature.
                 self.signature = signature.clone();
@@ -856,7 +860,7 @@ impl Editor {
         self.settled = true;
         self.chosen = false;
         match &self.body {
-            Body::Web(_) => {
+            Body::Web(..) => {
                 self.eval(format!("fax.toggleSignature({})", signature_args(self.default.as_ref())), cx);
                 // The page tells at send whether it has a signature. When it has
                 // one after the toggle, it is the default.
@@ -885,19 +889,29 @@ impl Editor {
 
     /// Show or hide the native view. It draws above all GPUI content.
     pub fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
-        if let Body::Web(view) = &self.body {
-            view.update(
-                cx,
-                |view, _| if visible { view.show() } else { view.hide() },
-            );
+        if let Body::Web(_, still) = &self.body {
+            still.update(cx, |still, cx| if visible { still.show(cx) } else { still.hide(cx) });
         }
+    }
+
+    /// Hide the native view, and show an image of the text in its place, while GPUI
+    /// content is over it.
+    pub fn cover(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let Body::Web(view, still) = &self.body else {
+            return;
+        };
+        let still = still.clone();
+        if view.read(cx).visible() {
+            self.eval("fax.hold()".into(), cx);
+        }
+        still.update(cx, |still, cx| still.cover(SharedString::default(), window, cx));
     }
 
     /// Initialize the body with plain text. This emits no edit event.
     pub(crate) fn set_plain_body(&mut self, body: &str, window: &mut Window, cx: &mut Context<Self>) {
         let body = body.replace("\r\n", "\n").replace('\r', "\n");
         match &self.body {
-            Body::Web(_) => self.eval(format!("fax.setPlainBody({})", js_string(&body)), cx),
+            Body::Web(..) => self.eval(format!("fax.setPlainBody({})", js_string(&body)), cx),
             Body::Text(text) => text.update(cx, |text, cx| text.set_value(body, window, cx)),
         }
     }
@@ -907,7 +921,7 @@ impl Editor {
     /// Replace the body. `markdown` goes in as HTML.
     pub fn set_body(&mut self, markdown: &str, window: &mut Window, cx: &mut Context<Self>) {
         match &self.body {
-            Body::Web(_) => {
+            Body::Web(..) => {
                 let html = js_string(&markdown::to_html(markdown));
                 self.eval(format!("fax.setBody({html})"), cx);
             }
@@ -926,7 +940,7 @@ impl Editor {
         done: impl Fn(String) + Send + 'static,
         cx: &App,
     ) -> Option<()> {
-        let Body::Web(view) = &self.body else {
+        let Body::Web(view, _) = &self.body else {
             return None;
         };
         view.read(cx)
@@ -937,7 +951,7 @@ impl Editor {
 
     /// The page is not ready yet.
     pub fn loading(&self) -> bool {
-        matches!(self.body, Body::Web(_)) && !self.ready
+        matches!(self.body, Body::Web(..)) && !self.ready
     }
 
     /// The time from the start of the editor to the ready page.
@@ -960,7 +974,7 @@ impl Editor {
     /// Paste and Match Style of the Edit menu: paste the plain text of the
     /// pasteboard.
     fn paste_text(&mut self, cx: &mut Context<Self>) {
-        if matches!(self.body, Body::Web(_)) {
+        if matches!(self.body, Body::Web(..)) {
             let text = pasteboard().1.unwrap_or_default();
             self.eval(format!("fax.paste('', {})", js_string(&text)), cx);
         }
@@ -975,7 +989,7 @@ impl Editor {
         match keystroke.key.as_str() {
             "enter" if modifiers.shift => cx.emit(EditorEvent::Later),
             // The text area sends `PressEnter` for it.
-            "enter" if matches!(self.body, Body::Web(_)) => cx.emit(EditorEvent::Send),
+            "enter" if matches!(self.body, Body::Web(..)) => cx.emit(EditorEvent::Send),
             "s" if modifiers.shift => self.toggle_signature(cx),
             "l" if modifiers.shift => cx.emit(EditorEvent::Signatures),
             "o" if modifiers.shift => self.toggle_quote(cx),
@@ -999,7 +1013,7 @@ impl Render for Editor {
             .on_action(cx.listener(|this, _: &PasteAndMatchStyle, _, cx| this.paste_text(cx)))
             .size_full();
         match &self.body {
-            Body::Web(view) => editor.child(view.clone()),
+            Body::Web(_, still) => editor.child(still.clone()),
             Body::Text(text) => editor.child(
                 Textarea::new(text)
                     .appearance(false)

@@ -174,7 +174,7 @@ impl Fax {
                         "Gmail applies filters to new mail on its server, also while Fax is closed. \
                          To change them, use Gmail on the web.",
                     ))
-                    .child(kbd("Esc", p)),
+                    .child(div().flex().items_center().gap(px(6.)).child("Close").child(kbd("Esc", p))),
             );
         Some(
             div()

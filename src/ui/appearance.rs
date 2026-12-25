@@ -6,6 +6,7 @@ use gpui_kit::*;
 
 use super::Fax;
 use crate::config;
+use crate::control::Control as _;
 use crate::theme::{self, Palette, Scheme};
 
 impl Fax {
@@ -58,6 +59,9 @@ impl Fax {
                             .hover(|s| s.bg(p.hover))
                     }
                 })
+                .control(p)
+                .role(Role::RadioButton)
+                .aria_toggled(if scheme == p.scheme() { Toggled::True } else { Toggled::False })
                 .on_click(cx.listener(move |this, _, window, cx| this.set_theme(scheme, window, cx)))
                 .child(dot)
                 .child(scheme.label())

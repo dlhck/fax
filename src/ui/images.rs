@@ -10,8 +10,9 @@
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
-use super::{Fax, icon, icon_button, with_tip};
+use super::{Fax, icon};
 use crate::config;
+use crate::control::Control as _;
 use crate::gmail::{SPAM, Thread};
 use crate::theme::Palette;
 
@@ -47,24 +48,33 @@ impl Fax {
         self.original_colors.as_deref() == Some(thread.id.as_str())
     }
 
-    /// The colors button of the thread header. Only a dark page with HTML
-    /// mail has it: the light page shows the original colors.
-    pub(super) fn colors_button(&self, thread: &Thread, p: Palette, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
-        if !p.is_dark() || thread.messages.iter().all(|m| m.html.is_none()) {
+    /// The item of the More menu that shows or hides the remote images. Mail in Spam never
+    /// loads them.
+    pub(super) fn images_action(&self, thread: &Thread) -> Option<(&'static str, &'static str)> {
+        (!thread.has_label(SPAM)).then_some(if self.images {
+            ("image-off", "Hide images")
+        } else {
+            ("image", "Show images")
+        })
+    }
+
+    pub(super) fn toggle_images(&mut self, cx: &mut Context<Self>) {
+        self.images = !self.images;
+        self.load_mail(cx);
+        cx.notify();
+    }
+
+    /// The item of the More menu that changes the colors. Only a dark page with HTML mail
+    /// has it: the light page shows the original colors.
+    pub(super) fn colors_action(&self, thread: &Thread, dark: bool) -> Option<(&'static str, &'static str)> {
+        if !dark || thread.messages.iter().all(|m| m.html.is_none()) {
             return None;
         }
-        let original = self.original_colors(thread);
-        let (icon_name, tip) = if original {
+        Some(if self.original_colors(thread) {
             ("moon", "Show dark colors")
         } else {
             ("palette", "Show original colors")
-        };
-        Some(with_tip(
-            icon_button("colors", icon_name, p)
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_colors(cx))),
-            tip,
-            "",
-        ))
+        })
     }
 
     /// Show the original colors of the open thread, or the dark colors again.
@@ -102,6 +112,7 @@ impl Fax {
             .control(checkbox)
             .render(p)
             .id("show-images")
+            .checkbox("Show images in mails", on, p)
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| this.set_show_images(!on, cx)))
     }

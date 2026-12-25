@@ -177,29 +177,16 @@ impl Fax {
 
     /// The row "Instant new mail" of the settings page.
     pub(super) fn render_instant_settings(&self, p: Palette) -> Div {
-        let (value, help) = match self.instant.state {
-            Some(State::On) => (
-                "On",
-                "Gmail tells Fax about new inbox mail at once. Fax also checks each 10 minutes.",
-            ),
-            Some(State::Connecting) => (
-                "Connecting…",
-                "Until the connection to Gmail is back, Fax checks for new mail each minute.",
-            ),
-            Some(State::SignInAgain) => (
-                "Off",
-                "Sign in again to turn it on. Until then, Fax checks for new mail each minute.",
-            ),
-            Some(State::Refused) => (
-                "Off",
-                "Gmail refused the connection. An administrator can turn IMAP off. Fax checks for new mail each minute.",
-            ),
-            None => ("Off", "Fax checks for new mail each minute."),
+        let help = match self.instant.state {
+            Some(State::On) => "On. Gmail tells Fax about new inbox mail at once. Fax also checks each 10 minutes.",
+            Some(State::Connecting) => "Fax connects to Gmail. Until then, it checks for new mail each minute.",
+            Some(State::SignInAgain) => "Off. Sign in again to turn it on. Until then, Fax checks for new mail each minute.",
+            Some(State::Refused) => "Off. Gmail refused the connection. An administrator can turn IMAP off. Fax checks for new mail each minute.",
+            None => "Off. Fax checks for new mail each minute.",
         };
         let on = self.instant.state == Some(State::On);
         settings::row(if on { "zap" } else { "zap-off" }, "Instant new mail")
             .help(help)
-            .control(div().text_color(if on { p.text } else { p.text_secondary }).child(value))
             .render(p)
     }
 }

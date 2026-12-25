@@ -11,6 +11,15 @@ impl Act for RightClick {
     }
 }
 
+/// A click on More in the thread header.
+struct More;
+
+impl Act for More {
+    fn play(&self, fax: &mut Fax, window: &mut Window, cx: &mut Context<Fax>) {
+        fax.open_more_menu(window, cx);
+    }
+}
+
 pub const SCENES: &[Scene] = &[
     Scene {
         name: "context-menu",
@@ -21,5 +30,10 @@ pub const SCENES: &[Scene] = &[
         name: "context-menu-selection",
         about: "The menu of a right click on a selected row: the actions for the three selected threads",
         steps: &[Open("contract"), Press("x"), Press("shift-j"), Press("shift-j"), Do(&RightClick)],
+    },
+    Scene {
+        name: "thread-more",
+        about: "The More menu of the thread header over HTML mail: the mail stays in view below the menu",
+        steps: &[Open("invoice"), Do(&More), Press("down")],
     },
 ];

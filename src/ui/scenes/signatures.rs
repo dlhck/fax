@@ -179,6 +179,37 @@ pub const SCENES: &[Scene] = &[
         ],
     },
     Scene {
+        name: "check-popup-keys",
+        about: "While the signature menu covers the body of a new message, an image of the body shows. After `Esc`, the body has the keys again",
+        steps: &[
+            Do(&Fixture),
+            Press("c"),
+            Type("maya.okafor@example.com,"),
+            Press("tab"),
+            Type("Notes"),
+            Press("tab"),
+            Type("Thanks"),
+            Press("cmd-shift-l"),
+            Press("escape"),
+            Native("text: again"),
+            Expect("document.getElementById('doc').firstChild.textContent === 'Thanks again' || document.getElementById('doc').innerHTML"),
+        ],
+    },
+    Scene {
+        name: "check-reply-popup-keys",
+        about: "As `check-popup-keys`, in the reply box",
+        steps: &[
+            Do(&Fixture),
+            Open("contract"),
+            Press("r"),
+            Type("Thanks"),
+            Press("cmd-shift-l"),
+            Press("escape"),
+            Native("text: again"),
+            Expect("document.getElementById('doc').firstChild.textContent === 'Thanks again' || document.getElementById('doc').innerHTML"),
+        ],
+    },
+    Scene {
         name: "check-signature-menu",
         about: "The menu replaces only the signature, `⌘Z` gives the old signature back, and the message sends with the chosen Fax signature",
         steps: &[

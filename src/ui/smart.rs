@@ -9,11 +9,13 @@ use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, Textar
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
-use super::actions::kbd;
+use super::actions::key_hint;
 use super::label_edit::{Apply, check_name};
 use super::{
+    cancel_button,
     Change, Fax, View, dot, icon, icon_button, label_color, pill, primary_button, with_tip,
 };
+use crate::control::Control as _;
 use crate::gmail::{self, Gmail, Thread};
 use crate::smart::{
     Act, Actions, Answer, Example, ExampleText, MATCH, Mode, SmartFilter, SmartStore, Texts,
@@ -837,6 +839,7 @@ impl Fax {
             items.push(
                 div()
                     .id("smart-jev-off")
+                    .control_on(gpui_kit::transparent_black(), p)
                     .flex()
                     .gap_1()
                     .px_2()
@@ -1017,6 +1020,7 @@ impl Fax {
                     .cursor_pointer()
                     .when(index == picker.highlight, |row| row.bg(p.selected))
                     .hover(|style| style.bg(p.hover))
+                    .pressable(p)
                     .on_click(cx.listener(move |this, _, window, cx| this.pick(row, window, cx)))
                     .child(icon(name, p.text_tertiary))
                     .child(div().flex_1().min_w_0().truncate().child(text))
@@ -1114,6 +1118,7 @@ impl Fax {
                             .hover(|s| s.bg(p.hover))
                     }
                 })
+                .control(p)
                 .children(color.map(dot))
                 .child(text)
         };
@@ -1221,7 +1226,7 @@ impl Fax {
                         .text_color(p.text_secondary)
                         .child(subject),
                 )
-                .child(
+                .child(with_tip(
                     icon_button(
                         SharedString::from(format!("smart-example-{thread_id}")),
                         "x",
@@ -1234,7 +1239,9 @@ impl Fax {
                             cx.notify();
                         }
                     })),
-                )
+                    "Remove example",
+                    "",
+                ))
         });
         let title = if editor.id.is_some() {
             "Edit smart filter"
@@ -1252,6 +1259,7 @@ impl Fax {
                 .cursor_pointer()
                 .text_color(p.destructive_text)
                 .hover(|s| s.bg(p.hover))
+                .control(p)
                 .child(if editor.confirm_delete {
                     "Click again to delete"
                 } else {
@@ -1322,13 +1330,14 @@ impl Fax {
                                     .text_color(p.text_secondary)
                                     .cursor_pointer()
                                     .hover(|s| s.bg(p.hover))
+                                    .control(p)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.suggest_description(window, cx)
                                     }))
                                     .child(icon("sparkles", p.text_tertiary))
-                                    .child("Suggest"),
-                            )
-                            .child(kbd("⌘⇧E", p)),
+                                    .child("Suggest")
+                                    .child(key_hint("⌘⇧E", p.text_tertiary)),
+                            ),
                     )
                     .into_any_element(),
             ))
@@ -1393,10 +1402,12 @@ impl Fax {
                     .pt_1()
                     .children(delete)
                     .child(div().flex_1())
-                    .child(kbd("Esc", p))
-                    .child(div().text_color(p.text_tertiary).mr_2().child("Cancel"))
-                    .child(save)
-                    .child(kbd("⌘↵", p)),
+                    .child(
+                        cancel_button("smart-cancel", p).on_click(cx.listener(|this, _, window, cx| {
+                            this.close_editor(window, cx);
+                        })),
+                    )
+                    .child(save.child(key_hint("⌘↵", p.primary_text.opacity(0.7)))),
             );
         Some(
             overlay("smart-editor-overlay", p, cx, |this, window, cx| {
@@ -1471,12 +1482,14 @@ impl Fax {
                         .text_color(p.text_secondary)
                         .cursor_pointer()
                         .hover(|s| s.bg(p.hover))
+                        .control(p)
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.create_gmail_filter(window, cx)
                         }))
-                        .child("Create Gmail filter"),
+                        .gap(px(6.))
+                        .child("Create Gmail filter")
+                        .child(key_hint("⌘⇧G", p.text_tertiary)),
                 )
-                .child(kbd("⌘⇧G", p))
                 .into_any_element(),
         )
     }

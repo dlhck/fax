@@ -2,9 +2,11 @@
 //! selection, the menu acts on the selected threads. On another row, the click
 //! opens that thread first, as a click does, and the menu acts on it.
 //!
-//! The menu stays in the list column. The mail web view draws above all GPUI
-//! content, so a menu over it would be hidden. So the menu does not hide the web
-//! view as a dialog does.
+//! The menu of a row stays in the list column, so the mail web view, which draws above
+//! all GPUI content, stays as it is.
+//!
+//! The More menu of the thread header has the actions that have no button of their own
+//! there. It is over the mail, so the mail shows as an image while it is open.
 //!
 //! Up and Down (or `j` and `k`) move the highlight, Enter does the highlighted item,
 //! and Escape or a click outside closes the menu. Other keys do nothing while the
@@ -14,7 +16,9 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use super::actions::{Kind, key_hint};
-use super::{Fax, LIST_WIDTH, SIDEBAR_WIDTH, icon, move_actions, read_action, star_action};
+use super::{Fax, HEADER_HEIGHT, LIST_WIDTH, SIDEBAR_WIDTH, icon, move_actions, read_action, star_action};
+use crate::control::Control as _;
+use crate::gmail::Thread;
 use crate::reply::Respond;
 use crate::theme::{self, Palette};
 
@@ -29,6 +33,8 @@ pub(super) struct Menu {
     thread: Option<String>,
     /// The place of the right click, in the window.
     at: Point<Pixels>,
+    /// The menu is the More menu of the thread header.
+    more: bool,
     /// The index of the highlighted item, among the items without separators.
     highlight: Option<usize>,
 }
@@ -39,6 +45,11 @@ enum Do {
     Respond(Respond),
     Act(Kind),
     Labels,
+    MoreLikeThis,
+    /// Expand or collapse the messages.
+    Fold,
+    Images,
+    Colors,
 }
 
 #[derive(Clone)]
@@ -80,8 +91,47 @@ impl Fax {
             self.select(id, window, cx);
             Some(id.to_string())
         };
-        self.context_menu = Some(Menu { thread, at, highlight: None });
+        self.context_menu = Some(Menu { thread, at, more: false, highlight: None });
         cx.notify();
+    }
+
+    /// The More menu of the open thread, below its button at the right end of the header.
+    pub(super) fn open_more_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let at = point(window.viewport_size().width - px(16.) - WIDTH, px(8.) + HEADER_HEIGHT);
+        self.context_menu = Some(Menu { thread: self.selected.clone(), at, more: true, highlight: None });
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn more_menu_open(&self) -> bool {
+        self.context_menu.as_ref().is_some_and(|menu| menu.more)
+    }
+
+    /// The items of the More menu for `thread`.
+    fn more_entries(&self, thread: &Thread, dark: bool) -> Vec<Entry> {
+        let mut entries = vec![
+            item(Do::Respond(Respond::ReplyAll), "reply-all", "Reply all", "A"),
+            item(Do::Respond(Respond::Forward), "forward", "Forward", "F"),
+            Entry::Separator,
+            read_action(thread).into(),
+        ];
+        entries.extend(move_actions(thread).into_iter().filter(|spec| spec.kind == Kind::Spam).map(Entry::from));
+        entries.push(item(Do::MoreLikeThis, "sparkles", "More like this", "M"));
+        let mut page = Vec::new();
+        if thread.messages.len() > 1 {
+            page.push(if self.all_expanded() {
+                item(Do::Fold, "chevrons-down-up", "Collapse all", ";")
+            } else {
+                item(Do::Fold, "chevrons-up-down", "Expand all", ";")
+            });
+        }
+        page.extend(self.images_action(thread).map(|(icon, label)| item(Do::Images, icon, label, "")));
+        page.extend(self.colors_action(thread, dark).map(|(icon, label)| item(Do::Colors, icon, label, "")));
+        if !page.is_empty() {
+            entries.push(Entry::Separator);
+            entries.extend(page);
+        }
+        entries
     }
 
     /// Close the menu. False when no menu is open.
@@ -94,7 +144,7 @@ impl Fax {
     }
 
     /// The items of the menu. Empty when its thread is gone.
-    fn menu_entries(&self) -> Vec<Entry> {
+    fn menu_entries(&self, dark: bool) -> Vec<Entry> {
         let Some(menu) = &self.context_menu else {
             return Vec::new();
         };
@@ -120,6 +170,9 @@ impl Fax {
         let Some(thread) = self.threads.iter().find(|t| &t.id == id) else {
             return Vec::new();
         };
+        if menu.more {
+            return self.more_entries(thread, dark);
+        }
         let mut entries = vec![
             item(Do::Respond(Respond::Reply), "reply", "Reply", "R"),
             item(Do::Respond(Respond::ReplyAll), "reply-all", "Reply all", "A"),
@@ -134,8 +187,8 @@ impl Fax {
         entries
     }
 
-    fn menu_items(&self) -> Vec<Item> {
-        self.menu_entries()
+    fn menu_items(&self, cx: &App) -> Vec<Item> {
+        self.menu_entries(theme::palette(cx).is_dark())
             .into_iter()
             .filter_map(|entry| match entry {
                 Entry::Item(item) => Some(item),
@@ -149,7 +202,7 @@ impl Fax {
         let Some(menu) = &self.context_menu else {
             return false;
         };
-        let count = self.menu_items().len();
+        let count = self.menu_items(cx).len();
         let highlight = menu.highlight;
         match key {
             "down" | "j" if count > 0 => {
@@ -182,7 +235,7 @@ impl Fax {
 
     /// Do the item `at` of the menu, and close it.
     fn choose_item(&mut self, at: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(item) = self.menu_items().into_iter().nth(at) else {
+        let Some(item) = self.menu_items(cx).into_iter().nth(at) else {
             return;
         };
         let Some(menu) = self.context_menu.take() else {
@@ -195,13 +248,17 @@ impl Fax {
             (Do::Act(kind), Some(id)) => self.act(&id, kind, window, cx),
             (Do::Act(kind), None) => self.bulk_act(kind, window, cx),
             (Do::Labels, _) => self.open_labels(window, cx),
+            (Do::MoreLikeThis, _) => self.open_more_like_this(cx),
+            (Do::Fold, _) => self.toggle_all(cx),
+            (Do::Images, _) => self.toggle_images(cx),
+            (Do::Colors, _) => self.toggle_colors(cx),
             (Do::Respond(_), None) => {}
         }
     }
 
     pub(super) fn render_context_menu(&self, window: &Window, p: Palette, cx: &mut Context<Self>) -> Option<Div> {
         let menu = self.context_menu.as_ref()?;
-        let entries = self.menu_entries();
+        let entries = self.menu_entries(p.is_dark());
         if entries.is_empty() {
             return None;
         }
@@ -212,8 +269,8 @@ impl Fax {
                 Entry::Separator => SEPARATOR_HEIGHT,
             })
             .fold(px(8.), |sum, height| sum + height);
-        // In the list column, and in the window.
-        let right = SIDEBAR_WIDTH + LIST_WIDTH - MARGIN;
+        // In the window, and in the list column unless it is the More menu.
+        let right = if menu.more { window.viewport_size().width } else { SIDEBAR_WIDTH + LIST_WIDTH } - MARGIN;
         let left = menu.at.x.min(right - WIDTH).max(MARGIN);
         let bottom = window.viewport_size().height - MARGIN;
         let top = menu.at.y.min(bottom - height).max(MARGIN);
@@ -238,6 +295,7 @@ impl Fax {
                         .cursor_pointer()
                         .when(highlighted, |row| row.bg(p.hover))
                         .hover(|style| style.bg(p.hover))
+                        .pressable(p)
                         .on_mouse_move(cx.listener(move |this, _: &MouseMoveEvent, _, cx| {
                             if this.context_menu.as_ref().is_some_and(|menu| menu.highlight != Some(at)) {
                                 this.highlight_item(at, cx);
@@ -311,7 +369,7 @@ mod tests {
     }
 
     fn labels(cx: &mut TestAppContext, fax: &Entity<Fax>) -> Vec<&'static str> {
-        cx.read(|cx| fax.read(cx).menu_items().iter().map(|item| item.label).collect())
+        cx.read(|cx| fax.read(cx).menu_items(cx).iter().map(|item| item.label).collect())
     }
 
     fn is_open(cx: &mut TestAppContext, fax: &Entity<Fax>) -> bool {

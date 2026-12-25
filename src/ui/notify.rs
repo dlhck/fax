@@ -10,12 +10,15 @@ use gpui_kit::*;
 use super::sound::{Sound, Sounds};
 use super::{Fax, INBOX, View, icon};
 use crate::config;
+use crate::control::Control as _;
 use crate::gmail::{SPAM, Thread};
 use crate::jev::Triage;
 use crate::notifications::{self, MORE, Note};
 use crate::theme::{self, Palette};
 
 /// The label of a message that the user sent.
+/// The page "Notifications" of the System Settings of macOS.
+const SYSTEM_SETTINGS: &str = "x-apple.systempreferences:com.apple.Notifications-Settings.extension";
 const SENT: &str = "SENT";
 /// A sync shows at most this many notifications for threads, then one with the
 /// count of the others.
@@ -155,7 +158,12 @@ pub(super) fn check(id: &'static str, label: &'static str, checked: bool, p: Pal
         .flex_none()
         .items_center()
         .gap(px(6.))
+        // The ring of the keyboard focus has space around the text.
+        .px(px(4.))
+        .mx(px(-4.))
+        .rounded(theme::RADIUS_6)
         .cursor_pointer()
+        .checkbox(label, checked, p)
         .text_color(p.text_secondary)
         .child(
             div()
@@ -449,7 +457,21 @@ impl Fax {
                         .on_click(cx.listener(move |this, _, _, cx| this.set_badge(!badge, cx))),
                 ),
         );
-        let row = if blocked { row.help("Off in macOS") } else { row };
+        let row = if blocked {
+            row.help("Off in macOS. Fax cannot turn them on.").below(
+                div().flex().child(
+                    super::setup_file::button("notify-open-settings", "Open System Settings", None, p.text, p)
+                        .on_click(|_, _, cx| {
+                            // In a capture, the other app would take the focus.
+                            if !crate::focus_guard::in_capture() {
+                                cx.open_url(SYSTEM_SETTINGS);
+                            }
+                        }),
+                ),
+            )
+        } else {
+            row
+        };
         let jev_off = self.jev_key().is_none();
         row.below(
             div()

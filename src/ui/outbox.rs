@@ -27,8 +27,10 @@ use std::sync::Arc;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
+use super::actions::{kbd, key_hint};
 use super::smart::overlay;
 use super::{Fax, icon, short_date};
+use crate::control::Control as _;
 use crate::drafts::Marker;
 use crate::gmail::Gmail;
 use crate::gmail::drafts::{DraftRef, MARKER, without_marker};
@@ -527,10 +529,7 @@ impl Fax {
         let waiting = self.unsent.list.iter().filter(|unsent| due(unsent)).count();
         let refused = count - waiting;
         let verb = if waiting == 1 { "waits" } else { "wait" };
-        let warned = self.offline.warned.is_some();
-        let (name, text) = if warned {
-            ("triangle-alert", format!("Click again to drop {}", messages(count)))
-        } else if self.unsent.sending && waiting > 0 {
+        let (name, text) = if self.unsent.sending && waiting > 0 {
             ("refresh-cw", format!("Sending {}…", messages(waiting)))
         } else if refused == 0 {
             ("send-horizontal", format!("Outbox: {} {verb}", messages(waiting)))
@@ -551,12 +550,13 @@ impl Fax {
                 .rounded(theme::RADIUS_6)
                 .cursor_pointer()
                 .hover(|s| s.bg(p.hover))
+                .control(p)
                 .text_size(theme::TEXT_MINI)
                 .text_color(p.text_tertiary)
                 .on_click(cx.listener(|this, _, _, cx| this.open_outbox(cx)))
                 .child(icon(name, p.text_tertiary))
                 .child(div().flex_1().min_w_0().truncate().child(text))
-                .when(!warned, |line| line.child(div().flex_none().child("⇧O"))),
+                .child(key_hint("⇧O", p.text_tertiary)),
         )
     }
 
@@ -573,7 +573,7 @@ impl Fax {
             let to = if to.is_empty() { "No recipients".to_string() } else { to.join(", ") };
             let flight = self.unsent.flight == Some(unsent.id);
             let (name, state, color) = match &unsent.refused {
-                Some(error) => ("mail-warning", format!("Not sent: {error}"), p.destructive_text),
+                Some(error) => ("mail-warning", format!("Not sent: {}", crate::net::plain(error).unwrap_or(error.clone())), p.destructive_text),
                 None if self.open_now(unsent.id) => ("square-pen", "Open in the composer".to_string(), p.text_secondary),
                 None if unsent.edited => ("square-pen", "Not sent: opened to edit".to_string(), p.text_secondary),
                 None if flight => ("refresh-cw", "Sending…".to_string(), p.text_secondary),
@@ -630,6 +630,7 @@ impl Fax {
                         .cursor_pointer()
                         .text_color(p.text_secondary)
                         .hover(|s| s.bg(p.hover))
+                        .control(p)
                         .on_click(cx.listener(move |this, _, window, cx| this.edit_unsent(index, window, cx)))
                         .child(icon("square-pen", p.text_secondary))
                         .child("Edit"),
@@ -663,7 +664,11 @@ impl Fax {
                         div()
                             .text_color(p.text_tertiary)
                             .text_size(theme::TEXT_MINI)
-                            .child("↵ takes the message back to edit it"),
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child("Take back to edit")
+                            .child(kbd("↵", p)),
                     ),
             )
             .child(
@@ -1203,13 +1208,13 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn sign_out_with_waiting_messages_needs_two_clicks(cx: &mut TestAppContext) {
+    fn an_import_that_drops_messages_needs_two_clicks(cx: &mut TestAppContext) {
         let (window, fax) = signed_in(cx);
         with(cx, window, &fax, |fax, _, cx| {
             add(fax, None, false);
             add(fax, None, false);
             assert!(!fax.confirm_drop(cx));
-            assert_eq!(fax.status, "2 messages not sent. Click again to drop them");
+            assert_eq!(fax.status, "2 messages not sent. Import again to drop them");
             assert_eq!(fax.drop_warning().as_deref(), Some("2 messages not sent. Import again to drop them."));
             assert!(fax.confirm_drop(cx));
             fax.sign_out(cx);

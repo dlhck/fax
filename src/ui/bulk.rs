@@ -13,6 +13,7 @@ use super::actions::{Done, Kind, kbd, plan};
 use super::select::Whole;
 use super::sweep::Found;
 use super::{Fax, icon};
+use crate::control::Control as _;
 use crate::gmail::{Gmail, Op, SPAM, Thread};
 use crate::net::{self, Tally};
 use crate::theme::{self, Palette};
@@ -663,6 +664,7 @@ impl Fax {
                 .rounded(theme::RADIUS_6)
                 .cursor_pointer()
                 .hover(|style| style.bg(p.hover))
+                .control(p)
                 .on_click(cx.listener(|this, _, _, cx| this.find_all(cx)))
                 .child(icon("list-checks", p.primary))
                 .child(div().flex_1().min_w_0().truncate().child(format!("Select all in {title}")))
@@ -706,6 +708,7 @@ impl Fax {
                 let kind = choice.kind;
                 row.cursor_pointer()
                     .hover(|style| style.bg(p.hover))
+                    .control(p)
                     .on_click(cx.listener(move |this, _, window, cx| match kind.clone() {
                         Some(kind) => this.bulk_act(kind, window, cx),
                         None => this.open_labels(window, cx),
@@ -722,6 +725,7 @@ impl Fax {
             .rounded(theme::RADIUS_6)
             .cursor_pointer()
             .hover(|style| style.bg(p.hover))
+            .control(p)
             .on_click(cx.listener(|this, _, _, cx| this.clear_selection(cx)))
             .child(icon("x", p.text_tertiary))
             .child(div().flex_1().child("Clear selection"))

@@ -1,7 +1,9 @@
 //! The offline queue: actions whose requests did not reach Gmail, the line in the
 //! sidebar, and the replay.
 
+use super::confirm::Ask;
 use super::*;
+use crate::ui::confirm::Question;
 use crate::ui::Kind;
 
 /// A post that did not reach Gmail, as `net::call` gives it without a network.
@@ -36,17 +38,6 @@ impl Act for Sending {
     }
 }
 
-/// Click the sign-out button of the sidebar once.
-struct SignOut;
-
-impl Act for SignOut {
-    fn play(&self, fax: &mut Fax, _: &mut Window, cx: &mut Context<Fax>) {
-        if fax.confirm_drop(cx) {
-            fax.sign_out(cx);
-        }
-    }
-}
-
 /// Move this thread to the inbox while the connection is lost, and open the inbox.
 struct MoveToInboxOffline(&'static str);
 
@@ -74,24 +65,6 @@ impl Act for ImportOtherClient {
             r#"{{ "version": 1, "google_client": {{ "id": "{id}", "secret": "demo-secret-0000" }} }}"#
         );
         fax.import_text(&text, window, cx);
-    }
-}
-
-/// Click Sign out on the settings page once.
-struct SettingsSignOut;
-
-impl Act for SettingsSignOut {
-    fn play(&self, fax: &mut Fax, window: &mut Window, cx: &mut Context<Fax>) {
-        fax.settings_sign_out(window, cx);
-    }
-}
-
-/// Click Clear local mail on the settings page while signed in.
-struct Clear;
-
-impl Act for Clear {
-    fn play(&self, fax: &mut Fax, _: &mut Window, cx: &mut Context<Fax>) {
-        fax.clear_local_mail(cx);
     }
 }
 
@@ -128,17 +101,12 @@ pub const SCENES: &[Scene] = &[
     },
     Scene {
         name: "offline-sign-out",
-        about: "Sign-out with queued changes: the first click only says that the changes are not in Gmail yet",
-        steps: &[Open("contract"), Do(&ArchiveOffline(&["roadmap", "standup"])), Do(&SignOut)],
-    },
-    Scene {
-        name: "offline-settings-sign-out",
-        about: "Sign out on the settings page (`⌘,`) with queued changes: the first click only warns, in the sidebar and in the status line",
+        about: "Sign out on the settings page (`⌘,`) with queued changes: the question says how many changes it drops",
         steps: &[
             Open("contract"),
             Do(&ArchiveOffline(&["roadmap", "standup"])),
             Press("cmd-,"),
-            Do(&SettingsSignOut),
+            Do(&Ask(Question::SignOut)),
         ],
     },
     Scene {
@@ -149,7 +117,8 @@ pub const SCENES: &[Scene] = &[
             Do(&ArchiveOffline(&["roadmap", "standup"])),
             Press("cmd-,"),
             Do(&super::settings::End),
-            Do(&Clear),
+            Do(&Ask(Question::ClearLocalMail)),
+            Press("enter"),
         ],
     },
     Scene {

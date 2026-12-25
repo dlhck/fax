@@ -11,6 +11,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use crate::attach::Attached;
+use crate::control::Control as _;
 use crate::demo;
 use crate::editor::{self, Editor, EditorEvent, Parts};
 use crate::gmail::Alias;
@@ -1043,6 +1044,14 @@ impl Composer {
         cx.notify();
     }
 
+    fn close_popups(&mut self) {
+        self.popup = None;
+        self.from_picker = None;
+        self.templates = None;
+        self.signature_menu = None;
+        self.later = None;
+    }
+
     fn pick_later(&mut self, at: i64, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(picker) = self.later.take() {
             picker.close(window, cx);
@@ -1262,6 +1271,7 @@ fn text_button(id: &'static str, label: &'static str, p: Palette) -> Stateful<Di
         .text_color(p.text_tertiary)
         .cursor_pointer()
         .hover(|style| style.bg(p.hover).text_color(p.text_secondary))
+        .control(p)
         .child(label)
 }
 
@@ -1404,13 +1414,7 @@ impl Composer {
                     ),
             )
             .children(toggles);
-        // The native web view of the body covers all GPUI content in its
-        // bounds, also a deferred popup. So the list is in the flow of the
-        // header and pushes the body down.
-        match popup {
-            Some(popup) => div().flex().flex_col().child(row).child(popup),
-            None => row,
-        }
+        below(row, popup)
     }
 
     /// The From row, when the account has more than one send-as address.
@@ -1451,67 +1455,58 @@ impl Composer {
             Self::key_in_from_list,
         )
         .test_support();
-        Some(
-            div()
-                .flex()
-                .flex_col()
-                .child(row)
-                .child(div().flex().pl(PADDING_X + LABEL_WIDTH).pb(px(8.)).child(list)),
-        )
+        Some(below(row, Some(list)))
     }
 
-    fn render_popup(&self, popup: &Popup, p: Palette, cx: &mut Context<Self>) -> Div {
+    fn render_popup(&self, popup: &Popup, p: Palette, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let field = popup.field;
-        // The left edge of the chips and of the typed text.
-        div().flex().pl(PADDING_X + LABEL_WIDTH).pb(px(8.)).child(
+        div()
+        .id("compose-suggestion-list")
+        .min_w(px(240.))
+        .max_w(px(440.))
+        .p(px(4.))
+        .occlude()
+        .rounded(theme::RADIUS_12)
+        .bg(p.menu)
+        .shadow(p.overlay_shadow())
+        .children(popup.items.iter().enumerate().map(|(index, recipient)| {
             div()
-                .id("compose-suggestion-list")
-                .min_w(px(240.))
-                .max_w(px(440.))
-                .p(px(4.))
-                .occlude()
-                .rounded(theme::RADIUS_12)
-                .bg(p.menu)
-                .shadow(p.overlay_shadow())
-                .children(popup.items.iter().enumerate().map(|(index, recipient)| {
+                .id(("compose-suggestion", index))
+                .flex()
+                .items_center()
+                .gap_2()
+                .h(px(32.))
+                .px_2()
+                .rounded(theme::RADIUS_6)
+                .cursor_pointer()
+                .when(index == popup.selected, |item| item.bg(p.selected))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| {
+                        if let Some(popup) = &mut this.popup {
+                            popup.selected = index;
+                        }
+                        this.accept(field, window, cx);
+                        cx.notify();
+                    }),
+                )
+                .when(!recipient.name.is_empty(), |item| {
+                    item.child(
+                        div()
+                            .flex_none()
+                            .text_color(p.text)
+                            .child(recipient.name.clone()),
+                    )
+                })
+                .child(
                     div()
-                        .id(("compose-suggestion", index))
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .h(px(32.))
-                        .px_2()
-                        .rounded(theme::RADIUS_6)
-                        .cursor_pointer()
-                        .when(index == popup.selected, |item| item.bg(p.selected))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, window, cx| {
-                                if let Some(popup) = &mut this.popup {
-                                    popup.selected = index;
-                                }
-                                this.accept(field, window, cx);
-                                cx.notify();
-                            }),
-                        )
-                        .when(!recipient.name.is_empty(), |item| {
-                            item.child(
-                                div()
-                                    .flex_none()
-                                    .text_color(p.text)
-                                    .child(recipient.name.clone()),
-                            )
-                        })
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_color(p.text_tertiary)
-                                .child(recipient.email.clone()),
-                        )
-                }))
-                .test_support(),
-        )
+                        .min_w_0()
+                        .truncate()
+                        .text_color(p.text_tertiary)
+                        .child(recipient.email.clone()),
+                )
+        }))
+            .test_support()
     }
 
     fn render_footer(&self, p: Palette, cx: &mut Context<Self>) -> Div {
@@ -1575,12 +1570,17 @@ impl Composer {
                 .child(
                     footer_button("compose-discard", right)
                         .map(|button| {
-                            let (fill, text) = if delete {
-                                (p.destructive, p.destructive_foreground)
+                            let (fill, hover, pressed, text) = if delete {
+                                (p.destructive, p.destructive_hover, p.destructive_active, p.destructive_foreground)
                             } else {
-                                (p.primary, p.primary_text)
+                                (p.primary, p.primary_hover, p.primary_active, p.primary_text)
                             };
-                            button.bg(fill).border_color(fill).text_color(text)
+                            button
+                                .bg(fill)
+                                .border_color(fill)
+                                .text_color(text)
+                                .hover(|style| style.bg(hover).border_color(hover))
+                                .control_on(pressed, p)
                         })
                         .shadow(p.control_shadow())
                         .cursor_pointer()
@@ -1590,6 +1590,12 @@ impl Composer {
         }
         let problem = self.files.problem();
         let ready = self.has_recipient(cx) && !self.waiting && problem.is_none();
+        // The tooltip of Send while it is off.
+        let blocked = match &problem {
+            Some(problem) => problem.clone(),
+            None if self.waiting => "Fax loads the original message".into(),
+            None => "Add a recipient to send".into(),
+        };
         // The first thing that keeps the message from going out.
         let note = match (&self.note, problem, self.waiting) {
             (Some(note), _, _) => Some((note.clone(), p.destructive_text)),
@@ -1644,7 +1650,9 @@ impl Composer {
                 div()
                     .id("compose-note")
                     .min_w_0()
-                    .truncate()
+                    // The whole reason shows: a long one gets a second line.
+                    .line_clamp(3)
+                    .text_right()
                     .text_color(color)
                     .child(note)
                     .test_support()
@@ -1655,13 +1663,9 @@ impl Composer {
                     .test_support(),
             )
             .child(
-                div()
-                    .text_size(theme::TEXT_MINI)
-                    .text_color(p.text_tertiary)
-                    .child("⌘↵"),
-            )
-            .child(
                 footer_button("compose-send", "Send")
+                    .gap(px(6.))
+                    .child(crate::ui::key_hint("⌘↵", p.primary_text.opacity(if ready { 0.7 } else { 0.4 })))
                     .map(|button| {
                         if ready {
                             button
@@ -1673,6 +1677,7 @@ impl Composer {
                                 .hover(|style| {
                                     style.bg(p.primary_hover).border_color(p.primary_hover)
                                 })
+                                .control_on(p.primary_active, p)
                         } else {
                             // A disabled button is the button at half opacity. GPUI
                             // fades the border and the fill one by one, so the
@@ -1681,12 +1686,26 @@ impl Composer {
                                 .bg(p.primary.opacity(0.5))
                                 .border_color(gpui_kit::transparent_black())
                                 .text_color(p.primary_text.opacity(0.5))
+                                .map(|button| crate::ui::with_tip(button, blocked, ""))
                         }
                     })
                     .on_click(cx.listener(|this, _, window, cx| this.send(window, cx)))
                     .test_support(),
             )
     }
+}
+
+/// A row of the header with its popup below it, over the rows and the body. The left edge
+/// is that of the chips and of the typed text.
+fn below(row: Div, popup: Option<impl IntoElement>) -> Div {
+    div().relative().child(row).children(popup.map(|popup| {
+        deferred(div().absolute().top_full().left(PADDING_X + LABEL_WIDTH).mt(px(-4.)).child(popup))
+    }))
+}
+
+/// The place of a popup of the footer: its lower edge is just above the footer.
+fn above_footer(popup: impl IntoElement) -> Div {
+    div().absolute().bottom_full().mb(px(8.)).child(popup)
 }
 
 impl Render for Composer {
@@ -1696,7 +1715,17 @@ impl Render for Composer {
             confirm.previous = window.focused(cx).filter(|previous| *previous != confirm.focus);
             confirm.focus.focus(window, cx);
         }
-        let p = palette(cx);
+        // `Tab` moves along the fields. See `tab`.
+        let p = palette(cx).no_tab_stops();
+        // The popups are over the body, and its native view draws above all GPUI content.
+        let covered = self.popup.is_some()
+            || self.from_picker.is_some()
+            || self.templates.is_some()
+            || self.signature_menu.is_some()
+            || self.later.is_some();
+        self.editor.update(cx, |editor, cx| {
+            if covered { editor.cover(window, cx) } else { editor.set_visible(true, cx) }
+        });
         let header = div()
             .flex()
             .flex_col()
@@ -1728,6 +1757,14 @@ impl Render for Composer {
             .id("compose-body")
             .flex_1()
             .min_h_0()
+            // The image of the text takes no click, so the click closes the popup.
+            .when(covered, |body| {
+                body.on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                    this.close_popups();
+                    this.editor.update(cx, |editor, cx| editor.focus(window, cx));
+                    cx.notify();
+                }))
+            })
             .child(self.editor.clone());
         let link = self.link.as_ref().map(|link| {
             div()
@@ -1754,38 +1791,42 @@ impl Render for Composer {
                 )
         });
 
-        // In the layout, above the Send button. The web view of the body covers a popup.
+        // The popups of the footer, above their buttons and over the body.
         let later = self.later.as_ref().map(|picker| {
-            div().flex().flex_none().justify_end().px(PADDING_X).pb(px(8.)).child(
-                later::render("compose-later-picker", picker, p, cx, |this| this.later.as_mut(), Self::pick_later)
-                    .test_support(),
-            )
+            let popup = later::render("compose-later-picker", picker, p, cx, |this| this.later.as_mut(), Self::pick_later);
+            above_footer(popup.test_support()).right(PADDING_X)
         });
-
-        // In the layout, below the body. The web view of the body covers a popup.
         let picker = self.templates.as_ref().map(|picker| {
-            div().flex().flex_none().px(PADDING_X).pb(px(8.)).child(
-                templates::render("compose-templates-picker", picker, p, cx, |this| this.templates.as_mut(), Self::template_done)
-                    .test_support(),
-            )
+            let popup = templates::render(
+                "compose-templates-picker",
+                picker,
+                p,
+                cx,
+                |this| this.templates.as_mut(),
+                Self::template_done,
+            );
+            above_footer(popup.test_support()).left(PADDING_X)
         });
-
-        // In the layout, below the body. The web view of the body covers a popup.
         let signature_menu = self.signature_menu.as_ref().map(|picker| {
             let items = self.signature_items(cx);
-            div().flex().flex_none().px(PADDING_X).pb(px(8.)).child(
-                signatures_ui::menu(
-                    "compose-signature-menu",
-                    &items,
-                    picker,
-                    p,
-                    cx,
-                    Self::pick_signature,
-                    Self::key_in_signature_menu,
-                )
-                .test_support(),
-            )
+            let popup = signatures_ui::menu(
+                "compose-signature-menu",
+                &items,
+                picker,
+                p,
+                cx,
+                Self::pick_signature,
+                Self::key_in_signature_menu,
+            );
+            above_footer(popup.test_support()).left(PADDING_X)
         });
+        let footer = div()
+            .relative()
+            .flex_none()
+            .child(self.render_footer(p, cx))
+            .children(picker.map(deferred))
+            .children(signature_menu.map(deferred))
+            .children(later.map(deferred));
 
         // The files, in the layout below the body.
         let files = (!self.files.is_empty()).then(|| {
@@ -1842,10 +1883,7 @@ impl Render for Composer {
                     .child(body)
                     .children(files)
                     .children(link)
-                    .children(picker)
-                    .children(signature_menu)
-                    .children(later)
-                    .child(self.render_footer(p, cx)),
+                    .child(footer),
             )
     }
 }

@@ -17,6 +17,7 @@ use super::{Fax, View, not_sent, respond};
 use crate::attach::{Attached, Source};
 use crate::autosave::{self, Autosave, Known, Outcome, Shown, Store};
 use crate::compose::{Ask, Composer, Outgoing, Resolution};
+use crate::control::Control as _;
 use crate::drafts::{self as content, Marker};
 use crate::gmail::drafts::{DRAFT, DraftRef, Opened, open_raw};
 use crate::gmail::{Draft, Gmail, Message, Thread};
@@ -1360,12 +1361,15 @@ impl Fax {
                 button("discard-cancel", "Cancel")
                     .text_color(p.text_secondary)
                     .hover(|style| style.bg(p.hover))
+                    .control(p)
                     .on_click(cx.listener(|this, _, _, cx| this.cancel_discard(cx))),
             )
             .child(
                 button("discard-confirm", "Discard")
                     .bg(p.destructive)
                     .text_color(p.destructive_foreground)
+                    .hover(|style| style.bg(p.destructive_hover))
+                    .control_on(p.destructive_active, p)
                     .on_click(cx.listener(|this, _, _, cx| this.confirm_discard(cx))),
             )
             .test_support();

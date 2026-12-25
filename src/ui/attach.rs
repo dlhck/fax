@@ -13,6 +13,7 @@ use gpui_kit::*;
 use super::{Fax, icon, icon_button, with_tip};
 use crate::attach::{self, Attached, Source};
 use crate::attachments;
+use crate::control::Control as _;
 use crate::demo;
 use crate::gmail::{Attachment, AttachmentBody};
 use crate::theme::{self, Palette};
@@ -226,7 +227,7 @@ pub(crate) fn render<T: 'static>(
                 .focus(|style| style.border_color(p.brand))
                 .bg(p.selected)
                 .when(matches!(file.source, Source::Path { .. } | Source::Bytes(_)), |chip| {
-                    chip.cursor_pointer().hover(|style| style.bg(p.hover))
+                    chip.cursor_pointer().hover(|style| style.bg(p.hover)).pressable(p)
                 })
                 // GPUI also sends a click for Space and Enter on a chip with the focus.
                 .on_click(cx.listener(move |this, _, window, cx| preview(this, index, window, cx)))
@@ -257,6 +258,7 @@ pub(crate) fn render<T: 'static>(
                         .rounded(theme::RADIUS_6)
                         .cursor_pointer()
                         .hover(|style| style.bg(p.hover))
+                        .control(p)
                         .child(icon("x", p.text_tertiary))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             // The click is not a click on the chip.

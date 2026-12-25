@@ -13,7 +13,9 @@ use gpui_kit::component::input::{Input, InputEvent, InputState, MoveDown, MoveUp
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
+use super::actions::kbd;
 use super::{Fax, icon};
+use crate::control::Control as _;
 use crate::templates::{Template, Templates};
 use crate::theme::{self, Palette};
 
@@ -341,7 +343,11 @@ pub fn render<T: 'static>(
             .child(header(field))
             .child(list(id, picker, p, cx, get, then))
             .children(note)
-            .child(hints(&["↵ Insert", "⌘R Rename", "⌘D Delete", "Esc Close"], p)),
+            .child(if templates(cx).matching("").is_empty() {
+                hints(&[("Close", "Esc")], p)
+            } else {
+                hints(&[("Insert", "↵"), ("Rename", "⌘R"), ("Delete", "⌘D"), ("Close", "Esc")], p)
+            }),
         Mode::Save | Mode::Rename(_) => {
             let about = match picker.mode {
                 Mode::Rename(index) => {
@@ -368,7 +374,7 @@ pub fn render<T: 'static>(
                 .child(line(about, p.text_secondary))
                 .children(subject)
                 .children(note)
-                .child(hints(&["↵ Save", "Esc Back"], p))
+                .child(hints(&[("Save", "↵"), ("Back", "Esc")], p))
         }
         Mode::Delete(index) => {
             let name = templates(cx).get(index).map(|t| t.name.clone()).unwrap_or_default();
@@ -393,6 +399,7 @@ pub fn render<T: 'static>(
                             text_button("templates-cancel", "Cancel")
                                 .text_color(p.text_secondary)
                                 .hover(|style| style.bg(p.hover).text_color(p.text))
+                                .control(p)
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     if let Some(picker) = get(this) {
                                         picker.escape(window, cx);
@@ -406,6 +413,8 @@ pub fn render<T: 'static>(
                                 .bg(p.destructive)
                                 .text_color(p.destructive_foreground)
                                 .shadow(p.control_shadow())
+                                .hover(|style| style.bg(p.destructive_hover))
+                                .control_on(p.destructive_active, p)
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     if let Some(picker) = get(this) {
                                         picker.enter(window, cx);
@@ -438,7 +447,7 @@ fn text_button(id: &'static str, label: &'static str) -> Stateful<Div> {
 }
 
 /// The keys of the picker, in one line below it.
-fn hints(keys: &[&'static str], p: Palette) -> Div {
+fn hints(keys: &[(&'static str, &'static str)], p: Palette) -> Div {
     div()
         .flex()
         .gap_3()
@@ -448,7 +457,9 @@ fn hints(keys: &[&'static str], p: Palette) -> Div {
         .border_color(p.border)
         .text_size(theme::TEXT_MINI)
         .text_color(p.text_tertiary)
-        .children(keys.iter().map(|key| div().child(*key)))
+        .children(keys.iter().map(|(label, key)| {
+            div().flex().items_center().gap(px(6.)).child(*label).child(kbd(key, p))
+        }))
 }
 
 /// The templates that match the filter and the row that saves.
@@ -492,6 +503,7 @@ fn list<T: 'static>(
                 .rounded(theme::RADIUS_6)
                 .cursor_pointer()
                 .hover(|style| style.bg(p.hover))
+                .pressable(p)
                 .on_click(cx.listener(move |this, _, window, cx| {
                     cx.stop_propagation();
                     if let Some(picker) = get(this) {

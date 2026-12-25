@@ -12,6 +12,7 @@ use gpui_kit::component::input::{Input, InputEvent, InputState, MoveDown, MoveUp
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
+use crate::control::Control as _;
 use crate::schedule::{self, Choice};
 use crate::theme::{self, Palette};
 
@@ -128,6 +129,7 @@ pub fn render<T: 'static>(
             .cursor_pointer()
             .when(index == picker.highlight && typed.is_empty(), |row| row.bg(p.selected))
             .hover(|row| row.bg(p.hover))
+            .pressable(p)
             .on_click(cx.listener(move |this, _, window, cx| pick(this, at, window, cx)))
             .child(div().flex_1().child(*name))
             .child(
@@ -138,7 +140,8 @@ pub fn render<T: 'static>(
     });
     let result = (!typed.is_empty()).then(|| match schedule::parse(&typed, &picker.now) {
         Ok(time) => (schedule::label(&time, &picker.now), p.text_secondary),
-        Err(error) if picker.failed => (error.to_string(), p.destructive_text),
+        // A time in the past is complete. Other text can be a part of a time.
+        Err(error) if picker.failed || error == schedule::PAST => (error.to_string(), p.destructive_text),
         Err(error) => (error.to_string(), p.text_tertiary),
     });
     div()

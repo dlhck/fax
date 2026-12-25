@@ -10,8 +10,10 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use super::actions::{kbd, key_hint};
-use super::{Fax, icon, primary_button, settings};
+use super::confirm::Question;
+use super::{Fax, cancel_button, icon, primary_button, settings};
 use crate::config::{self, KeySource};
+use crate::control::Control as _;
 use crate::setup_file::{self, Client, SetupFile};
 use crate::theme::{self, Palette};
 
@@ -292,7 +294,7 @@ impl Fax {
         let file = file.clone();
         let old = self.current_client();
         // A new client signs out and drops the queued changes. When changes wait, the
-        // first import only says so, as Sign out does.
+        // first import only says so.
         let new_client = file.client.as_ref().is_some_and(|client| {
             !matches!(old, Some((_, KeySource::Env))) && old.as_ref().is_none_or(|(id, _)| *id != client.id)
         });
@@ -337,23 +339,17 @@ impl Fax {
     // ---- the Google client ----
 
     pub(super) fn settings_sign_out(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.confirm_drop(cx) {
-            return;
-        }
         self.close_settings(window, cx);
         self.sign_out(cx);
     }
 
     /// Remove the Google client of `config.json` and its secret, and sign out.
-    fn remove_client(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn remove_client(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !matches!(self.current_client(), Some((_, KeySource::Keychain | KeySource::File))) {
             return;
         }
         if self.fixture.is_some() {
             return self.set_status("Demo mode saves nothing", cx);
-        }
-        if !self.confirm_drop(cx) {
-            return;
         }
         if let Err(error) = config::remove_client() {
             return self.set_status(format!("Client not removed: {error}"), cx);
@@ -385,14 +381,14 @@ impl Fax {
                 .when(self.gmail.is_some(), |row| {
                     row.child(
                         button("settings-sign-out", "Sign out", None, p.text, p).on_click(
-                            cx.listener(|this, _, window, cx| this.settings_sign_out(window, cx)),
+                            cx.listener(|this, _, window, cx| this.ask(Question::SignOut, window, cx)),
                         ),
                     )
                 })
                 .when(removable, |row| {
                     row.child(
                         button("settings-remove-client", "Remove", None, p.destructive_text, p)
-                            .on_click(cx.listener(|this, _, window, cx| this.remove_client(window, cx))),
+                            .on_click(cx.listener(|this, _, window, cx| this.ask(Question::RemoveClient, window, cx))),
                     )
                 }),
         );
@@ -602,7 +598,7 @@ impl Fax {
         };
         let confirm = match action {
             Some(label) => primary_button("setup-file-confirm", label, p)
-                .child(key_hint("↵", p.primary_text.opacity(0.7)).ml(px(6.)))
+                .child(key_hint("↵", p.primary_text.opacity(0.7)))
                 .on_click(cx.listener(|this, _, window, cx| match this.setup.file {
                     Some(Dialog::Export { .. }) => this.save_export(window, cx),
                     _ => this.confirm_import(window, cx),
@@ -621,20 +617,8 @@ impl Fax {
             .child(div().flex_1())
             .when(action.is_some(), |footer| {
                 footer.child(
-                    div()
-                        .id("setup-file-cancel")
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .h_7()
-                        .px_2()
-                        .rounded(theme::RADIUS_6)
-                        .text_color(p.text_tertiary)
-                        .cursor_pointer()
-                        .hover(|style| style.bg(p.hover).text_color(p.text_secondary))
-                        .on_click(cx.listener(|this, _, window, cx| this.close_setup_file(window, cx)))
-                        .child("Cancel")
-                        .child(key_hint("Esc", p.text_tertiary)),
+                    cancel_button("setup-file-cancel", p)
+                        .on_click(cx.listener(|this, _, window, cx| this.close_setup_file(window, cx))),
                 )
             })
             .child(confirm);
@@ -703,6 +687,7 @@ pub(super) fn button(
         .font_weight(theme::WEIGHT_MEDIUM)
         .cursor_pointer()
         .hover(|style| style.bg(p.hover))
+        .control(p)
         .child(label)
         .children(key.map(|key| key_hint(key, p.text_tertiary)))
 }

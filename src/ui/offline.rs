@@ -107,7 +107,7 @@ fn adds_inbox(op: &Op) -> bool {
     }
 }
 
-/// What a sign-out would drop, for the first click: "2 changes not in Gmail yet",
+/// What a sign-out would drop: "2 changes not in Gmail yet",
 /// "1 message not sent" or both counts.
 fn waiting_text(changes_count: usize, messages_count: usize) -> String {
     match (changes_count, messages_count) {
@@ -302,12 +302,17 @@ impl Fax {
         }
     }
 
-    /// The warning that a click to drop the queue shows in a dialog, while its second
-    /// click can come. `None` when no warning shows.
+    /// What a sign-out would drop, or `None` when nothing waits.
+    pub(super) fn waiting_line(&self) -> Option<String> {
+        let (changes_count, messages_count) = self.waiting();
+        (changes_count + messages_count > 0).then(|| waiting_text(changes_count, messages_count))
+    }
+
+    /// The warning in the dialog of the import, while the second import can come. `None`
+    /// when no warning shows.
     pub(super) fn drop_warning(&self) -> Option<String> {
         self.offline.warned?;
-        let (changes_count, messages_count) = self.waiting();
-        Some(format!("{}. Import again to drop them.", waiting_text(changes_count, messages_count)))
+        Some(format!("{}. Import again to drop them.", self.waiting_line()?))
     }
 
     /// Give the threads the changes of the queue. A thread that a queued change took out
@@ -387,10 +392,9 @@ impl Fax {
         }
     }
 
-    /// A click that would drop the queue and the outbox: sign-out, or "Clear local
-    /// mail" while signed out. When changes or messages wait, the first click only says
-    /// so, in the status line and in the lines of the sidebar. True when the click can
-    /// go on.
+    /// An import of a setup file that would drop the queue and the outbox. When changes
+    /// or messages wait, the first import only says so, in the status line and in the
+    /// dialog. True when the import can go on.
     pub(super) fn confirm_drop(&mut self, cx: &mut Context<Self>) -> bool {
         let (changes_count, messages_count) = self.waiting();
         let count = changes_count + messages_count;
@@ -401,7 +405,7 @@ impl Fax {
         }
         self.offline.warned = Some(count);
         // The count comes first: the status line cuts a long text.
-        let text = format!("{}. Click again to drop them", waiting_text(changes_count, messages_count));
+        let text = format!("{}. Import again to drop them", waiting_text(changes_count, messages_count));
         self.set_status(text.clone(), cx);
         self.offline.warning = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(WARNING_TIME).await;
@@ -600,9 +604,7 @@ impl Fax {
         if count == 0 {
             return None;
         }
-        let (name, text) = if self.offline.warned.is_some() {
-            ("triangle-alert", format!("Click again to drop {}", changes(count)))
-        } else if self.offline.sending {
+        let (name, text) = if self.offline.sending {
             ("refresh-cw", format!("Sending {} to Gmail…", changes(count)))
         } else {
             let verb = if count == 1 { "waits" } else { "wait" };
@@ -1018,14 +1020,14 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn sign_out_warns_once_and_clear_keeps_the_queue(cx: &mut TestAppContext) {
+    fn a_drop_warns_once_and_clear_keeps_the_queue(cx: &mut TestAppContext) {
         let (window, fax) = signed_in(cx, true);
         with(cx, window, &fax, |fax, window, cx| {
             act_offline(fax, "b", Kind::Archive, window, cx);
             fax.clear_local_mail(cx);
             assert_eq!(queued(fax).len(), 1, "the queue has no mail content and stays");
             assert!(!fax.confirm_drop(cx));
-            assert_eq!(fax.status, "1 change not in Gmail yet. Click again to drop them");
+            assert_eq!(fax.status, "1 change not in Gmail yet. Import again to drop them");
             assert!(fax.render_offline(crate::theme::palette(cx)).is_some());
             assert_eq!(fax.offline.warned, Some(1));
             assert!(fax.confirm_drop(cx));
@@ -1059,7 +1061,7 @@ mod tests {
         });
         press(cx, window, "enter");
         with(cx, window, &fax, |fax, _, _| {
-            assert_eq!(fax.status, "1 change not in Gmail yet. Click again to drop them");
+            assert_eq!(fax.status, "1 change not in Gmail yet. Import again to drop them");
             assert_eq!(fax.offline.warned, Some(1));
             assert!(fax.setup_file_is_open(), "the dialog stays");
             assert_eq!(fax.drop_warning().as_deref(), Some("1 change not in Gmail yet. Import again to drop them."));
