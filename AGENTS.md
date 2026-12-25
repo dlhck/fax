@@ -42,7 +42,10 @@ The test `plays_each_scene` plays each scene headless. Run `cargo test` after yo
 ## Add a feature to the app
 
 - Put the code, the state and the tests of a feature in its file below `src/ui/`. The state is one field of `Fax`. Shared test helpers are in `src/ui/test_support.rs`. `src/ui/tests.rs` is only for sync, list, store and session.
-- A new dialog needs three lines in `src/ui.rs`: in `Fax::dialog_open` (the web views hide and `⌘K` does not open), in `escape` (the order is the priority) and in `render` (the last child is on top). Dialogs can show together, for example the setup file dialog over a label dialog, so there is no single overlay field.
+- A new dialog needs three lines in `src/ui.rs`: in `Fax::dialog_open` (a still image takes the place of the web views, and `⌘K` does not open), in `escape` (the order is the priority) and in `render` (the last child is on top). Dialogs can show together, for example the setup file dialog over a label dialog, so there is no single overlay field.
+- A control is a `div` with an id and `.control(p)` from `src/control.rs`. It gives the role, the pressed state, the focus ring and `Tab`. Use `.checkbox(…)` for a checkbox. An icon button gets its name from `with_tip`.
+- The native web view draws above all GPUI content. When a dialog or a popup must be over it, show a still image of the page (`src/still.rs`, `Editor::cover`). Do not blank the page and do not move the layout.
+- An action that the user cannot undo asks first: add a `Question` in `src/ui/confirm.rs`.
 - A new setting is a row on the settings page (`src/ui/settings.rs`), not a dialog. Write a render function in the file of the feature that returns `settings::row(icon, title).help(…).control(…).render(p)`, and add one line to a `section` in `render_settings`. Add or change a scene that opens the page with `⌘,`. The `End` step of `src/ui/scenes/settings.rs` scrolls the page to its end.
 
 ## Check the editor
