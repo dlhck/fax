@@ -20,6 +20,7 @@ use gpui_kit::*;
 
 use super::actions::key_hint;
 use super::{Fax, SYSTEM_VIEWS, View, icon, primary_button};
+use crate::control::Control as _;
 use crate::theme::{self, Palette};
 
 const NEW_ISSUE: &str = "https://github.com/dlhck/fax/issues/new";
@@ -300,6 +301,7 @@ impl Fax {
                         chip.text_color(p.text_tertiary).hover(|s| s.bg(p.hover))
                     }
                 })
+                .control(p)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.feedback.kind = kind;
                     cx.notify();
@@ -378,6 +380,7 @@ impl Fax {
                     .text_color(p.text_tertiary)
                     .cursor_pointer()
                     .hover(|style| style.bg(p.hover).text_color(p.text_secondary))
+                    .control(p)
                     .on_click(cx.listener(|this, _, window, cx| this.close_feedback(window, cx)))
                     .child("Cancel")
                     .child(key_hint("Esc", p.text_tertiary)),

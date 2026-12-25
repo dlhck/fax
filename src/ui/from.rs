@@ -7,6 +7,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use crate::compose::{Recipient, address};
+use crate::control::Control as _;
 use crate::gmail::{self, Alias, Message};
 use crate::reply;
 use crate::theme::{self, Palette};
@@ -115,7 +116,6 @@ pub fn button(id: &'static str, alias: &Alias, p: Palette) -> Stateful<Div> {
     div()
         .id(id)
         .flex()
-        .flex_none()
         .max_w_full()
         .items_center()
         .gap_1()
@@ -125,6 +125,7 @@ pub fn button(id: &'static str, alias: &Alias, p: Palette) -> Stateful<Div> {
         .text_color(p.text_secondary)
         .cursor_pointer()
         .hover(|style| style.bg(p.hover).text_color(p.text))
+        .control(p)
         .child(div().min_w_0().truncate().child(label(alias)))
         .child(super::icon("chevron-down", p.text_tertiary))
 }
@@ -167,6 +168,7 @@ pub fn list<T: 'static>(
                 .cursor_pointer()
                 .when(index == picker.highlighted, |row| row.bg(p.selected))
                 .hover(|row| row.bg(p.hover))
+                .pressable(p)
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, window, cx| pick(this, index, window, cx)),

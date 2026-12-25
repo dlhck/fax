@@ -17,6 +17,7 @@ use gpui_kit::*;
 use super::actions::{kbd, key_hint};
 use super::local_search::{self, Completion, GMAIL, Hit, Index, Query};
 use super::{Fax, ThreadMeta, View, dot, icon, label_color, pill, short_date};
+use crate::control::Control as _;
 use crate::gmail::{Source, Thread, ThreadRef};
 use crate::net::Tally;
 use crate::theme::{self, Palette};
@@ -489,7 +490,10 @@ impl Fax {
             Remote::Done(0) => ("No results from Gmail".into(), p.text_tertiary),
             Remote::Done(1) => ("1 result from Gmail".into(), p.text_tertiary),
             Remote::Done(count) => (format!("{count} results from Gmail").into(), p.text_tertiary),
-            Remote::Failed(error) => (format!("Gmail: {error}").into(), p.destructive_text),
+            Remote::Failed(error) => (
+                crate::net::plain(error).unwrap_or(format!("Gmail: {error}")).into(),
+                p.destructive_text,
+            ),
         };
         let completing = finder.highlight < finder.completions.len();
         div()
@@ -504,14 +508,14 @@ impl Fax {
             .text_size(theme::TEXT_MINI)
             .child(div().flex_1().min_w_0().truncate().text_color(color).child(text))
             .when(!completing && !finder.completions.is_empty(), |line| {
-                line.child(kbd("Tab", p)).child(div().text_color(p.text_tertiary).child("Complete"))
+                line.child(div().text_color(p.text_tertiary).child("Complete")).child(kbd("Tab", p))
             })
             .when(completing || !finder.rows.is_empty(), |line| {
-                line.child(kbd("↵", p))
-                    .child(div().text_color(p.text_tertiary).child(if completing { "Complete" } else { "Open" }))
+                line.child(div().text_color(p.text_tertiary).child(if completing { "Complete" } else { "Open" }))
+                    .child(kbd("↵", p))
             })
             .when(!finder.text.is_empty(), |line| {
-                line.child(kbd("⌘↵", p)).child(div().text_color(p.text_tertiary).child("All results"))
+                line.child(div().text_color(p.text_tertiary).child("All results")).child(kbd("⌘↵", p))
             })
     }
 
@@ -531,6 +535,7 @@ impl Fax {
             .text_size(theme::TEXT_SMALL)
             .when(index == finder.highlight, |row| row.bg(p.selected))
             .hover(|style| style.bg(p.hover))
+            .pressable(p)
             .on_click(cx.listener(move |this, _, window, cx| {
                 if let Some(finder) = &mut this.palette.open {
                     finder.highlight = index;
@@ -602,6 +607,7 @@ impl Fax {
                 .cursor_pointer()
                 .when(index == finder.highlight, |row| row.bg(p.selected))
                 .hover(|style| style.bg(p.hover))
+                .pressable(p)
                 .on_click(cx.listener(move |this, _, window, cx| {
                     if let Some(finder) = &mut this.palette.open {
                         finder.highlight = index;

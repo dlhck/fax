@@ -1,7 +1,9 @@
 //! The outbox: messages whose send did not reach Gmail, the line in the sidebar, the
 //! list (`⇧O`) and the send when the connection is back.
 
+use super::confirm::Ask;
 use super::*;
+use crate::ui::confirm::Question;
 
 /// The sends of demo mode fail as without a network.
 struct Lost;
@@ -59,17 +61,6 @@ impl Act for Refused {
     }
 }
 
-/// Click the sign-out button of the sidebar once.
-struct SignOut;
-
-impl Act for SignOut {
-    fn play(&self, fax: &mut Fax, _: &mut Window, cx: &mut Context<Fax>) {
-        if fax.confirm_drop(cx) {
-            fax.sign_out(cx);
-        }
-    }
-}
-
 pub const SCENES: &[Scene] = &[
     Scene {
         name: "outbox",
@@ -108,7 +99,7 @@ pub const SCENES: &[Scene] = &[
     },
     Scene {
         name: "outbox-sign-out",
-        about: "Sign-out with messages in the outbox: the first click only says that the messages are not sent",
-        steps: &[Do(&Waiting), Do(&SignOut)],
+        about: "Sign out on the settings page with messages in the outbox: the question says how many messages it drops",
+        steps: &[Do(&Waiting), Press("cmd-,"), Do(&Ask(Question::SignOut))],
     },
 ];

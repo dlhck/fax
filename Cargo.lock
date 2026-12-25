@@ -2000,6 +2000,7 @@ dependencies = [
  "gpui-kit",
  "gpui-webview",
  "html2text",
+ "image",
  "keyring",
  "lb-wry",
  "libc",

@@ -14,8 +14,9 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
-use super::actions::{Kind, key_hint};
-use super::{Fax, View, dot, icon, icon_button, label_color, primary_button, with_tip};
+use super::actions::Kind;
+use super::{Fax, View, cancel_button, destructive_button, dot, icon, icon_button, label_color, primary_button, with_tip};
+use crate::control::Control as _;
 use crate::gmail::{Gmail, Label, Op, Source};
 use crate::theme::{self, Palette};
 
@@ -525,7 +526,7 @@ impl Fax {
             .zip(tree(&self.user_labels))
             .map(|(label, (depth, name))| {
                 let view = View::Label(label.id.clone());
-                let active = self.view == view;
+                let active = self.view == view && self.settings.is_none();
                 let (rename, delete) = (label.id.clone(), label.id.clone());
                 let group = SharedString::from(format!("label-row-{}", label.id));
                 let controls = div()
@@ -570,8 +571,16 @@ impl Fax {
                     .text_color(if active { p.text } else { p.text_secondary })
                     .when(active, |item| item.bg(p.sidebar_active))
                     .cursor_pointer()
-                    .hover(|style| style.bg(p.hover))
-                    .on_click(cx.listener(move |this, _, _, cx| this.set_view(view.clone(), cx)))
+                    .hover(|style| style.bg(if active { p.accent } else { p.hover }))
+                    .control(p)
+                    .aria_label(name.to_string())
+                    .aria_selected(active)
+                    .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                        this.set_view(view.clone(), cx);
+                        if matches!(event, ClickEvent::Keyboard(_)) {
+                            this.focus.focus(window, cx);
+                        }
+                    }))
                     .child(div().flex().justify_center().w_4().child(dot(label_color(label, p))))
                     .child(div().flex_1().min_w_0().truncate().child(name.to_string()))
                     .child(controls)
@@ -706,22 +715,11 @@ impl Fax {
                 .into_any_element()
         };
         let confirm = if delete {
-            div()
-                .id("label-confirm")
-                .flex()
-                .flex_none()
-                .items_center()
-                .h_7()
-                .px_3()
-                .rounded(theme::RADIUS_6)
-                .bg(p.destructive)
-                .shadow(p.control_shadow())
-                .text_color(p.destructive_foreground)
-                .font_weight(theme::WEIGHT_MEDIUM)
-                .cursor_pointer()
-                .child(action)
+            destructive_button("label-confirm", action, p)
         } else {
             primary_button("label-confirm", if dialog.busy { "Creating…" } else { action }, p)
+                // The error goes away with the next change of the name.
+                .when(dialog.error.is_some(), |button| button.opacity(0.5).cursor_default())
         };
         let footer = div()
             .flex()
@@ -733,20 +731,8 @@ impl Fax {
             .border_color(p.border)
             .child(div().flex_1())
             .child(
-                div()
-                    .id("label-cancel")
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .h_7()
-                    .px_2()
-                    .rounded(theme::RADIUS_6)
-                    .text_color(p.text_tertiary)
-                    .cursor_pointer()
-                    .hover(|style| style.bg(p.hover).text_color(p.text_secondary))
-                    .on_click(cx.listener(|this, _, window, cx| this.close_label_dialog(window, cx)))
-                    .child("Cancel")
-                    .child(key_hint("Esc", p.text_tertiary)),
+                cancel_button("label-cancel", p)
+                    .on_click(cx.listener(|this, _, window, cx| this.close_label_dialog(window, cx))),
             )
             .child(
                 confirm

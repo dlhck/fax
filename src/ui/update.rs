@@ -9,8 +9,9 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use super::actions::key_hint;
-use super::{Fax, icon, icon_button};
+use super::{Fax, icon, icon_button, with_tip};
 use crate::config;
+use crate::control::Control as _;
 use crate::theme::{self, Palette};
 use crate::update::{self, Channel, Update, VERSION, Version};
 
@@ -334,13 +335,14 @@ impl Fax {
                 .cursor_pointer()
                 .child(label)
         };
-        let ghost = |id, label| button(id, label).hover(|style| style.bg(p.hover));
+        let ghost = |id, label| button(id, label).hover(|style| style.bg(p.hover)).control(p);
         let primary = |id, label| {
             button(id, label)
                 .bg(p.primary)
                 .shadow(p.control_shadow())
                 .text_color(p.primary_text)
                 .hover(|style| style.bg(p.primary_hover))
+                .control_on(p.primary_active, p)
         };
         let notes = || {
             ghost("update-notes", "Release notes")
@@ -415,11 +417,13 @@ impl Fax {
                                 .child(title),
                         )
                         .when(!installing, |row| {
-                            row.child(
+                            row.child(with_tip(
                                 icon_button("update-close", "x", p)
                                     .size_6()
                                     .on_click(cx.listener(|this, _, _, cx| this.dismiss_update(cx))),
-                            )
+                                "Hide",
+                                "",
+                            ))
                         }),
                 )
                 .child(
@@ -462,6 +466,7 @@ impl Fax {
                 .font_weight(theme::WEIGHT_MEDIUM)
                 .cursor_pointer()
                 .hover(|style| style.bg(p.hover))
+                .control(p)
                 .on_click(cx.listener(|this, _, _, cx| this.check_updates(true, cx)))
                 .child("Check now")
                 .child(key_hint("⌘⇧U", p.text_tertiary)),
@@ -492,7 +497,6 @@ impl Fax {
                     .rounded(theme::RADIUS_6)
                     .border_1()
                     .border_color(p.control_border)
-                    .overflow_hidden()
                     .children(segments.into_iter().enumerate().map(|(index, (channel, id, text))| {
                         let on = chosen == channel;
                         div()
@@ -501,12 +505,24 @@ impl Fax {
                             .items_center()
                             .h_full()
                             .px_3()
-                            .when(index > 0, |segment| segment.border_l_1().border_color(p.control_border))
+                            .map(|segment| {
+                                if index == 0 {
+                                    segment.rounded_l(theme::RADIUS_6)
+                                } else {
+                                    segment
+                                        .rounded_r(theme::RADIUS_6)
+                                        .border_l_1()
+                                        .border_color(p.control_border)
+                                }
+                            })
                             .when(on, |segment| segment.bg(p.selected))
                             .text_color(if on { p.text } else { p.text_secondary })
                             .font_weight(if on { theme::WEIGHT_SEMIBOLD } else { theme::WEIGHT_MEDIUM })
                             .cursor_pointer()
                             .when(!on, |segment| segment.hover(|style| style.bg(p.hover).text_color(p.text)))
+                            .control(p)
+                            .role(Role::RadioButton)
+                            .aria_toggled(if on { Toggled::True } else { Toggled::False })
                             .child(text)
                             .on_click(cx.listener(move |this, _, _, cx| this.set_channel(channel, cx)))
                             .test_support()
@@ -544,6 +560,7 @@ impl Fax {
             .control(checkbox)
             .render(p)
             .id("update-auto")
+            .checkbox("Check for updates at the start and once a day", auto, p)
             .cursor_pointer()
             .on_click(cx.listener(|this, _, _, cx| this.toggle_auto_check(cx)))
     }

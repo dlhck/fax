@@ -30,6 +30,7 @@ use super::actions::key_hint;
 use super::{Fax, icon, settings};
 use crate::calendar::{self, Event, Failure, Found, Item, Span};
 use crate::{attachments, demo};
+use crate::control::Control as _;
 use crate::gmail::{Attachment, AttachmentBody, Message, Thread};
 use crate::ics::{self, Answer, Invite, Method};
 use crate::theme::{self, Palette};
@@ -711,6 +712,7 @@ impl Fax {
                                 .font_weight(if on { theme::WEIGHT_SEMIBOLD } else { theme::WEIGHT_MEDIUM })
                                 .cursor_pointer()
                                 .when(!on && !busy, |segment| segment.hover(|style| style.bg(p.hover).text_color(p.text)))
+                                .when(!busy, |segment| segment.control(p))
                                 .child(text)
                                 .child(key_hint(key, p.text_tertiary))
                                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -732,7 +734,7 @@ impl Fax {
                             .text_color(p.text_secondary)
                             .font_weight(theme::WEIGHT_MEDIUM)
                             .cursor_pointer()
-                            .when(!busy, |button| button.hover(|style| style.bg(p.hover).text_color(p.text)))
+                            .when(!busy, |button| button.hover(|style| style.bg(p.hover).text_color(p.text)).control(p))
                             .child(icon("message-square-text", p.text_tertiary))
                             .child(text)
                             .child(key_hint("⇧C", p.text_tertiary))
@@ -839,21 +841,14 @@ impl Fax {
     pub(super) fn render_calendar_settings(&self, p: Palette) -> Div {
         // Demo mode has the scope, unless a scene took it away.
         let scope = self.invites.scope.or(self.fixture.is_some().then_some(true));
-        let (value, help) = match scope {
-            Some(true) => (
-                "On",
-                "Accept, Maybe and Decline on an invite go to Google Calendar, and the organizer gets the answer.",
-            ),
-            Some(false) => (
-                "Off",
-                "Sign in again to turn it on. Until then, an invite shows the event without the answer buttons.",
-            ),
-            None => ("Off", "Fax did not check the permission for Google Calendar yet."),
+        let help = match scope {
+            Some(true) => "On. Yes, Maybe and No on an invite go to Google Calendar, and the organizer gets the answer.",
+            Some(false) => "Off. Sign in again to turn it on. Until then, an invite shows the event without the answer buttons.",
+            None => "Off. Fax did not check the permission for Google Calendar yet.",
         };
         let on = scope == Some(true);
         settings::row(if on { "calendar-check" } else { "calendar-off" }, "Answers to invites")
             .help(help)
-            .control(div().text_color(if on { p.text } else { p.text_secondary }).child(value))
             .render(p)
     }
 }

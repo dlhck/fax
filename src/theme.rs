@@ -229,8 +229,14 @@ pub struct Palette {
     pub primary_text: Hsla,
     /// A hovered primary button: `primary` with 14% of the background.
     pub primary_hover: Hsla,
+    /// A primary button while the pointer is down: `primary` with 24% of the background.
+    pub primary_active: Hsla,
     /// The fill of a destructive button.
     pub destructive: Hsla,
+    /// A hovered destructive button. It is darker, so its text keeps the contrast.
+    pub destructive_hover: Hsla,
+    /// A destructive button while the pointer is down.
+    pub destructive_active: Hsla,
     /// Text on `destructive`.
     pub destructive_foreground: Hsla,
     /// Destructive text on a surface, such as an invalid address.
@@ -251,6 +257,9 @@ pub struct Palette {
     pub red: Hsla,
     scheme: Scheme,
     dark: bool,
+    /// `Tab` reaches the controls with this palette. It is off behind a dialog, and in
+    /// the composer, where `Tab` moves along the fields.
+    pub tab_stops: bool,
 }
 
 /// The colors of one palette that differ between the themes. The fields have the
@@ -421,7 +430,10 @@ impl Palette {
             primary: solid(t.primary),
             primary_text: solid(t.primary_text),
             primary_hover: mix(t.primary, t.bg, 0.14),
+            primary_active: mix(t.primary, t.bg, 0.24),
             destructive: solid(DESTRUCTIVE_500),
+            destructive_hover: mix(DESTRUCTIVE_500, BLACK, 0.1),
+            destructive_active: mix(DESTRUCTIVE_500, BLACK, 0.18),
             destructive_foreground: solid(DESTRUCTIVE_50),
             destructive_text: solid(t.destructive_text),
             scrim: alpha(BLACK, 0.45),
@@ -435,6 +447,7 @@ impl Palette {
             red: solid(VIZ_5),
             scheme,
             dark: true,
+            tab_stops: true,
         }
     }
 
@@ -464,7 +477,11 @@ impl Palette {
             primary: solid(t.primary),
             primary_text: solid(t.primary_text),
             primary_hover: mix(t.primary, t.bg, 0.14),
+            // Darker, not lighter: the text needs its contrast.
+            primary_active: mix(t.primary, BLACK, 0.1),
             destructive: solid(DESTRUCTIVE_500),
+            destructive_hover: mix(DESTRUCTIVE_500, BLACK, 0.1),
+            destructive_active: mix(DESTRUCTIVE_500, BLACK, 0.18),
             destructive_foreground: solid(DESTRUCTIVE_50),
             destructive_text: solid(t.destructive_text),
             scrim: alpha(BLACK, 0.45),
@@ -478,7 +495,25 @@ impl Palette {
             red: solid(VIZ_5),
             scheme,
             dark: false,
+            tab_stops: true,
         }
+    }
+
+    /// This palette for controls that `Tab` skips.
+    pub fn no_tab_stops(self) -> Self {
+        Self { tab_stops: false, ..self }
+    }
+
+    /// The ring of a control that the keyboard has. It is inside the control, so a
+    /// scroll area does not clip it.
+    pub fn focus_ring(&self) -> Vec<BoxShadow> {
+        vec![BoxShadow {
+            color: self.brand,
+            offset: point(px(0.), px(0.)),
+            blur_radius: px(0.),
+            spread_radius: px(2.),
+            inset: true,
+        }]
     }
 
     pub fn is_dark(&self) -> bool {
@@ -806,10 +841,16 @@ mod tests {
                     p.primary_text,
                     p.primary_hover,
                 ),
+                ("primary_text on primary_active", p.primary_text, p.primary_active),
                 (
                     "destructive_foreground on destructive",
                     p.destructive_foreground,
                     p.destructive,
+                ),
+                (
+                    "destructive_foreground on destructive_active",
+                    p.destructive_foreground,
+                    p.destructive_active,
                 ),
                 (
                     "brand_foreground on brand_fill",

@@ -8,9 +8,10 @@ use anyhow::Result;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
-use super::actions::kbd;
+use super::actions::{kbd, key_hint};
 use super::smart::overlay;
-use super::{Fax, icon, primary_button};
+use super::{Fax, cancel_button, icon, primary_button};
+use crate::control::Control as _;
 use crate::smart_sync::{
     self, Candidate, Change, GmailBox, LABEL, MEMORY_LABEL, Mailbox, MemoryBox, Outcome, Shared,
     SharedActions, Side, SyncState, TurnOff,
@@ -458,6 +459,7 @@ impl Fax {
         Some(
             div()
                 .id("smart-sync-notice")
+                .control_on(gpui_kit::transparent_black(), p)
                 .flex()
                 .gap_1()
                 .px_2()
@@ -572,6 +574,7 @@ impl Fax {
                         .hover(|s| s.bg(p.hover))
                 }
             })
+            .control(p)
             .child(text)
     }
 
@@ -581,12 +584,14 @@ impl Fax {
             .flex()
             .flex_none()
             .items_center()
+            .gap(px(6.))
             .h_7()
             .px_3()
             .rounded(theme::RADIUS_6)
             .text_color(p.text_secondary)
             .cursor_pointer()
             .hover(|s| s.bg(p.hover))
+            .control(p)
             .child(text)
     }
 
@@ -613,9 +618,9 @@ impl Fax {
                     .child(div().flex_1())
                     .child(
                         primary_button("smart-sync-on", "Turn on sync", p)
+                            .child(key_hint("↵", p.primary_text.opacity(0.7)))
                             .on_click(cx.listener(|this, _, _, cx| this.turn_on_sync(cx))),
-                    )
-                    .child(kbd("↵", p)),
+                    ),
             );
         }
         let status = match (&sync.found, &sync.last) {
@@ -655,16 +660,16 @@ impl Fax {
                 .gap_2()
                 .child(
                     self.text_button("smart-sync-off", "Turn off sync…", p)
+                        .child(key_hint("T", p.text_tertiary))
                         .on_click(cx.listener(|this, _, _, cx| this.ask_turn_off(cx))),
                 )
-                .child(kbd("T", p))
                 .child(div().flex_1())
                 .when(waiting, |row| {
                     row.child(
                         primary_button("smart-sync-review", "Review", p)
+                            .child(key_hint("↵", p.primary_text.opacity(0.7)))
                             .on_click(cx.listener(|this, _, _, cx| this.review_sync(cx))),
                     )
-                    .child(kbd("↵", p))
                 }),
         )
     }
@@ -779,18 +784,18 @@ impl Fax {
                     .border_color(p.border)
                     .child(
                         self.text_button("smart-sync-decline", "Decline", p)
+                            .child(key_hint("D", p.text_tertiary))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.decline_sync(message.clone(), cx)
                             })),
                     )
-                    .child(kbd("D", p))
                     .child(div().flex_1())
                     .child(
                         primary_button("smart-sync-accept", "Accept", p)
+                            .child(key_hint("↵", p.primary_text.opacity(0.7)))
                             .when(!ready, |button| button.opacity(0.5).cursor_default())
                             .on_click(cx.listener(|this, _, _, cx| this.accept_sync(cx))),
-                    )
-                    .child(kbd("↵", p)),
+                    ),
             )
     }
 
@@ -856,12 +861,14 @@ impl Fax {
             .flex()
             .flex_none()
             .items_center()
+            .gap(px(6.))
             .h_7()
             .px_3()
             .rounded(theme::RADIUS_6)
             .text_color(p.text_secondary)
             .cursor_pointer()
             .hover(|s| s.bg(p.hover))
+            .control(p)
             .child(text)
     }
 
@@ -919,13 +926,15 @@ impl Fax {
                     .gap_2()
                     .pt_2()
                     .child(div().flex_1())
-                    .child(kbd("Esc", p))
-                    .child(div().text_color(p.text_tertiary).mr_2().child("Cancel"))
+                    .child(
+                        cancel_button("smart-sync-cancel", p)
+                            .on_click(cx.listener(|this, _, window, cx| this.escape_sync(window, cx))),
+                    )
                     .child(
                         primary_button("smart-sync-off-confirm", "Trash and turn off", p)
+                            .child(key_hint("↵", p.primary_text.opacity(0.7)))
                             .on_click(cx.listener(|this, _, _, cx| this.turn_off_sync(cx))),
-                    )
-                    .child(kbd("↵", p)),
+                    ),
             )
     }
 

@@ -19,6 +19,7 @@ use wry::{NewWindowResponse, WebViewBuilder};
 use crate::compose::{Composer, ComposerEvent, Outgoing, Recipient, Suggest};
 use crate::config::Config;
 use crate::contacts::{self, Contacts};
+use crate::control::{Control, take_press};
 use crate::editor::{self, Editor, EditorEvent, Parts};
 use crate::gmail::{self, Fetched, Gmail, Hold, Label, SPAM, Source, TRASH, Thread, ThreadRef};
 use crate::jev::{self, Category, Triage};
@@ -28,6 +29,7 @@ use crate::net::{self, Tally};
 use crate::oauth::{self, Auth};
 use crate::reply::Respond;
 use crate::signature::Signature;
+use crate::still::Still;
 use crate::store::TriageStore;
 use crate::theme::{self, Palette, palette};
 
@@ -37,6 +39,7 @@ mod appearance;
 pub(crate) mod attach;
 mod attach_preview;
 mod bulk;
+mod confirm;
 mod context_menu;
 mod drafts;
 mod edit_keys;
@@ -86,6 +89,7 @@ mod undo_send;
 mod update;
 
 use actions::{Kind, Tip};
+pub(crate) use actions::key_hint;
 
 const SIDEBAR_WIDTH: Pixels = px(244.);
 const LIST_WIDTH: Pixels = px(400.);
@@ -113,6 +117,8 @@ const NEAR: usize = 30;
 const NEAR_END: usize = 30;
 /// Rows that show while the threads of a view load.
 const LOADING_ROWS: usize = 8;
+/// One turn of the icon of a sync that runs.
+const SPIN_TIME: Duration = Duration::from_millis(700);
 const INBOX: &str = "INBOX";
 /// Gmail's own views in the sidebar: label id, title and icon. They load as
 /// `View::Label`, as the user's labels do.
@@ -362,6 +368,8 @@ pub struct Fax {
     /// Shows the mail of the selected thread. `None` until a thread opens,
     /// and where no native web view exists, such as in tests.
     web: Option<Entity<WebView>>,
+    /// The slot of `web` in the thread.
+    still: Option<Entity<Still>>,
     /// The URL of the page that `load_mail` loaded last, without its fragment.
     /// The mail view loads no other page.
     page: Rc<RefCell<String>>,
@@ -391,6 +399,8 @@ pub struct Fax {
     picker: Option<labels::Picker>,
     /// The dialog to create, rename or delete a label.
     label_edit: Option<label_edit::Dialog>,
+    /// The question before an action that you cannot undo.
+    asked: Option<confirm::Asked>,
     filter_list: Option<filter_list::FilterList>,
     feedback: feedback::Feedback,
     search: search::Search,
@@ -523,6 +533,7 @@ impl Fax {
             templates: None,
             signatures: Default::default(),
             web: None,
+            still: None,
             page: Rc::default(),
             images: true,
             show_images: true,
@@ -536,6 +547,7 @@ impl Fax {
             notice: None,
             picker: None,
             label_edit: None,
+            asked: None,
             filter_list: None,
             feedback: feedback::Feedback::default(),
             search: search::Search::default(),
@@ -825,6 +837,11 @@ impl Fax {
         self.offline = offline::Offline::default();
         self.unsent = outbox::Outbox::default();
         self.set_status("", cx);
+    }
+
+    /// The status with an error of Gmail as a sentence. The raw error is the tooltip.
+    fn plain_status(&self) -> SharedString {
+        net::plain(&self.status).map_or(self.status.clone(), Into::into)
     }
 
     fn set_status(&mut self, status: impl Into<SharedString>, cx: &mut Context<Self>) {
@@ -2060,6 +2077,7 @@ impl Fax {
             self.web = WebView::build(mail_web_view(self.page.clone(), on_link), window, cx)
                 .ok()
                 .map(|web| cx.new(|_| web));
+            self.still = self.web.clone().map(|web| cx.new(|_| Still::new(web)));
         }
         self.open_fold(id);
         self.load_images(cx);
@@ -2484,6 +2502,9 @@ impl Fax {
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
         let modifiers = event.keystroke.modifiers;
+        if self.question_key(event, window, cx) {
+            return;
+        }
         if self.setup_file_key(event, window, cx) {
             return;
         }
@@ -2680,6 +2701,9 @@ impl Fax {
     /// then closes the reply box, then leaves a text field. On the list, it clears the selection, and then, in the
     /// results of a search, it goes back to the view before the search.
     fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.asked.is_some() {
+            return self.close_question(cx);
+        }
         if self.close_context_menu(cx) {
             return;
         }
@@ -2753,6 +2777,7 @@ impl Fax {
     /// palette. Add each new dialog here.
     fn dialog_open(&self) -> bool {
         self.palette.is_open()
+            || self.asked.is_some()
             || self.feedback.is_open()
             || self.picker.is_some()
             || self.files.picker.is_some()
@@ -2977,7 +3002,24 @@ pub(crate) fn icon(name: &str, color: Hsla) -> Icon {
         .text_color(color)
 }
 
+/// An icon that turns while something runs. With "Reduce motion" of macOS, it stands.
+fn spinner(id: &'static str, name: &str, color: Hsla) -> impl IntoElement + use<> {
+    svg()
+        .path(format!("icons/{name}.svg"))
+        .size_4()
+        .flex_none()
+        .text_color(color)
+        .with_animation(id, Animation::new(SPIN_TIME).repeat(), |icon, delta| {
+            icon.with_transformation(Transformation::rotate(percentage(delta)))
+        })
+}
+
+/// A button with one icon. Give it its name with `with_tip`.
 fn icon_button(id: impl Into<ElementId>, name: &str, p: Palette) -> Stateful<Div> {
+    icon_button_with(id, icon(name, p.text_tertiary), p)
+}
+
+fn icon_button_with(id: impl Into<ElementId>, icon: impl IntoElement, p: Palette) -> Stateful<Div> {
     div()
         .id(id)
         .flex()
@@ -2988,7 +3030,8 @@ fn icon_button(id: impl Into<ElementId>, name: &str, p: Palette) -> Stateful<Div
         .rounded(theme::RADIUS_6)
         .cursor_pointer()
         .hover(|style| style.bg(p.hover))
-        .child(icon(name, p.text_tertiary))
+        .control(p)
+        .child(icon)
 }
 
 /// The button that discards a draft. Gmail deletes it permanently.
@@ -3002,6 +3045,7 @@ fn primary_button(id: &'static str, label: &'static str, p: Palette) -> Stateful
         .flex()
         .flex_none()
         .items_center()
+        .gap(px(6.))
         .h_7()
         .px_3()
         .rounded(theme::RADIUS_6)
@@ -3011,6 +3055,7 @@ fn primary_button(id: &'static str, label: &'static str, p: Palette) -> Stateful
         .font_weight(theme::WEIGHT_SEMIBOLD)
         .cursor_pointer()
         .hover(|style| style.bg(p.primary_hover))
+        .control_on(p.primary_active, p)
         .child(label)
 }
 
@@ -3078,8 +3123,53 @@ fn star_action(thread: &Thread) -> ActionSpec {
     }
 }
 
-fn with_tip(button: Stateful<Div>, text: &'static str, key: &'static str) -> Stateful<Div> {
-    button.tooltip(move |_, cx| cx.new(|_| Tip { text, key }).into())
+/// `button` with a tooltip, which is its name for VoiceOver too.
+pub(crate) fn with_tip(button: Stateful<Div>, text: impl Into<SharedString>, key: &'static str) -> Stateful<Div> {
+    let text = text.into();
+    button
+        .aria_label(text.clone())
+        .tooltip(move |_, cx| cx.new(|_| Tip { text: text.clone(), key }).into())
+}
+
+/// The button of a dialog that closes it, with its key.
+fn cancel_button(id: &'static str, p: Palette) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(6.))
+        .h_7()
+        .px_2()
+        .rounded(theme::RADIUS_6)
+        .text_color(p.text_tertiary)
+        .cursor_pointer()
+        .hover(|style| style.bg(p.hover).text_color(p.text_secondary))
+        .control(p)
+        .child("Cancel")
+        .child(key_hint("Esc", p.text_tertiary))
+}
+
+/// The button of a dialog that deletes something. Only a question has it: the button that
+/// opens the question has red text.
+fn destructive_button(id: &'static str, label: &'static str, p: Palette) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(6.))
+        .h_7()
+        .px_3()
+        .rounded(theme::RADIUS_6)
+        .bg(p.destructive)
+        .shadow(p.control_shadow())
+        .text_color(p.destructive_foreground)
+        .font_weight(theme::WEIGHT_MEDIUM)
+        .cursor_pointer()
+        .hover(|style| style.bg(p.destructive_hover))
+        .control_on(p.destructive_active, p)
+        .child(label)
 }
 
 /// A thin rule between two groups of header buttons.
@@ -3223,6 +3313,8 @@ fn triage_pill(triage: Option<&Triage>, p: Palette) -> Option<Div> {
     })
 }
 
+/// The date of a list or of a message: the time today, and the day before the month, as
+/// `schedule::label` and the invites write it.
 fn short_date(millis: i64) -> String {
     let Some(date) = chrono::DateTime::from_timestamp_millis(millis) else {
         return String::new();
@@ -3232,9 +3324,9 @@ fn short_date(millis: i64) -> String {
     if date.date_naive() == now.date_naive() {
         date.format("%H:%M").to_string()
     } else if date.year() == now.year() {
-        date.format("%b %-d").to_string()
+        date.format("%-d %b").to_string()
     } else {
-        date.format("%b %-d, %Y").to_string()
+        date.format("%-d %b %Y").to_string()
     }
 }
 
@@ -3309,6 +3401,7 @@ impl Fax {
             .rounded(theme::RADIUS_6)
             .cursor_pointer()
             .hover(|style| style.bg(p.hover))
+            .control(p)
             .child(icon(spec.icon, color))
             .on_click(cx.listener(move |this, _, window, cx| {
                 cx.stop_propagation();
@@ -3318,7 +3411,7 @@ impl Fax {
     }
 
     fn render_welcome(&self, p: Palette, cx: &mut Context<Self>) -> Div {
-        let status = div().text_color(p.text_tertiary).child(self.status.clone());
+        let status = div().text_color(p.text_tertiary).child(self.plain_status());
         if let Err(problem) = &self.config {
             return div()
                 .flex()
@@ -3373,7 +3466,7 @@ impl Fax {
 
     /// The icon of the active view is the brand mark.
     fn nav_icon_color(&self, view: &View, p: Palette) -> Hsla {
-        if self.view == *view {
+        if self.view == *view && self.settings.is_none() {
             p.brand
         } else {
             p.text_tertiary
@@ -3387,7 +3480,8 @@ impl Fax {
         p: Palette,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let active = self.view == view;
+        // The settings page covers the view.
+        let active = self.view == view && self.settings.is_none();
         let count = self.count(&view);
         let title = self.view_title(&view);
         let key = match &view {
@@ -3398,6 +3492,7 @@ impl Fax {
         div()
             .id(SharedString::from(format!("nav-{key}")))
             .flex()
+            .flex_none()
             .items_center()
             .gap_2()
             .h_7()
@@ -3407,9 +3502,16 @@ impl Fax {
             .text_color(if active { p.text } else { p.text_secondary })
             .when(active, |item| item.bg(p.sidebar_active))
             .cursor_pointer()
-            .hover(|style| style.bg(p.hover))
-            .on_click(cx.listener(move |this, _, _, cx| {
+            .hover(|style| style.bg(if active { p.accent } else { p.hover }))
+            .control(p)
+            .aria_label(title.clone())
+            .aria_selected(active)
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 this.set_view(view.clone(), cx);
+                // After Enter on the item, the keys go to the list.
+                if matches!(event, ClickEvent::Keyboard(_)) {
+                    this.focus.focus(window, cx);
+                }
             }))
             .child(div().flex().justify_center().w_4().child(leading))
             .child(div().flex_1().min_w_0().truncate().child(title))
@@ -3432,8 +3534,21 @@ impl Fax {
         } else if self.jev_key().is_none() {
             self.render_jev_off(p, cx).into_any_element()
         } else {
-            self.status.clone().into_any_element()
+            self.plain_status().into_any_element()
         };
+        let raw = self.status.clone();
+        // A long status wraps, so that the user can read all of it.
+        let status = div()
+            .id("status")
+            .flex_1()
+            .min_w_0()
+            .line_clamp(3)
+            .text_size(theme::TEXT_MINI)
+            .text_color(p.text_tertiary)
+            .when(net::plain(&raw).is_some(), |status| {
+                status.tooltip(move |_, cx| cx.new(|_| Tip { text: raw.clone(), key: "" }).into())
+            })
+            .child(status);
         div()
             .flex()
             .flex_col()
@@ -3456,13 +3571,15 @@ impl Fax {
                     .pl_4()
                     .pr_2()
                     .child(profile::profile(&self.me_name, &self.me, self.photo.clone(), p))
-                    .child(
+                    .child(with_tip(
                         icon_button("compose", "square-pen", p).on_click(cx.listener(
                             |this, _, window, cx| {
                                 this.open_compose(window, cx);
                             },
                         )),
-                    ),
+                        "New message",
+                        "C",
+                    )),
             )
             .child(
                 div()
@@ -3522,18 +3639,11 @@ impl Fax {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .h_10()
+                    .min_h_10()
+                    .py_1()
                     .pl_4()
                     .pr_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(theme::TEXT_MINI)
-                            .text_color(p.text_tertiary)
-                            .child(status),
-                    )
+                    .child(status)
                     .child(with_tip(
                         icon_button("settings-open", "settings", p).on_click(cx.listener(
                             |this, _, window, cx| {
@@ -3549,14 +3659,7 @@ impl Fax {
                         ),
                         "Filters",
                         "⇧F",
-                    ))
-                    .child(
-                        icon_button("sign-out", "log-out", p).on_click(cx.listener(|this, _, _, cx| {
-                            if this.confirm_drop(cx) {
-                                this.sign_out(cx);
-                            }
-                        })),
-                    ),
+                    )),
             )
     }
 
@@ -3568,11 +3671,10 @@ impl Fax {
                     .flex_none()
                     .items_center()
                     .gap_2()
-                    .h_9()
+                    .h_10()
                     .mx_2()
                     .px_2()
-                    .rounded(theme::RADIUS_6)
-                    .bg(p.hover)
+                    .pt_2()
                     .font_weight(theme::WEIGHT_SEMIBOLD)
                     .child(group_icon(*group, p))
                     .child(group.title())
@@ -3607,6 +3709,9 @@ impl Fax {
         let check_id = thread.id.clone();
         let checkbox = div()
             .id(SharedString::from(format!("check-{id}")))
+            .role(Role::CheckBox)
+            .aria_label("Select")
+            .aria_toggled(if checked { Toggled::True } else { Toggled::False })
             .absolute()
             .top(px(9.))
             .left(px(6.))
@@ -3683,6 +3788,9 @@ impl Fax {
 
         div()
             .id(SharedString::from(format!("thread-{id}")))
+            .role(Role::ListBoxOption)
+            .aria_label(format!("{sender}, {}", last.subject))
+            .aria_selected(marked)
             .flex()
             .flex_none()
             .flex_col()
@@ -3701,6 +3809,7 @@ impl Fax {
             .when(marked, |row| row.bg(p.selected).child(selected_marker(p)))
             .when(!marked && (hovered || selected), |row| row.bg(p.hover))
             .hover(move |style| style.bg(if marked { p.selected } else { p.hover }))
+            .pressable(p)
             .on_mouse_down(MouseButton::Right, {
                 let id = id.clone();
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
@@ -3814,6 +3923,21 @@ impl Fax {
         self.row_keys = keys;
     }
 
+    /// The sync button. Its arrows turn while a sync runs.
+    fn render_sync_button(&self, p: Palette, cx: &mut Context<Self>) -> Stateful<Div> {
+        let button = icon_button("sync", "refresh-cw", p);
+        let button = if self.run.is_some() {
+            icon_button_with("sync", spinner("sync-turn", "refresh-cw", p.text_tertiary), p)
+        } else {
+            button
+        };
+        with_tip(
+            button.on_click(cx.listener(|this, _, _, cx| this.sync(cx))),
+            if self.run.is_some() { "Syncing…" } else { "Sync" },
+            "⌘R",
+        )
+    }
+
     fn render_list(&mut self, p: Palette, cx: &mut Context<Self>) -> Div {
         let rows = self.rows();
         let column = div()
@@ -3838,10 +3962,7 @@ impl Fax {
                     .child(self.render_title(p))
                     .children(self.render_select_all(p, cx))
                     .children(self.render_search_button(p, cx))
-                    .child(
-                        icon_button("sync", "refresh-cw", p)
-                            .on_click(cx.listener(|this, _, _, cx| this.sync(cx))),
-                    ),
+                    .child(self.render_sync_button(p, cx)),
             )
             .children(self.render_smart_banner(p, cx));
         if self.view == View::Scheduled {
@@ -3871,7 +3992,8 @@ impl Fax {
                 // An item of the list is as wide as its content, unless it fills the list.
                 cx.processor(move |this, index: usize, _, cx| {
                     let row = match rows.get(index) {
-                        Some(row) => this.render_row(row, p, cx),
+                        // The keys of the list act on the rows, so `Tab` skips their buttons.
+                        Some(row) => this.render_row(row, p.no_tab_stops(), cx),
                         None => loading_row(index, p).into_any_element(),
                     };
                     div().flex().flex_col().w_full().child(row).into_any_element()
@@ -3896,7 +4018,7 @@ impl Fax {
         };
         let last = thread.last();
         let reply_from_list = self.reply_picker.as_ref().map(|picker| {
-            div().flex().px(px(10.)).pb(px(4.)).child(
+            above_reply_footer(
                 from::list(
                     "reply-from-list",
                     &self.aliases,
@@ -3932,19 +4054,15 @@ impl Fax {
                         .min_w_0()
                         .truncate()
                         .text_color(p.text_tertiary)
-                        .child(format!(
-                            "{} › {}",
-                            self.view_title(&self.view),
-                            last.subject
-                        )),
+                        .child(self.view_title(&self.view)),
                 )
                 .children(
+                    // Spam is in the More menu. "Not spam" stays here.
                     move_actions(thread)
                         .into_iter()
+                        .filter(|spec| spec.kind != Kind::Spam)
                         .map(|spec| self.action_button("header", &thread.id, spec, p, cx)),
                 )
-                .child(separator(p))
-                .child(self.action_button("header", &thread.id, read_action(thread), p, cx))
                 .child(separator(p))
                 .child(with_tip(
                     icon_button("header-labels", "tag", p).on_click(
@@ -3953,12 +4071,8 @@ impl Fax {
                     "Labels",
                     "L",
                 ))
-                .child(with_tip(
-                    icon_button("header-more", "sparkles", p)
-                        .on_click(cx.listener(|this, _, _, cx| this.open_more_like_this(cx))),
-                    "More like this",
-                    "M",
-                ))
+                .child(self.action_button("header", &thread.id, star_action(thread), p, cx))
+                .child(separator(p))
                 .when(matches!(self.view, View::Smart(_)), |header| {
                     header.child(with_tip(
                         icon_button("header-not-this", "thumbs-down", p)
@@ -3976,39 +4090,6 @@ impl Fax {
                         "V",
                     ))
                 })
-                .child(self.action_button("header", &thread.id, star_action(thread), p, cx))
-                .child(separator(p))
-                .when(thread.messages.len() > 1, |header| {
-                    let (icon_name, tip) = if self.all_expanded() {
-                        ("chevrons-down-up", "Collapse all")
-                    } else {
-                        ("chevrons-up-down", "Expand all")
-                    };
-                    header.child(with_tip(
-                        icon_button("header-fold", icon_name, p)
-                            .on_click(cx.listener(|this, _, _, cx| this.toggle_all(cx))),
-                        tip,
-                        ";",
-                    ))
-                })
-                // Mail in Spam never loads remote images.
-                .when(!thread.has_label(SPAM), |header| {
-                    let (icon_name, tip) = if self.images {
-                        ("image-off", "Hide images")
-                    } else {
-                        ("image", "Show images")
-                    };
-                    header.child(with_tip(
-                        icon_button("images", icon_name, p).on_click(cx.listener(|this, _, _, cx| {
-                            this.images = !this.images;
-                            this.load_mail(cx);
-                            cx.notify();
-                        })),
-                        tip,
-                        "",
-                    ))
-                })
-                .children(self.colors_button(thread, p, cx))
                 .child(with_tip(
                     icon_button("reply", "reply", p).on_click(cx.listener(
                         |this, event: &ClickEvent, window, cx| {
@@ -4020,19 +4101,12 @@ impl Fax {
                     "R",
                 ).test_support())
                 .child(with_tip(
-                    icon_button("reply-all", "reply-all", p).on_click(cx.listener(
-                        |this, _, window, cx| this.respond(Respond::ReplyAll, None, window, cx),
-                    )),
-                    "Reply all",
-                    "A",
-                ))
-                .child(with_tip(
-                    icon_button("forward", "forward", p).on_click(cx.listener(
-                        |this, _, window, cx| this.respond(Respond::Forward, None, window, cx),
-                    )),
-                    "Forward",
-                    "F",
-                )),
+                    icon_button("header-more", "ellipsis", p)
+                        .when(self.more_menu_open(), |button| button.bg(p.accent))
+                        .on_click(cx.listener(|this, _, window, cx| this.open_more_menu(window, cx))),
+                    "More",
+                    "",
+                ).test_support()),
         )
         .child(mail_row(
             mail_column()
@@ -4062,7 +4136,16 @@ impl Fax {
         ))
         // The web view scrolls the mail itself. A native view cannot be
         // clipped, so it must not sit inside a GPUI scroll area.
-        .child(div().flex_1().min_h_0().children(self.web.clone()))
+        .child(
+            div()
+                .flex_1()
+                .min_h_0()
+                // The image of the mail takes no click, so the click closes the popup.
+                .when(self.reply_popup_open(), |slot| {
+                    slot.on_mouse_down(MouseButton::Left, cx.listener(Self::close_reply_popups))
+                })
+                .children(self.still.clone()),
+        )
         // A rule ends the mail, and a gap keeps the reply box away from the
         // last visible line of the web view. The box shows after Reply only.
         .when(self.reply_open, |pane| pane.child(
@@ -4096,11 +4179,17 @@ impl Fax {
                                     .mx(px(4.))
                                     .mt(px(4.))
                                     .h(reply_height)
+                                    .when(self.reply_popup_open(), |editor| {
+                                        editor.on_mouse_down(MouseButton::Left, cx.listener(Self::close_reply_popups))
+                                    })
                                     .child(self.reply.clone()),
                             )
                             .children(self.render_reply_files(p, cx))
                             .child(
                                 div()
+                                    .relative()
+                                    .children(reply_from_list)
+                                    .children(self.render_reply_signatures(p, cx))
                                     .flex()
                                     .items_center()
                                     .justify_end()
@@ -4128,7 +4217,7 @@ impl Fax {
                                                     .min_w_0()
                                                     .items_center()
                                                     .gap_1()
-                                                    .child(div().text_color(p.text_tertiary).child("From"))
+                                                    .child(div().flex_none().text_color(p.text_tertiary).child("From"))
                                                     .child(
                                                         from::button("reply-from", alias, p)
                                                             .min_w_0()
@@ -4151,6 +4240,7 @@ impl Fax {
                                         div()
                                             .id("reply-later")
                                             .flex()
+                                            .flex_none()
                                             .items_center()
                                             .h_7()
                                             .px_2()
@@ -4159,27 +4249,27 @@ impl Fax {
                                             .font_weight(theme::WEIGHT_MEDIUM)
                                             .cursor_pointer()
                                             .hover(|style| style.bg(p.hover).text_color(p.text))
+                                            .control(p)
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.open_reply_later(window, cx)
                                             }))
                                             .child("Send later"),
                                     )
                                     .child(
-                                        div()
-                                            .text_size(theme::TEXT_MINI)
-                                            .text_color(p.text_tertiary)
-                                            .child("⌘↵"),
-                                    )
-                                    .child(primary_button("send-reply", "Reply", p).on_click(
-                                        cx.listener(|this, _, _, cx| this.send_reply(cx)),
-                                    )),
-                            )
-                            .children(reply_from_list)
-                            .children(self.render_reply_signatures(p, cx)),
+                                        primary_button("send-reply", "Reply", p)
+                                            .child(key_hint("⌘↵", p.primary_text.opacity(0.7)))
+                                            .on_click(cx.listener(|this, _, _, cx| this.send_reply(cx))),
+                                    ),
+                            ),
                     ),
                 )),
         ))
     }
+}
+
+/// The place of a popup of the reply box: above its footer, over the text and the mail.
+fn above_reply_footer(popup: impl IntoElement) -> Deferred {
+    deferred(div().absolute().bottom_full().left(px(10.)).mb(px(8.)).child(popup))
 }
 
 impl Render for Fax {
@@ -4190,23 +4280,37 @@ impl Render for Fax {
         }
         self.guard_chip_preview(cx);
         let p = palette(cx);
-        // The native web view draws above all GPUI content, so hide it
-        // when no thread is open and while the composer covers the window.
-        let visible =
-            self.selected_thread().is_some()
-                && self.compose.is_none()
-                && !self.dialog_open()
-                && self.settings.is_none()
-                && self.view != View::Scheduled
-                && self.selection.is_empty();
-        if let Some(web) = &self.web {
-            web.update(cx, |web, _| if visible { web.show() } else { web.hide() });
+        // The native web view draws above all GPUI content, so it hides when no thread is
+        // open. While a dialog, the composer or a menu is over it, its image shows.
+        let shown = self.selected_thread().is_some()
+            && self.settings.is_none()
+            && self.view != View::Scheduled
+            && self.selection.is_empty();
+        let covered = self.compose.is_some()
+            || self.dialog_open()
+            || self.more_menu_open()
+            || self.reply_popup_open();
+        if let Some(still) = &self.still {
+            let key = self.selected.clone().unwrap_or_default().into();
+            still.update(cx, |still, cx| match (shown, covered) {
+                (false, _) => still.hide(cx),
+                (true, true) => still.cover(key, window, cx),
+                (true, false) => still.show(cx),
+            });
         }
-        self.reply
-            .update(cx, |reply, cx| reply.set_visible(visible && self.reply_open, cx));
+        let reply_open = self.reply_open;
+        self.reply.update(cx, |reply, cx| {
+            if shown && reply_open && covered { reply.cover(window, cx) } else { reply.set_visible(shown && reply_open, cx) }
+        });
         let root = div()
             .id("fax")
             .track_focus(&self.focus)
+            // A click on a button takes the focus out of a text field, as a click on the list does.
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                if take_press(cx) {
+                    this.focus.focus(window, cx);
+                }
+            }))
             .on_key_down(cx.listener(Self::key_down))
             .on_action(cx.listener(|this, _: &Escape, window, cx| this.escape(window, cx)))
             .on_action(cx.listener(|this, _: &menu::CheckForUpdates, _, cx| {
@@ -4254,9 +4358,12 @@ impl Render for Fax {
             return root
                 .child(page.unwrap_or_else(|| self.render_welcome(p, cx)))
                 .children(self.render_setup_file(p, cx))
-                .children(self.render_feedback(p, cx));
+                .children(self.render_feedback(p, cx))
+                .children(self.render_question(p, cx));
         }
-        root.child(self.render_sidebar(p, cx))
+        // `Tab` stays in the dialog that is open.
+        let behind = if self.dialog_open() || self.compose.is_some() { p.no_tab_stops() } else { p };
+        root.child(self.render_sidebar(behind, cx))
             .child(
                 // The content is a `surface` panel inset in the `background`.
                 div()
@@ -4270,9 +4377,9 @@ impl Render for Fax {
                     .border_color(p.border)
                     .bg(p.panel)
                     .overflow_hidden()
-                    .map(|panel| match self.render_settings(p, cx) {
+                    .map(|panel| match self.render_settings(behind, cx) {
                         Some(page) => panel.child(page),
-                        None => panel.child(self.render_list(p, cx)).child(self.render_detail(p, cx)),
+                        None => panel.child(self.render_list(behind, cx)).child(self.render_detail(behind, cx)),
                     }),
             )
             .children(self.render_notice(p, cx))
@@ -4293,6 +4400,7 @@ impl Render for Fax {
             .children(self.render_later(p, cx))
             .children(self.render_templates(p, cx))
             .children(self.render_feedback(p, cx))
+            .children(self.render_question(p, cx))
             .children(self.render_context_menu(window, p, cx))
             .children(self.compose.as_ref().map(|compose| compose.view.clone()))
     }

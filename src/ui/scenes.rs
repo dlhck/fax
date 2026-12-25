@@ -22,6 +22,7 @@ use crate::{demo, markdown, signature};
 mod appearance;
 mod attachments;
 mod compose;
+mod confirm;
 mod context_menu;
 mod drafts;
 mod edit_keys;
@@ -58,6 +59,7 @@ const FEATURES: &[&[Scene]] = &[
     appearance::SCENES,
     attachments::SCENES,
     compose::SCENES,
+    confirm::SCENES,
     context_menu::SCENES,
     drafts::SCENES,
     edit_keys::SCENES,

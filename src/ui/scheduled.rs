@@ -19,6 +19,7 @@ use super::later::{self, Picker};
 use super::{Fax, View, drafts, empty_state, icon};
 use crate::autosave::Store;
 use crate::compose::Outgoing;
+use crate::control::Control as _;
 use crate::gmail::drafts::{DraftRef, without_marker};
 use crate::reply;
 use crate::schedule::{self, Ask, Entry, Refused, Verdict};
@@ -547,6 +548,7 @@ impl Fax {
                 .cursor_pointer()
                 .when(index == self.scheduled.highlight, |row| row.bg(p.selected))
                 .hover(|row| row.bg(p.hover))
+                .pressable(p)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.scheduled.highlight = index;
                     cx.notify();
@@ -611,6 +613,7 @@ impl Fax {
                 .font_weight(theme::WEIGHT_MEDIUM)
                 .cursor_pointer()
                 .hover(|style| style.bg(p.hover))
+                .control(p)
                 .child(label)
                 .child(key_hint(key, p.text_tertiary))
         };
@@ -734,6 +737,7 @@ impl Fax {
                         button("late-keep", "Keep as draft", "D", p.text_tertiary)
                             .text_color(p.text_secondary)
                             .hover(|style| style.bg(p.hover))
+                            .control(p)
                             .on_click(cx.listener(move |this, _, _, cx| this.keep_as_draft(keep.clone(), cx))),
                     )
                     .child(
@@ -741,6 +745,7 @@ impl Fax {
                             .border_1()
                             .border_color(p.control_border)
                             .hover(|style| style.bg(p.hover))
+                            .control(p)
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.open_later(Target::Draft(time.clone()), window, cx)
                             })),
@@ -751,6 +756,7 @@ impl Fax {
                             .text_color(p.primary_text)
                             .shadow(p.control_shadow())
                             .hover(|style| style.bg(p.primary_hover))
+                            .control_on(p.primary_active, p)
                             .on_click(cx.listener(move |this, _, _, cx| this.send_scheduled_now(now.clone(), cx))),
                     ),
             );

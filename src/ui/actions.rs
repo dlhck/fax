@@ -4,17 +4,24 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use gpui_kit::base::animation::cubic_bezier;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use super::Fax;
+use crate::control::Control as _;
 use crate::gmail::{self, Fetched, INBOX, Op, SPAM, STARRED, Source, TRASH, Thread, ThreadRef, UNREAD};
 use crate::theme::{self, Palette};
 
 /// How long a notice shows.
 const NOTICE_TIME: Duration = Duration::from_secs(6);
+/// How long a notice takes to come in, and to go out.
+const NOTICE_ENTERS: Duration = Duration::from_millis(180);
+const NOTICE_LEAVES: Duration = Duration::from_millis(120);
+/// How far a notice rises when it comes in.
+const NOTICE_RISE: f32 = 8.;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Kind {
@@ -222,7 +229,17 @@ pub(super) struct Notice {
     pub(super) reveal: Option<std::path::PathBuf>,
     /// A message of Undo Send that the notice can take back or open.
     pub(super) reopen: Option<Reopen>,
-    _hide: Task<()>,
+    /// The notice that came in with an animation: this one, or the one that it replaced.
+    entered: u64,
+    /// The notice goes out: its time ended.
+    leaves: bool,
+    /// The pointer is on the notice.
+    pointed: bool,
+    /// The time that the notice had left at `since`.
+    left: Duration,
+    since: Instant,
+    /// Hides the notice at the end of its time. `None` while the time stands.
+    hide: Option<Task<()>>,
 }
 
 /// What the button of a notice about a sent message does.
@@ -578,8 +595,55 @@ impl Fax {
     /// A notice that shows for `time`.
     pub(super) fn show_notice_for(&mut self, text: String, undo: Option<u64>, time: Duration, cx: &mut Context<Self>) {
         let id = self.notice.as_ref().map_or(0, |notice| notice.id + 1);
-        let hide = cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(time).await;
+        // A notice that replaces another one takes its place without an animation: many
+        // actions in a row must not make it jump.
+        let (entered, pointed) = self.notice.as_ref().map_or((id, false), |notice| (notice.entered, notice.pointed));
+        self.notice = Some(Notice {
+            id,
+            text: text.into(),
+            undo,
+            reveal: None,
+            reopen: None,
+            entered,
+            leaves: false,
+            pointed,
+            left: time,
+            since: cx.background_executor().now(),
+            hide: None,
+        });
+        self.run_notice(cx);
+    }
+
+    /// Start the time of the notice, or stop it while the pointer is on the notice or
+    /// another app is in front. So the notice does not go while the user cannot read it.
+    pub(super) fn run_notice(&mut self, cx: &mut Context<Self>) {
+        let active = self.poll.active();
+        let now = cx.background_executor().now();
+        let Some(notice) = &mut self.notice else {
+            return;
+        };
+        if notice.hide.take().is_some() {
+            notice.left = notice.left.saturating_sub(now - notice.since);
+        }
+        notice.leaves = false;
+        cx.notify();
+        // The time of a message in the hold is the time until Fax sends it.
+        let held = matches!(notice.reopen, Some(Reopen::Undo(_)));
+        if !held && (notice.pointed || !active) {
+            return;
+        }
+        notice.since = now;
+        let (id, left) = (notice.id, notice.left);
+        notice.hide = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(left).await;
+            this.update(cx, |this, cx| {
+                if let Some(notice) = &mut this.notice {
+                    notice.leaves = true;
+                }
+                cx.notify();
+            })
+            .ok();
+            cx.background_executor().timer(NOTICE_LEAVES).await;
             this.update(cx, |this, cx| {
                 if this.notice.as_ref().is_some_and(|notice| notice.id == id) {
                     this.notice = None;
@@ -589,15 +653,7 @@ impl Fax {
                 }
             })
             .ok();
-        });
-        self.notice = Some(Notice {
-            id,
-            text: text.into(),
-            undo,
-            reveal: None,
-            reopen: None,
-            _hide: hide,
-        });
+        }));
     }
 
     /// A notice with "Show in Finder" for the file at `path`.
@@ -612,8 +668,9 @@ impl Fax {
     /// web view of the mail never covers it.
     pub(super) fn render_notice(&self, p: Palette, cx: &mut Context<Self>) -> Option<Div> {
         let notice = self.notice.as_ref()?;
+        let (entered, leaves) = (notice.entered, notice.leaves);
+        let ease = || cubic_bezier(0.23, 1., 0.32, 1.);
         let content = div()
-            .id("notice")
             .flex()
             .items_center()
             .gap(px(12.))
@@ -637,6 +694,7 @@ impl Fax {
                         .font_weight(theme::WEIGHT_MEDIUM)
                         .cursor_pointer()
                         .hover(|style| style.bg(p.hover))
+                        .control(p)
                         .on_click(cx.listener(|this, _, window, cx| this.undo(window, cx)))
                         .child("Undo")
                         .child(key_hint("Z", p.text_tertiary)),
@@ -659,6 +717,7 @@ impl Fax {
                         .font_weight(theme::WEIGHT_MEDIUM)
                         .cursor_pointer()
                         .hover(|style| style.bg(p.hover))
+                        .control(p)
                         .on_click(cx.listener(move |this, _, window, cx| this.reopen(reopen, window, cx)))
                         .child(label)
                         .child(key_hint(key, p.text_tertiary)),
@@ -677,6 +736,7 @@ impl Fax {
                         .font_weight(theme::WEIGHT_MEDIUM)
                         .cursor_pointer()
                         .hover(|style| style.bg(p.hover))
+                        .control(p)
                         .on_click(cx.listener(|this, _, _, cx| this.reveal_saved(cx)))
                         .child("Show in Finder")
                         .child(key_hint("⌥⌘R", p.text_tertiary)),
@@ -690,7 +750,31 @@ impl Fax {
                 .w(super::LIST_WIDTH + px(2.))
                 .flex()
                 .justify_center()
-                .child(content),
+                .child(
+                    // The part that the pointer hovers has no animation, so its hover stays.
+                    div()
+                        .id("notice")
+                        .role(Role::Status)
+                        .on_hover(cx.listener(|this, over: &bool, _, cx| {
+                            if let Some(notice) = &mut this.notice {
+                                notice.pointed = *over;
+                            }
+                            this.run_notice(cx);
+                        }))
+                        .child(if leaves {
+                            content.with_animation(
+                                "notice-leaves",
+                                Animation::new(NOTICE_LEAVES).with_easing(ease()),
+                                |content, delta| content.opacity(1. - delta),
+                            )
+                        } else {
+                            content.with_animation(
+                                ("notice-enters", entered),
+                                Animation::new(NOTICE_ENTERS).with_easing(ease()),
+                                |content, delta| content.opacity(delta).top(px(NOTICE_RISE * (1. - delta))),
+                            )
+                        }),
+                ),
         )
     }
 }
@@ -717,9 +801,10 @@ pub(super) fn undo_of(ops: &[Op]) -> Vec<Op> {
 
 /// A key hint inside a control, such as a button or a field: the key as text in
 /// `color`, without a box. The control has the same padding on both sides, so
-/// the space after the hint is the space before the label. Use `kbd` for a
+/// the space after the hint is the space before the label. A hint always comes after
+/// its label. Use `kbd` for a
 /// hint that is not in a control, such as in a menu row, a footer or a tooltip.
-pub(super) fn key_hint(key: &'static str, color: Hsla) -> Div {
+pub(crate) fn key_hint(key: &'static str, color: Hsla) -> Div {
     div()
         .flex_none()
         .text_size(theme::TEXT_MINI)
@@ -750,7 +835,7 @@ pub(super) fn kbd(key: &'static str, p: Palette) -> Div {
 
 /// The tooltip of an action button: its name and its key.
 pub(super) struct Tip {
-    pub(super) text: &'static str,
+    pub(super) text: SharedString,
     pub(super) key: &'static str,
 }
 
@@ -761,7 +846,9 @@ impl Render for Tip {
             .flex()
             .items_center()
             .gap(px(8.))
-            .h(px(28.))
+            .min_h(px(28.))
+            .max_w(px(360.))
+            .py(px(4.))
             .px(px(8.))
             .rounded(theme::RADIUS_6)
             // The tooltip has the text color as its fill.
@@ -770,7 +857,7 @@ impl Render for Tip {
             .text_size(theme::TEXT_MINI)
             .font_weight(theme::WEIGHT_MEDIUM)
             .text_color(p.bg)
-            .child(self.text)
+            .child(div().min_w_0().child(self.text.clone()))
             .when(!self.key.is_empty(), |tip| {
                 tip.child(
                     kbd(self.key, p)
@@ -1067,9 +1154,29 @@ mod tests {
             assert!(fax.actions.is_empty());
         });
         assert_eq!(notice(cx), Some(("Action undone".into(), false)));
-        // The notice goes after 6 seconds.
-        cx.executor().advance_clock(std::time::Duration::from_secs(7));
-        cx.run_until_parked();
+        // The time runs while the window is active and the pointer is not on the notice.
+        cx.update(|cx| fax.update(cx, |fax, cx| fax.window_activated(true, cx)));
+        let seconds = |cx: &mut TestAppContext, seconds| {
+            cx.executor().advance_clock(std::time::Duration::from_secs(seconds));
+            cx.run_until_parked();
+        };
+        let point_at = |cx: &mut TestAppContext, over| {
+            cx.update(|cx| {
+                fax.update(cx, |fax, cx| {
+                    fax.notice.as_mut().unwrap().pointed = over;
+                    fax.run_notice(cx);
+                })
+            });
+        };
+        seconds(cx, 4);
+        point_at(cx, true);
+        seconds(cx, 60);
+        assert!(notice(cx).is_some());
+        point_at(cx, false);
+        seconds(cx, 1);
+        assert!(notice(cx).is_some());
+        // It goes after 6 seconds in all.
+        seconds(cx, 2);
         assert_eq!(notice(cx), None);
     }
 

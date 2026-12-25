@@ -10,6 +10,7 @@ use gpui_kit::*;
 use super::actions::Reopen;
 use super::{Fax, drafts};
 use crate::config;
+use crate::control::Control as _;
 use crate::hold;
 use crate::theme::{self, Palette};
 
@@ -28,7 +29,7 @@ impl Fax {
         if let Some(notice) = &mut self.notice {
             notice.reopen = Some(reopen);
         }
-        cx.notify();
+        self.run_notice(cx);
     }
 
     pub(super) fn reopen(&mut self, reopen: Reopen, window: &mut Window, cx: &mut Context<Self>) {
@@ -114,6 +115,7 @@ impl Fax {
                             .hover(|s| s.bg(p.hover))
                     }
                 })
+                .control(p)
                 .on_click(cx.listener(move |this, _, _, cx| this.set_undo_send(seconds, cx)))
                 .child(text)
         });

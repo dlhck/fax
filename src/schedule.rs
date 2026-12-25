@@ -393,6 +393,9 @@ pub fn choices<Tz: TimeZone>(now: &DateTime<Tz>) -> Vec<Choice<Tz>> {
     choices
 }
 
+/// The error for a time that is not after now.
+pub const PAST: &str = "This time has passed";
+
 /// The time of a typed date and time, `2026-12-04 09:30`, in the zone of `now`. It
 /// must be after `now`.
 pub fn parse<Tz: TimeZone>(text: &str, now: &DateTime<Tz>) -> Result<DateTime<Tz>, &'static str> {
@@ -404,7 +407,7 @@ pub fn parse<Tz: TimeZone>(text: &str, now: &DateTime<Tz>) -> Result<DateTime<Tz
         .earliest()
         .ok_or("This time does not exist in the time zone of the Mac")?;
     if time <= *now {
-        return Err("This time has passed");
+        return Err(PAST);
     }
     Ok(time)
 }

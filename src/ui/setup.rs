@@ -8,9 +8,11 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
+use super::confirm::Question;
 use super::setup_file::button;
 use super::{Fax, icon, primary_button};
 use crate::config::{self, KeySource};
+use crate::control::Control as _;
 use crate::theme::{self, Palette};
 
 /// A path with `~` for the home folder.
@@ -63,6 +65,8 @@ fn link(id: &'static str, label: &'static str, url: &'static str, p: Palette) ->
         .text_color(p.brand_text)
         .cursor_pointer()
         .hover(|style| style.underline())
+        .control_on(gpui_kit::transparent_black(), p)
+        .role(Role::Link)
         .child(label)
         .child(icon("external-link", p.brand_text).size(px(12.)))
         .on_click(move |_, _, cx| {
@@ -307,7 +311,7 @@ impl Fax {
         self.triage_unsorted(cx);
     }
 
-    fn remove_jev(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn remove_jev(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.jev_key() != Some(KeySource::Keychain) {
             return;
         }
@@ -329,6 +333,7 @@ impl Fax {
     pub(super) fn render_jev_off(&self, p: Palette, cx: &mut Context<Self>) -> Stateful<Div> {
         div()
             .id("jev-off")
+            .control_on(gpui_kit::transparent_black(), p)
             .flex()
             .gap_1()
             .min_w_0()
@@ -367,20 +372,8 @@ impl Fax {
             (Some(KeySource::Keychain), _) => row
                 .help("The Jev key is in the macOS keychain.")
                 .control(
-                    div()
-                        .id("jev-remove")
-                        .flex()
-                        .items_center()
-                        .h_7()
-                        .px_3()
-                        .rounded(theme::RADIUS_6)
-                        .bg(p.destructive)
-                        .shadow(p.control_shadow())
-                        .text_color(p.destructive_foreground)
-                        .font_weight(theme::WEIGHT_MEDIUM)
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, window, cx| this.remove_jev(window, cx)))
-                        .child("Remove key")
+                    super::setup_file::button("jev-remove", "Remove key", None, p.destructive_text, p)
+                        .on_click(cx.listener(|this, _, window, cx| this.ask(Question::RemoveJevKey, window, cx)))
                         .test_support(),
                 ),
             (Some(source), _) => row.help(format!(
@@ -443,6 +436,8 @@ mod tests {
             window.click("jev-remove", cx)
         })
             .unwrap();
+        assert_eq!(jev_key(cx, &fax), Some(KeySource::Keychain), "the click only asks");
+        press(cx, window, "enter");
         assert_eq!(jev_key(cx, &fax), None);
         cx.update(|cx| assert!(fax.read(cx).settings.is_some()));
         press(cx, window, "escape");

@@ -6,6 +6,7 @@ use gpui_kit::*;
 
 use super::smart::overlay;
 use super::{Change, Fax, View, icon, short_date};
+use crate::control::Control as _;
 use crate::smart::{Act, undo};
 use crate::smart_log::Entry;
 use crate::theme::{self, Palette};
@@ -140,6 +141,7 @@ impl Fax {
                     .rounded(theme::RADIUS_6)
                     .cursor_pointer()
                     .hover(|s| s.bg(p.hover))
+                    .control(p)
                     .on_click(cx.listener(move |this, _, _, cx| this.undo_logged(index, cx)))
                     .child(icon("undo-2", p.text_secondary))
                     .child("Undo")

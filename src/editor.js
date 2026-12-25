@@ -11,6 +11,11 @@
   let doc = null;
   // The range of the selection when the user pressed cmd-k.
   let saved = null;
+  // The selection from before the native view hid. It counts until the user types or
+  // clicks. See `hold`.
+  let held = null;
+  // The last selection in the document.
+  let selected = null;
   // The HTML of the signature as the app gave it, after the clean step.
   // When the signature has this HTML at send, the app sends its own copy.
   let original = null;
@@ -433,6 +438,15 @@
     }
   }
 
+  // Give the keys to the document, with the selection that `hold` kept.
+  function takeFocus() {
+    doc.focus();
+    if (!held || !doc.contains(held.startContainer)) return;
+    const sel = getSelection();
+    sel.removeAllRanges();
+    sel.addRange(held);
+  }
+
   function caretTo(node, offset) {
     const range = document.createRange();
     range.setStart(node, offset);
@@ -693,6 +707,7 @@
       document.execCommand('createLink', false, url);
     }
     saved = null;
+    held = null;
     edited();
   }
 
@@ -910,12 +925,18 @@
     document.execCommand('defaultParagraphSeparator', false, 'p');
     ensureParagraph();
     window.addEventListener('keydown', onUndo, true);
+    document.addEventListener('selectionchange', () => {
+      const sel = getSelection();
+      if (sel.rangeCount && doc.contains(sel.anchorNode)) selected = sel.getRangeAt(0).cloneRange();
+    });
+    window.addEventListener('keydown', () => { held = null; }, true);
+    window.addEventListener('beforeinput', () => { held = null; }, true);
     doc.addEventListener('keydown', onKey);
     doc.addEventListener('beforeinput', onBeforeInput);
     doc.addEventListener('input', onInput);
     doc.addEventListener('mousedown', onMouseDown);
     doc.addEventListener('selectstart', onSelectStart);
-    document.addEventListener('mousedown', () => { pointer = true; });
+    document.addEventListener('mousedown', () => { pointer = true; held = null; });
     document.addEventListener('mouseup', () => { pointer = false; });
     doc.addEventListener('paste', (e) => onTransfer(e.clipboardData, e));
     doc.addEventListener('drop', (e) => onTransfer(e.dataTransfer, e));
@@ -1027,12 +1048,17 @@
       quoteSettled = false;
       original = null;
       saved = null;
+      held = null;
+      selected = null;
       if (html !== null) this.setSignature(html, key);
       ensureParagraph();
       changed();
     },
+    // Before the native view hides. WebKit then loses the selection, in the reply box
+    // even before this call.
+    hold() { held = selected; },
     focus() {
-      doc.focus();
+      takeFocus();
       const sel = getSelection();
       if (!sel.rangeCount || !doc.contains(sel.anchorNode)) caretTo(bodyNodes()[0], 0);
     },
@@ -1042,7 +1068,7 @@
     // in the body, such as in the signature or the quote, the template goes
     // into a new paragraph at the end of the body.
     insert(html) {
-      doc.focus();
+      takeFocus();
       const sel = getSelection();
       const node = sel.rangeCount ? sel.anchorNode : null;
       if (!node || !bodyNodes().some((n) => n === node || n.contains(node))) {
@@ -1056,6 +1082,7 @@
         }
       }
       paste(html, '');
+      held = null;
     },
     output,
     send() { post(output()); },
