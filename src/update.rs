@@ -391,8 +391,8 @@ fn fetch(url: &str, path: &Path, limit: u64) -> Result<Vec<u8>> {
 
 /// The macOS check of the new app: an intact bundle with a valid signature.
 /// The trust in an update comes from the release signature, not from this
-/// check. A release has an ad-hoc signature and no Team ID. Only a build with a
-/// Developer ID signature has a Team ID, and then the new app must have it too.
+/// check. A release has a Developer ID signature with a Team ID, and then the new
+/// app must have the same one. 0.10.0 and older have an ad-hoc signature without it.
 fn check_code_signature(app: &Path, new: &Path) -> Result<()> {
     let shown = Command::new("/usr/bin/codesign")
         .args(["-d", "--verbose=2"])

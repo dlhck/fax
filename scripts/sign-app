@@ -1,0 +1,57 @@
+#!/bin/sh
+# Sign an app with a Developer ID, notarize it and staple the ticket.
+#
+#   scripts/sign-app <app>
+#
+# Variables:
+#
+#   FAX_SIGN_IDENTITY   A "Developer ID Application" identity in the keychain:
+#                       its name or its SHA-1. Required.
+#   FAX_NOTARY_PROFILE  A keychain profile of `xcrun notarytool store-credentials`.
+#   FAX_NOTARY_KEY, FAX_NOTARY_KEY_ID, FAX_NOTARY_ISSUER_ID
+#                       In place of the profile: the path of an App Store
+#                       Connect API key (.p8), its Key ID and its Issuer ID.
+#
+# Without a profile and without a key, the script signs and does not notarize.
+# It stops when Apple does not accept the app, and prints the log of Apple.
+
+set -eu
+if [ $# -ne 1 ] || [ ! -d "$1" ]; then
+    echo "usage: scripts/sign-app <app>" >&2
+    exit 2
+fi
+app=$1
+
+codesign --force --options runtime --timestamp --sign "$FAX_SIGN_IDENTITY" "$app"
+codesign --verify --strict --verbose=2 "$app"
+
+if [ -n "${FAX_NOTARY_PROFILE:-}" ]; then
+    set -- --keychain-profile "$FAX_NOTARY_PROFILE"
+elif [ -n "${FAX_NOTARY_KEY:-}" ]; then
+    set -- --key "$FAX_NOTARY_KEY" --key-id "$FAX_NOTARY_KEY_ID" --issuer "$FAX_NOTARY_ISSUER_ID"
+else
+    echo "No notary credentials. The app is signed, but not notarized."
+    exit 0
+fi
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+ditto -c -k --keepParent "$app" "$work/app.zip"
+# notarytool can end with status 0 for an app that Apple refused, so read the
+# status from its answer.
+result=0
+xcrun notarytool submit "$work/app.zip" "$@" --wait --timeout 45m --output-format json \
+    > "$work/answer.json" || result=$?
+cat "$work/answer.json"
+echo
+status=$(plutil -extract status raw "$work/answer.json" 2>/dev/null) || status="no answer"
+if [ "$result" -ne 0 ] || [ "$status" != Accepted ]; then
+    echo "Apple did not notarize the app: $status" >&2
+    if id=$(plutil -extract id raw "$work/answer.json" 2>/dev/null); then
+        xcrun notarytool log "$id" "$@" >&2 || true
+    fi
+    exit 1
+fi
+xcrun stapler staple "$app"
+xcrun stapler validate "$app"
+codesign --verify --strict --deep -R=notarized --check-notarization "$app"

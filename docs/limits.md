@@ -28,5 +28,5 @@
 - Gmail web and the Gmail apps show a scheduled message as a draft. They do not show the time, and their Scheduled folder does not have it. If you send or change the draft there, Fax does not send it.
 - The schedule is on this Mac only. Fax on another Mac does not know it.
 - The update check works only while the repository is public. A build from source has no update key and offers only the release page.
-- After each update, macOS asks again for access to the keychain items of Fax, because a release has an ad-hoc signature. See [Updates](updates.md).
+- After an update from 0.10.0 or an older version, macOS asks again for access to the keychain items of Fax. See [Updates](updates.md).
 - An update changes the app only after a restart. Fax installs no update without a click.

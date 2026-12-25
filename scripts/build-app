@@ -16,10 +16,9 @@
 #   FAX_BUNDLE_ID       The bundle identifier. Default: io.github.dlhck.fax.
 #   FAX_VERSION         The version in Info.plist. Default: the version in Cargo.toml.
 #   FAX_SIGN_IDENTITY   A "Developer ID Application" identity in the keychain.
-#                       Without it, the script signs ad hoc.
-#   FAX_NOTARY_PROFILE  A keychain profile of `xcrun notarytool store-credentials`.
-#                       With it and FAX_SIGN_IDENTITY, the script notarizes the app
-#                       and staples the ticket.
+#                       Without it, the script signs ad hoc. With it, the script
+#                       calls scripts/sign-app, which also notarizes the app when
+#                       it has notary credentials. See its variables there.
 #
 # The script never prints the values of the Google client. It prints "set" or
 # "not set".
@@ -110,19 +109,10 @@ EOF
 plutil -lint "$app/Contents/Info.plist"
 
 if [ -n "${FAX_SIGN_IDENTITY:-}" ]; then
-    codesign --force --options runtime --timestamp --sign "$FAX_SIGN_IDENTITY" "$app"
+    "$root/scripts/sign-app" "$app"
 else
     echo "FAX_SIGN_IDENTITY: not set. Ad hoc signature."
     codesign --force --sign - "$app"
-fi
-codesign --verify --strict --verbose=2 "$app"
-
-if [ -n "${FAX_SIGN_IDENTITY:-}" ] && [ -n "${FAX_NOTARY_PROFILE:-}" ]; then
-    zip="$out/Fax.zip"
-    rm -f "$zip"
-    ditto -c -k --keepParent "$app" "$zip"
-    xcrun notarytool submit "$zip" --keychain-profile "$FAX_NOTARY_PROFILE" --wait
-    xcrun stapler staple "$app"
-    rm -f "$zip"
+    codesign --verify --strict --verbose=2 "$app"
 fi
 echo "$app"
