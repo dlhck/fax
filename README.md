@@ -8,7 +8,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-00aaff" alt="License: Apache-2.0" /></a>
 </p>
 
-Fax is a keyboard-first Gmail client for macOS. It is written in Rust and draws its interface on the GPU with [GPUI](https://www.gpui.rs/), the UI framework of the Zed editor. HTML mail and the editor use the WebKit view of macOS. There is no Electron and no server between you and Gmail. The website is at [dlhck.github.io/fax](https://dlhck.github.io/fax/).
+Fax is a keyboard-first Gmail client for macOS. It is written in Rust and draws its interface on the GPU with [GPUI](https://www.gpui.rs/), the UI framework of the Zed editor. HTML mail and the editor use the WebKit view of macOS. There is no Electron and no server between you and Gmail. The website is at [fax.dlhck.com](https://fax.dlhck.com/).
 
 <p align="center">
   <picture>
