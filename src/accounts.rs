@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 /// A Gmail account on this Mac. It is not the address: Fax opens the files of an
 /// account before Gmail gives the address.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Account(u32);
 
 impl Account {

@@ -54,6 +54,7 @@ mod smart;
 mod templates;
 mod thread;
 mod undo_send;
+mod unified;
 mod update;
 
 /// The scenes of each feature file, in the order of `--scenes`.
@@ -93,6 +94,7 @@ const FEATURES: &[&[Scene]] = &[
     templates::SCENES,
     thread::SCENES,
     undo_send::SCENES,
+    unified::SCENES,
     update::SCENES,
 ];
 

@@ -5,7 +5,8 @@
 //!
 //! The switcher opens from the profile in the sidebar. It shows the accounts of the
 //! global `Directory`, where each session reports its name, its unread count and what
-//! waits (`Fax::report`). `⌘1` to `⌘9` show an account at once.
+//! waits (`Fax::report`). `⌘1` to `⌘9` show an account at once. `⌘0` shows the inboxes
+//! of all accounts in one list: see `unified`.
 //!
 //! The settings, the templates, the Jev key, the Google client and the updates belong to
 //! the app. The updates are in one session (`Fax::updates_in`), and the others show them.
@@ -14,7 +15,8 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use super::confirm::Question;
-use super::{Fax, avatar, icon, profile, setup_file};
+use super::unified::Sessions;
+use super::{Fax, View, avatar, icon, profile, setup_file};
 use crate::accounts::{Account, Directory, Entry, Live};
 use crate::config::{self, Config};
 use crate::control::Control as _;
@@ -27,6 +29,10 @@ const WIDTH: Pixels = px(300.);
 #[derive(Clone, Debug, PartialEq)]
 pub enum Request {
     Show(Account),
+    /// The session opened "All inboxes": the others give their inbox to the list.
+    Unify,
+    /// A thread of the session opened in "All inboxes": show the session.
+    Forward,
     /// Show the sign-in of a new account.
     Add,
     /// The user signed out of the account of the session: it leaves the list.
@@ -58,6 +64,8 @@ pub(super) fn has_others(account: Account, cx: &App) -> bool {
 struct Session {
     fax: Entity<Fax>,
     _requests: Subscription,
+    /// The unified list of the session that shows has the rows of this one.
+    _changes: Subscription,
 }
 
 pub struct Accounts {
@@ -127,7 +135,15 @@ impl Accounts {
         let _requests = cx.subscribe_in(&fax, window, |this, fax, request: &Request, window, cx| {
             this.request(fax, request.clone(), window, cx);
         });
-        self.sessions.push(Session { fax, _requests });
+        let _changes = cx.observe(&fax, |this, fax, cx| {
+            let shown = this.active(cx);
+            if shown != fax && shown.read(cx).view == View::Unified {
+                shown.update(cx, |_, cx| cx.notify());
+            }
+        });
+        let account = fax.read(cx).account;
+        cx.default_global::<Sessions>().0.push((account, fax.downgrade()));
+        self.sessions.push(Session { fax, _requests, _changes });
     }
 
     fn session(&self, account: Account, cx: &App) -> Option<Entity<Fax>> {
@@ -159,6 +175,7 @@ impl Accounts {
         let Some(new) = self.session(account, cx).filter(|new| *new != old) else {
             return;
         };
+        self.separate(cx);
         old.update(cx, |fax, cx| fax.back(cx));
         cx.global_mut::<Directory>().show(account);
         // The user went away from the sign-in of a new account.
@@ -173,6 +190,15 @@ impl Accounts {
         cx.notify();
     }
 
+    /// Each session in "All inboxes" shows its own inbox again.
+    fn separate(&self, cx: &mut Context<Self>) {
+        for fax in self.faxes() {
+            if fax.read(cx).view == View::Unified {
+                fax.update(cx, |fax, cx| fax.set_view(View::Inbox, cx));
+            }
+        }
+    }
+
     fn drop_session(&mut self, fax: &Entity<Fax>, cx: &mut Context<Self>) {
         if let Some(at) = self.sessions.iter().position(|session| session.fax == *fax) {
             let session = self.sessions.remove(at);
@@ -180,6 +206,8 @@ impl Accounts {
                 self._updates_requests = Some(session._requests);
             }
         }
+        let account = fax.read(cx).account;
+        cx.default_global::<Sessions>().0.retain(|(of, _)| *of != account);
         // The session of the updates stays, and another session can get its number.
         fax.update(cx, |fax, _| fax.account = Account::GONE);
     }
@@ -189,12 +217,47 @@ impl Accounts {
         let account = fax.read(cx).account;
         self.drop_session(fax, cx);
         cx.global_mut::<Directory>().remove(account);
+        if self.sessions.len() == 1 {
+            self.separate(cx);
+        }
     }
 
     fn request(&mut self, from: &Entity<Fax>, request: Request, window: &mut Window, cx: &mut Context<Self>) {
         let others: Vec<Entity<Fax>> = self.faxes().filter(|fax| *fax != from).cloned().collect();
         match request {
             Request::Show(account) => self.show(account, window, cx),
+            Request::Unify => {
+                // The other sessions ask too when they open the view.
+                if self.active(cx) != *from {
+                    return;
+                }
+                for fax in others {
+                    fax.update(cx, |fax, cx| {
+                        fax.leave_thread(cx);
+                        if fax.view != View::Unified {
+                            fax.set_view(View::Unified, cx);
+                        }
+                    });
+                }
+            }
+            Request::Forward => {
+                let old = self.active(cx);
+                if old == *from {
+                    return;
+                }
+                let place = old.update(cx, |fax, cx| {
+                    fax.leave_thread(cx);
+                    fax.back(cx);
+                    fax.give_place()
+                });
+                let account = from.read(cx).account;
+                cx.global_mut::<Directory>().show(account);
+                from.update(cx, |fax, cx| {
+                    fax.take_place(place);
+                    fax.front(window, cx);
+                });
+                cx.notify();
+            }
             Request::Add => {
                 let account = cx.global::<Directory>().free();
                 // An account that the user did not finish to add can have left a client.
@@ -474,7 +537,11 @@ impl Fax {
     fn choose_account(&mut self, at: usize, cx: &mut Context<Self>) {
         self.close_switcher(cx);
         match self.accounts(cx).get(at) {
-            Some(entry) if entry.account == self.account => {}
+            Some(entry) if entry.account == self.account => {
+                if self.view == View::Unified {
+                    self.set_view(View::Inbox, cx);
+                }
+            }
             Some(entry) => cx.emit(Request::Show(entry.account)),
             None => cx.emit(Request::Add),
         }
@@ -486,6 +553,11 @@ impl Fax {
         let modifiers = event.keystroke.modifiers;
         let count = self.accounts(cx).len();
         if modifiers.platform && !modifiers.shift && !modifiers.alt && !modifiers.control {
+            if key == "0" && self.has_unified(cx) && self.compose.is_none() && !self.dialog_open() {
+                self.close_switcher(cx);
+                self.set_view(View::Unified, cx);
+                return true;
+            }
             let Some(at) = key.parse::<usize>().ok().filter(|at| (1..=count.min(9)).contains(at)) else {
                 self.close_switcher(cx);
                 return false;
@@ -721,7 +793,7 @@ fn need(live: &Live) -> Option<&'static str> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::sync::Arc;
 
     use gpui_kit::test::TestWindowExt;
@@ -741,7 +813,7 @@ mod tests {
 
     /// The window with `count` accounts that are signed in without network. Account n has
     /// n unread threads.
-    fn start(cx: &mut TestAppContext, count: u32) -> (AnyWindowHandle, Entity<Accounts>) {
+    pub(in crate::ui) fn start(cx: &mut TestAppContext, count: u32) -> (AnyWindowHandle, Entity<Accounts>) {
         let entries = (1..=count).map(|n| Entry::new(Account::numbered(n), &address(n))).collect();
         let opening = cx.update(|cx| {
             gpui_kit::init(cx);
@@ -778,16 +850,16 @@ mod tests {
         cx.notify();
     }
 
-    fn draw(cx: &mut TestAppContext, window: AnyWindowHandle) {
+    pub(in crate::ui) fn draw(cx: &mut TestAppContext, window: AnyWindowHandle) {
         cx.run_until_parked();
         cx.update_window(window, |_, window, cx| window.render_frame(cx)).unwrap();
     }
 
-    fn session(cx: &mut TestAppContext, accounts: &Entity<Accounts>, account: Account) -> Entity<Fax> {
+    pub(in crate::ui) fn session(cx: &mut TestAppContext, accounts: &Entity<Accounts>, account: Account) -> Entity<Fax> {
         cx.update(|cx| accounts.read(cx).session(account, cx).expect("a session"))
     }
 
-    fn active(cx: &mut TestAppContext, accounts: &Entity<Accounts>) -> Account {
+    pub(in crate::ui) fn active(cx: &mut TestAppContext, accounts: &Entity<Accounts>) -> Account {
         cx.update(|cx| accounts.read(cx).active(cx).read(cx).account)
     }
 

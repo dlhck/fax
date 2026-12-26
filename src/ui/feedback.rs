@@ -181,6 +181,7 @@ impl Fax {
         }
         let view = match &self.view {
             View::Inbox => "inbox",
+            View::Unified => "all inboxes",
             View::Action => "action required",
             View::Rest => "everything else",
             View::Category(_) => "category",

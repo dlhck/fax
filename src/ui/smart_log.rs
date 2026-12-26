@@ -31,7 +31,7 @@ impl Fax {
         let skipped = done.iter().any(|(_, acts)| acts.contains(&Act::SkipInbox));
         let inbox_view = matches!(
             self.view,
-            View::Inbox | View::Action | View::Rest | View::Category(_) | View::Smart(_)
+            View::Inbox | View::Unified | View::Action | View::Rest | View::Category(_) | View::Smart(_)
         );
         if skipped && inbox_view && self.selected.as_deref() != Some(thread) {
             self.take_out(thread);
