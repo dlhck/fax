@@ -24,7 +24,8 @@ fn allowed(chosen: bool, thread: &Thread, offline: bool) -> bool {
 impl Fax {
     /// Whether the page of `thread` permits remote images.
     pub(super) fn remote_images(&self, thread: &Thread) -> bool {
-        let offline = cfg!(test) || crate::focus_guard::in_capture();
+        // Demo mode sends no request.
+        let offline = cfg!(test) || crate::focus_guard::in_capture() || self.fixture.is_some();
         allowed(self.images, thread, offline)
     }
 

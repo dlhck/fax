@@ -347,14 +347,25 @@ impl Fax {
             .flex_col()
             .gap_5()
             .w(px(840.))
-            .child(heading(
-                "Connect Gmail",
-                format!(
-                    "{problem}Fax has no server. It connects to Gmail with a free Google client \
-                     that belongs to you. You do this once."
-                ),
-                p,
-            ))
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap_8()
+                    .child(
+                        heading(
+                            "Connect Gmail",
+                            format!(
+                                "{problem}Fax has no server. It connects to Gmail with a free Google \
+                                 client that belongs to you. You do this once."
+                            ),
+                            p,
+                        )
+                        .flex_1()
+                        .min_w_0(),
+                    )
+                    .child(self.render_try_demo(p, cx)),
+            )
             .child(div().flex().gap_8().child(self.render_setup_agent(p, cx)).child(classic))
     }
 

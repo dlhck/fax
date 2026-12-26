@@ -22,7 +22,9 @@ Fax is a keyboard-first Gmail client for macOS. It is written in Rust and draws 
 
 ## Try it without an account
 
-Demo mode uses invented mail. It reads no configuration, no keychain and no network.
+Click **Try with demo mail** on the first screen of the app. Fax then shows invented mail. It sends nothing and saves nothing, and **Connect Gmail** in the sidebar goes back to the setup.
+
+You can also start the demo mode from the source code:
 
 ```sh
 git clone https://github.com/dlhck/fax.git

@@ -41,6 +41,10 @@ pub enum Request {
     Status(SharedString),
     /// Restart when no session blocks it.
     Restart,
+    /// Show demo mail in place of the setup screen. See `demo_mail`.
+    Demo,
+    /// Go back from the demo mail to the setup screen.
+    EndDemo,
 }
 
 impl EventEmitter<Request> for Fax {}
@@ -59,9 +63,11 @@ struct Session {
 pub struct Accounts {
     sessions: Vec<Session>,
     /// The session with the updates. It stays when the user removes its account.
-    updates: Entity<Fax>,
+    pub(super) updates: Entity<Fax>,
     /// The requests of `updates` after its account went.
     _updates_requests: Option<Subscription>,
+    /// The demo mail, while it shows. It is not an account. See `demo_mail`.
+    pub(super) demo: Option<super::demo_mail::Demo>,
     _subscriptions: [Subscription; 2],
 }
 
@@ -103,6 +109,7 @@ impl Accounts {
             ],
             updates,
             _updates_requests: None,
+            demo: None,
         };
         for fax in faxes {
             this.add(fax, window, cx);
@@ -131,7 +138,7 @@ impl Accounts {
         self.sessions.iter().map(|session| &session.fax)
     }
 
-    /// The session that shows.
+    /// The session of the account that shows, also while the demo mail is over it.
     pub fn active(&self, cx: &App) -> Entity<Fax> {
         self.session(cx.global::<Directory>().active, cx)
             .unwrap_or_else(|| self.sessions[0].fax.clone())
@@ -230,11 +237,13 @@ impl Accounts {
                 cx.notify();
             }
             Request::Status(text) => {
-                let active = self.active(cx);
-                if active != *from {
-                    active.update(cx, |fax, cx| fax.set_status(text, cx));
+                let shown = self.shown(cx);
+                if shown != *from {
+                    shown.update(cx, |fax, cx| fax.set_status(text, cx));
                 }
             }
+            Request::Demo => self.start_demo(window, cx),
+            Request::EndDemo => self.end_demo(window, cx),
             Request::Restart => {
                 let blocked = self.faxes().find_map(|fax| {
                     let fax = fax.read(cx);
@@ -258,6 +267,7 @@ impl Accounts {
         let Some(fax) = self.session(account, cx) else {
             return;
         };
+        self.end_demo(window, cx);
         self.show(account, window, cx);
         fax.update(cx, |fax, cx| fax.open_notified(id, window, cx));
     }
@@ -265,7 +275,7 @@ impl Accounts {
 
 impl Render for Accounts {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div().size_full().child(self.active(cx))
+        div().size_full().child(self.shown(cx))
     }
 }
 
@@ -276,7 +286,7 @@ impl Fax {
     }
 
     /// The session comes to the front.
-    fn front(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn front(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.load_signatures(cx);
         match &self.compose {
             Some(compose) => {
@@ -290,7 +300,7 @@ impl Fax {
 
     /// Another session shows. The native web views draw above it, so they hide. The next
     /// render of this session shows them again.
-    fn back(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn back(&mut self, cx: &mut Context<Self>) {
         self.switcher = None;
         if let Some(still) = &self.still {
             still.update(cx, |still, cx| still.hide(cx));
@@ -384,7 +394,7 @@ impl Fax {
     /// The accounts of the switcher. Without a list, as in most scenes, only this one.
     fn accounts(&self, cx: &App) -> Vec<Entry> {
         match cx.try_global::<Directory>() {
-            Some(directory) if !directory.entries.is_empty() => directory.entries.clone(),
+            Some(directory) if !directory.entries.is_empty() && !self.is_demo_mail() => directory.entries.clone(),
             _ => vec![Entry {
                 live: Live {
                     name: self.me_name.clone(),
