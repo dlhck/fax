@@ -504,6 +504,10 @@ impl Fax {
             }),
             cx.observe_window_activation(window, |this, window, cx| {
                 this.window_activated(window.is_window_active(), cx);
+                // The user comes back from Google Cloud.
+                if window.is_window_active() && this.setup.gmail_off && this.run.is_none() {
+                    this.sync(cx);
+                }
             }),
             cx.observe_self(|this, cx| {
                 this.report(cx);
@@ -661,6 +665,7 @@ impl Fax {
     fn connect(&mut self, config: Config, refresh_token: String, cx: &mut Context<Self>) {
         let gmail = Arc::new(Gmail::new(Auth::new(config, refresh_token)));
         self.gmail = Some(gmail.clone());
+        self.setup.connected();
         self.cache = TriageStore::load(self.account);
         self.smart.store = crate::smart::SmartStore::load(self.account);
         self.smart.log = crate::smart_log::Log::load(self.account);
@@ -1443,6 +1448,7 @@ impl Fax {
             return self.resume(id, wait, cx);
         }
         let text = error.to_string();
+        self.setup.gmail_off = text == net::GMAIL_OFF;
         self.finish(Some(&text), cx);
         if let Some(end) = session_end(&text) {
             self.end_session(end, cx);
@@ -1461,6 +1467,7 @@ impl Fax {
         self.sync_ended(error.is_none());
         run.report(if error.is_some() { "failed" } else { "done" });
         if error.is_none() {
+            self.setup.gmail_off = false;
             if !run.fill {
                 if run.page.is_none() {
                     self.history_done(&run.history.known);
@@ -3407,6 +3414,18 @@ impl Fax {
                 }))
                 .child(self.render_setup(problem, p, cx).child(status));
         }
+        if self.setup.own_client {
+            return div()
+                .flex()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .window_control_area(WindowControlArea::Drag)
+                .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                    this.import_paths(paths.paths().to_vec(), window, cx)
+                }))
+                .child(self.render_setup_finish(p, cx).child(status));
+        }
         let column = div()
             .flex()
             .flex_col()
@@ -3962,6 +3981,9 @@ impl Fax {
         };
         if rows.is_empty() && self.shows_inbox_zero() {
             return column.child(inbox_zero::render(p));
+        }
+        if rows.is_empty() && loading == 0 && self.setup.gmail_off {
+            return column.child(self.render_gmail_off(p, cx));
         }
         if rows.is_empty() && loading == 0 {
             let (icon_name, text) = self.empty_text();

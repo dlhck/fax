@@ -59,6 +59,37 @@ their source is on crates.io unchanged. No crate is under GPL or LGPL.
 | --- | --- | --- | --- |
 | Geist Mono font, Regular | `assets/fonts`, compiled into the binary | SIL Open Font License 1.1 (`assets/fonts/GeistMono-OFL.txt`) | Yes. The font must not be sold alone. |
 | Lucide icons | `gpui-kit-assets`, compiled into the binary | ISC. Icons derived from Feather: MIT | Yes |
+| Logos of Claude, Codex and Antigravity, from Lobe Icons 1.107.0 | `assets/agents`, compiled into the binary | MIT (`assets/agents/LICENSE`) | Yes. The logos are trademarks of Anthropic, OpenAI and Google. |
+
+## Lobe Icons
+
+Fax shows the logos only to name the agents that can read its setup prompt. The
+owners of the logos do not sponsor or endorse Fax. The files have a fixed size, and
+the file of Codex has no white background.
+
+```
+MIT License
+
+Copyright (c) 2023 LobeHub
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
 
 ## Lucide
 

@@ -25,6 +25,38 @@ impl Act for FocusId {
     }
 }
 
+/// Show the sign-in after the import of a client file of Google Cloud.
+struct OwnClient;
+
+impl Act for OwnClient {
+    fn play(&self, fax: &mut Fax, _: &mut Window, cx: &mut Context<Fax>) {
+        fax.gmail = None;
+        fax.status = "".into();
+        fax.config = Ok(crate::config::Config {
+            google_client_id: "123456789012-demo.apps.example.com".into(),
+            google_client_secret: "scene".into(),
+            client_from: crate::config::KeySource::Keychain,
+            typesafe_api_key: None,
+            jev_key_from: None,
+        });
+        fax.setup.own_client = true;
+        cx.notify();
+    }
+}
+
+/// The first sync failed because the Gmail API is off, and there is no Jev key.
+struct GmailOff;
+
+impl Act for GmailOff {
+    fn play(&self, fax: &mut Fax, _: &mut Window, cx: &mut Context<Fax>) {
+        fax.setup.demo_key = None;
+        fax.setup.gmail_off = true;
+        fax.listed.clear();
+        fax.set_threads(Vec::new(), cx);
+        fax.set_status(crate::net::GMAIL_OFF, cx);
+    }
+}
+
 /// Import a client file of Google Cloud with this text.
 struct GoogleFile(&'static str);
 
@@ -58,7 +90,7 @@ impl Act for SetupFile {
 pub const SCENES: &[Scene] = &[
     Scene {
         name: "setup",
-        about: "The setup screen without a Google client: the steps with their links, the file button and the empty fields",
+        about: "The setup screen without a Google client: the card with the agent logos and the prompt, the new client, the file button and the way to the fields",
         steps: &[Do(&Setup)],
     },
     Scene {
@@ -73,6 +105,16 @@ pub const SCENES: &[Scene] = &[
             Press("tab"),
             Type("demo-secret"),
         ],
+    },
+    Scene {
+        name: "setup-finish",
+        about: "The sign-in after the import of a client file: the links to the two APIs and Continue with Google",
+        steps: &[Do(&OwnClient)],
+    },
+    Scene {
+        name: "setup-gmail-off",
+        about: "The inbox after a first sync without the Gmail API and without a Jev key: the link that turns it on",
+        steps: &[Do(&GmailOff)],
     },
     Scene {
         name: "jev-off",

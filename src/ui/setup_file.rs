@@ -152,7 +152,7 @@ impl Fax {
             cx.notify();
             return true;
         }
-        let setup_screen = self.gmail.is_none() && self.config.is_err();
+        let setup_screen = self.gmail.is_none() && (self.config.is_err() || self.setup.own_client);
         let settings = self.settings.is_some();
         if !modifiers.platform || !(setup_screen || settings) {
             return false;
@@ -251,6 +251,7 @@ impl Fax {
         let Some(path) = paths.first() else {
             return;
         };
+        self.setup.google_file = setup_file::is_google(path);
         let dialog = match setup_file::read(path) {
             Ok(file) => Dialog::Confirm(file),
             Err(error) => Dialog::Error(error),
@@ -332,6 +333,9 @@ impl Fax {
         self.close_setup_file(window, cx);
         if self.config.is_ok() {
             self.setup.close_form();
+        }
+        if file.client.is_some() && self.gmail.is_none() {
+            self.setup.own_client = self.setup.google_file && self.config.is_ok();
         }
         self.set_status("File imported", cx);
         if jev_added && self.gmail.is_some() {

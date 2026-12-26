@@ -14,6 +14,9 @@ const BUILT_IN: (Option<&str>, Option<&str>) = (
     option_env!("FAX_GOOGLE_CLIENT_SECRET"),
 );
 
+/// The error of `load` without a Google client.
+pub const NO_CLIENT: &str = "No Google OAuth client";
+
 /// The Google OAuth client and the Jev key.
 #[derive(Clone)]
 pub struct Config {
@@ -191,7 +194,7 @@ fn resolve(
         match sources.into_iter().find(|(id, ..)| id.is_some()) {
             Some((Some(id), Some(secret), from, _)) => (id, secret, from),
             Some((.., problem)) => return Err(problem.into()),
-            None => return Err("No Google OAuth client".into()),
+            None => return Err(NO_CLIENT.into()),
         };
     let (typesafe_api_key, jev_key_from) =
         match (set(env("TYPESAFE_API_KEY")), set(file.typesafe_api_key)) {
