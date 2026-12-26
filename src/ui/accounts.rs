@@ -73,19 +73,19 @@ pub struct Accounts {
 
 impl Accounts {
     /// Start a session for each account of the list.
-    pub fn new(config: Result<Config, String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut directory = Directory::load();
-        let token = |account| config.as_ref().ok().and_then(|_| oauth::stored_refresh_token(account));
+        let token = |account| config::load(account).ok().and_then(|_| oauth::stored_refresh_token(account));
         // A version of Fax with one account had no list.
         if directory.entries.is_empty() && token(Account::FIRST).is_some() {
             directory.put(Account::FIRST, "");
         }
-        Self::with(directory, config.clone(), token, window, cx)
+        Self::with(directory, config::load, token, window, cx)
     }
 
     fn with(
         directory: Directory,
-        config: Result<Config, String>,
+        config: impl Fn(Account) -> Result<Config, String>,
         token: impl Fn(Account) -> Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -98,7 +98,7 @@ impl Accounts {
         cx.set_global(directory);
         let faxes: Vec<Entity<Fax>> = accounts
             .into_iter()
-            .map(|account| cx.new(|cx| Fax::open(account, config.clone(), token(account), window, cx)))
+            .map(|account| cx.new(|cx| Fax::open(account, config(account), token(account), window, cx)))
             .collect();
         let updates = faxes[0].clone();
         let mut this = Self {
@@ -162,7 +162,11 @@ impl Accounts {
         old.update(cx, |fax, cx| fax.back(cx));
         cx.global_mut::<Directory>().show(account);
         // The user went away from the sign-in of a new account.
-        if cx.global::<Directory>().get(old.read(cx).account).is_none() {
+        let account = old.read(cx).account;
+        if cx.global::<Directory>().get(account).is_none() {
+            if let Err(error) = config::remove_own_client(account) {
+                eprintln!("fax: client of a new account not deleted: {error}");
+            }
             self.drop_session(&old, cx);
         }
         new.update(cx, |fax, cx| fax.front(window, cx));
@@ -193,8 +197,15 @@ impl Accounts {
             Request::Show(account) => self.show(account, window, cx),
             Request::Add => {
                 let account = cx.global::<Directory>().free();
-                let config = from.read(cx).config.clone();
+                // An account that the user did not finish to add can have left a client.
+                if let Err(error) = config::remove_own_client(account) {
+                    eprintln!("fax: old client of a new account not deleted: {error}");
+                }
+                let config = config::load(account);
                 let fax = cx.new(|cx| Fax::open(account, config, None, window, cx));
+                if fax.read(cx).config.is_err() {
+                    fax.update(cx, |fax, cx| fax.open_setup(window, cx));
+                }
                 self.add(fax, window, cx);
                 self.show(account, window, cx);
             }
@@ -215,10 +226,9 @@ impl Accounts {
                 }
             }
             Request::Config => {
-                let config = config::load();
                 for fax in others {
                     fax.update(cx, |fax, cx| {
-                        fax.config = config.clone();
+                        fax.config = config::load(fax.account);
                         if fax.gmail.is_some() && fax.jev_key().is_some() {
                             fax.triage_unsorted(cx);
                         }
@@ -229,6 +239,10 @@ impl Accounts {
             Request::Client => {
                 let account = from.read(cx).account;
                 for fax in others {
+                    // An account with its own client stays.
+                    if fax.read(cx).has_own_client() {
+                        continue;
+                    }
                     fax.update(cx, |fax, cx| fax.sign_out(cx));
                     self.remove(&fax, cx);
                 }
@@ -362,6 +376,7 @@ impl Fax {
             // Signed out, the files have them. `waiting_everywhere` reads the files.
             waiting: if signed_in { self.waiting() } else { (0, 0) },
             asks: self.scheduled.schedule.asked().is_some(),
+            own_client: self.has_own_client(),
         };
         let known = self.me.is_empty() || entry.address == self.me;
         if entry.live == live && known {
@@ -372,9 +387,41 @@ impl Fax {
         directory.put(self.account, &self.me);
     }
 
-    /// What a change of the Google client drops: it signs out each account.
+    /// The Google client of the session is of its account only.
+    pub(super) fn has_own_client(&self) -> bool {
+        self.config.as_ref().is_ok_and(|config| config.own)
+    }
+
+    /// The account that the Google client `id` is for: this one when it has its own client
+    /// or when another account uses the client of the app. Else `None`, the app. A new
+    /// secret of the client that the account has goes to the place of the old one.
+    pub(super) fn client_target(&self, id: &str, cx: &App) -> Option<Account> {
+        if self.config.as_ref().is_ok_and(|config| !config.own && config.google_client_id == id) {
+            return None;
+        }
+        let shared = || {
+            let directory = cx.try_global::<Directory>();
+            directory.is_some_and(|directory| directory.others(self.account).any(|entry| !entry.live.own_client))
+        };
+        (self.has_own_client() || shared()).then_some(self.account)
+    }
+
+    /// Save the Google client for its target and load the configuration again.
+    pub(super) fn store_client(&mut self, id: &str, secret: &str, cx: &App) -> anyhow::Result<()> {
+        let target = self.client_target(id, cx);
+        config::save_client(target, id, secret)?;
+        if target.is_none() {
+            // A client of the account without its secret must not hide the new one.
+            config::remove_own_client(self.account)?;
+        }
+        self.config = config::load(self.account);
+        Ok(())
+    }
+
+    /// What the removal of the Google client drops: it signs out each account that uses it.
     pub(super) fn waiting_everywhere(&self, cx: &App) -> (usize, usize) {
         let others = cx.try_global::<Directory>().into_iter().flat_map(|directory| directory.others(self.account));
+        let others = others.filter(|entry| !self.has_own_client() && !entry.live.own_client);
         others.fold(self.waiting(), |sum, entry| {
             let more = if entry.live.signed_in { entry.live.waiting } else { super::offline::in_files(entry.account) };
             (sum.0 + more.0, sum.1 + more.1)
@@ -701,7 +748,7 @@ mod tests {
             theme::load_fonts(cx);
             theme::apply(Default::default(), WindowAppearance::Dark, cx);
             gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| {
-                cx.new(|cx| Accounts::with(Directory::with(entries), Err("Test".into()), |_| None, window, cx))
+                cx.new(|cx| Accounts::with(Directory::with(entries), |_| Err("Test".into()), |_| None, window, cx))
             })
         });
         let (window, accounts) = opened(cx, opening);
@@ -868,6 +915,77 @@ mod tests {
         cx.update(|cx| second.update(cx, |_, cx| cx.emit(Request::Client)));
         draw(cx, window);
         assert_eq!(listed_accounts(cx), [TWO]);
+        assert_eq!(active(cx, &accounts), TWO);
+    }
+
+    fn config(id: &str, own: bool) -> crate::config::Config {
+        crate::config::Config {
+            google_client_id: id.into(),
+            own,
+            ..crate::ui::test_support::config()
+        }
+    }
+
+    #[gpui_kit::test]
+    fn an_account_with_its_own_client_stays_when_the_client_of_the_app_goes(cx: &mut TestAppContext) {
+        let (window, accounts) = start(cx, 3);
+        let (first, second) = (session(cx, &accounts, ONE), session(cx, &accounts, TWO));
+        cx.update(|cx| {
+            second.update(cx, |fax, cx| {
+                fax.config = Ok(config("own", true));
+                cx.notify();
+            })
+        });
+        draw(cx, window);
+        cx.update(|cx| first.update(cx, |_, cx| cx.emit(Request::Client)));
+        draw(cx, window);
+        assert_eq!(listed_accounts(cx), [ONE, TWO]);
+        assert_eq!(active(cx, &accounts), ONE);
+        cx.update(|cx| assert!(second.read(cx).gmail.is_some()));
+    }
+
+    #[gpui_kit::test]
+    fn a_new_client_is_for_one_account_while_another_uses_the_client_of_the_app(cx: &mut TestAppContext) {
+        let (window, accounts) = start(cx, 2);
+        let (first, second) = (session(cx, &accounts, ONE), session(cx, &accounts, TWO));
+        let set = |cx: &mut TestAppContext, fax: &Entity<Fax>, own| {
+            cx.update(|cx| {
+                fax.update(cx, |fax, cx| {
+                    fax.config = Ok(config("old", own));
+                    cx.notify();
+                })
+            });
+            draw(cx, window);
+        };
+        let target = |cx: &mut TestAppContext, fax: &Entity<Fax>, id: &str| cx.update(|cx| fax.read(cx).client_target(id, cx));
+        set(cx, &first, false);
+        set(cx, &second, false);
+        assert_eq!(target(cx, &first, "new"), Some(ONE));
+        assert_eq!(target(cx, &second, "new"), Some(TWO));
+        // A new secret of the same client is for all accounts that use it.
+        assert_eq!(target(cx, &second, "old"), None);
+        set(cx, &second, true);
+        assert_eq!(target(cx, &second, "new"), Some(TWO));
+        assert_eq!(target(cx, &second, "old"), Some(TWO));
+        // No other account uses the client of the app.
+        assert_eq!(target(cx, &first, "new"), None);
+    }
+
+    #[gpui_kit::test]
+    fn the_setup_of_another_client_goes_back_to_the_sign_in(cx: &mut TestAppContext) {
+        let (window, accounts) = start(cx, 1);
+        let first = session(cx, &accounts, ONE);
+        cx.update(|cx| first.update(cx, |_, cx| cx.emit(Request::Add)));
+        draw(cx, window);
+        let new = session(cx, &accounts, TWO);
+        cx.update(|cx| new.update(cx, |fax, _| fax.config = Ok(config("old", false))));
+        draw(cx, window);
+        cx.update_window(window, |_, window, cx| window.click("other-client", cx)).unwrap();
+        draw(cx, window);
+        cx.update(|cx| assert!(new.read(cx).setup.other_client));
+        press(cx, window, "escape");
+        draw(cx, window);
+        cx.update(|cx| assert!(!new.read(cx).setup.other_client));
         assert_eq!(active(cx, &accounts), TWO);
     }
 

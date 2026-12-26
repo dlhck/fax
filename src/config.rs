@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Result, bail};
 use serde::Deserialize;
 
+use crate::accounts::Account;
 use crate::theme::Scheme;
 use crate::update::{Channel, Version};
 
@@ -25,6 +26,8 @@ pub struct Config {
     /// Where the client secret comes from. Fax can remove only a client of
     /// `config.json`.
     pub client_from: KeySource,
+    /// The client is of this account only. The other accounts keep theirs.
+    pub own: bool,
     /// TypeSafe API key for Jev. Without it, threads stay unsorted.
     pub typesafe_api_key: Option<String>,
     /// Where `typesafe_api_key` comes from. `None` when there is no key.
@@ -104,11 +107,23 @@ pub fn path() -> PathBuf {
     dir().join("config.json")
 }
 
-/// Load the configuration. For the Google client, the environment variables come
-/// first, then `config.json` with the secret in the keychain, then the client of
-/// this build. The client id and the secret come from the same source. For the Jev
+/// The Google client of one account: the id in `client.json` in the folder of the
+/// account, and its secret in the keychain. Without it, the account uses the client of
+/// the app.
+#[derive(Default, Deserialize)]
+struct OwnClient {
+    google_client_id: Option<String>,
+}
+
+fn own_path(account: Account) -> PathBuf {
+    account.dir().join("client.json")
+}
+
+/// Load the configuration of `account`. For the Google client, the environment variables
+/// come first, then the client of the account, then `config.json` with the secret in the
+/// keychain, then the client of this build. The client id and the secret come from the same source. For the Jev
 /// key, the environment variable comes first, then `config.json`, then the keychain.
-pub fn load() -> Result<Config, String> {
+pub fn load(account: Account) -> Result<Config, String> {
     let env = |name: &str| std::env::var(name).ok();
     // A test build reads no file and no keychain of the user.
     let file = if cfg!(test) {
@@ -121,13 +136,23 @@ pub fn load() -> Result<Config, String> {
         }
         read(&path())
     };
+    let own = if cfg!(test) { None } else { own_client(&own_path(account), || own_keychain(account).ok()?.get()) };
     resolve(
         &env,
+        own,
         file,
         BUILT_IN,
         || client_keychain().ok()?.get(),
         || keychain().ok()?.get(),
     )
+}
+
+/// The client id of the file at `path` and its secret.
+fn own_client(path: &Path, secret: impl FnOnce() -> Option<String>) -> Option<(String, Option<String>)> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let file: OwnClient = serde_json::from_str(&text).ok()?;
+    let id = file.google_client_id.filter(|id| !id.trim().is_empty())?;
+    Some((id, secret()))
 }
 
 fn read(path: &Path) -> File {
@@ -153,6 +178,7 @@ fn migrate(path: &Path, keychain: &dyn Secret) -> Result<()> {
 
 fn resolve(
     env: &dyn Fn(&str) -> Option<String>,
+    own: Option<(String, Option<String>)>,
     file: File,
     built_in: (Option<&str>, Option<&str>),
     client_secret: impl FnOnce() -> Option<String>,
@@ -170,12 +196,21 @@ fn resolve(
         None if file_id.is_some() => (set(client_secret()), KeySource::Keychain),
         None => (None, KeySource::Keychain),
     };
+    let (own_id, own_secret) = own.unzip();
+    let from_env = set(env("FAX_GOOGLE_CLIENT_ID"));
+    let own = from_env.is_none() && own_id.is_some();
     let sources = [
         (
-            set(env("FAX_GOOGLE_CLIENT_ID")),
+            from_env,
             set(env("FAX_GOOGLE_CLIENT_SECRET")),
             KeySource::Env,
             "FAX_GOOGLE_CLIENT_ID is set, but FAX_GOOGLE_CLIENT_SECRET is not",
+        ),
+        (
+            own_id,
+            set(own_secret.flatten()),
+            KeySource::Keychain,
+            "This account has a client ID, but the keychain has no client secret for it",
         ),
         (
             file_id,
@@ -209,16 +244,21 @@ fn resolve(
         google_client_id,
         google_client_secret,
         client_from,
+        own,
         typesafe_api_key,
         jev_key_from,
     })
 }
 
-/// Save the Google client: the secret in the keychain, the id in `config.json` of
-/// the user. A test build writes no file and has no keychain.
-pub fn save_client(id: &str, secret: &str) -> Result<()> {
+/// Save the Google client: the secret in the keychain, the id in a file. With `own`, it is
+/// the client of that account only, else the client of the app in `config.json`. A test
+/// build writes no file and has no keychain.
+pub fn save_client(own: Option<Account>, id: &str, secret: &str) -> Result<()> {
     if cfg!(test) {
         bail!("A test build writes no configuration");
+    }
+    if let Some(account) = own {
+        return save_client_to(&own_path(account), &own_keychain(account)?, id, secret);
     }
     save_client_to(&path(), &client_keychain()?, id, secret)
 }
@@ -236,6 +276,16 @@ fn save_client_to(path: &Path, keychain: &dyn Secret, id: &str, secret: &str) ->
         return Err(error);
     }
     Ok(())
+}
+
+/// Remove the Google client of `account` only, if it has one. A test build has none.
+pub fn remove_own_client(account: Account) -> Result<()> {
+    let path = own_path(account);
+    if cfg!(test) || !path.exists() {
+        return Ok(());
+    }
+    own_keychain(account)?.delete()?;
+    Ok(std::fs::remove_file(path)?)
 }
 
 /// Remove the Google client of `config.json` and its secret in the keychain. A
@@ -466,6 +516,16 @@ fn keychain() -> Result<keyring::Entry> {
     Ok(keyring::Entry::new("fax", "typesafe-api-key")?)
 }
 
+/// The keychain entry of the secret of the Google client of `account` only.
+fn own_keychain(account: Account) -> Result<keyring::Entry> {
+    if cfg!(test) {
+        bail!("A test build has no keychain");
+    }
+    // The first account has no number in its names, and `google-client-secret` is the
+    // secret of the app.
+    Ok(keyring::Entry::new("fax", &account.keychain_name("google-account-client-secret"))?)
+}
+
 /// The keychain entry of the Google client secret. A test build has none.
 fn client_keychain() -> Result<keyring::Entry> {
     if cfg!(test) {
@@ -533,17 +593,17 @@ mod tests {
 
     #[test]
     fn without_a_client_the_app_needs_setup() {
-        let config = resolve(&env(&[]), File::default(), NONE, || None, || None);
+        let config = resolve(&env(&[]), None, File::default(), NONE, || None, || None);
         assert_eq!(config.err().unwrap(), "No Google OAuth client");
     }
 
     #[test]
     fn the_built_in_client_is_the_last_choice() {
-        let config = resolve(&env(&[]), File::default(), BUILT, || None, || None);
+        let config = resolve(&env(&[]), None, File::default(), BUILT, || None, || None);
         assert_eq!(client(&config), pair("built-id", "built-secret"));
 
         let in_file = file(Some("file-id"), Some("file-secret"), None);
-        let config = resolve(&env(&[]), in_file, BUILT, || None, || None);
+        let config = resolve(&env(&[]), None, in_file, BUILT, || None, || None);
         assert_eq!(client(&config), pair("file-id", "file-secret"));
 
         let variables = env(&[
@@ -551,14 +611,50 @@ mod tests {
             ("FAX_GOOGLE_CLIENT_SECRET", "env-secret"),
         ]);
         let in_file = file(Some("file-id"), Some("file-secret"), None);
-        let config = resolve(&variables, in_file, BUILT, || None, || None);
+        let config = resolve(&variables, None, in_file, BUILT, || None, || None);
         assert_eq!(client(&config), pair("env-id", "env-secret"));
+    }
+
+    #[test]
+    fn the_client_of_the_account_comes_before_the_client_of_the_app() {
+        let own = || Some(("own-id".to_string(), Some("own-secret".to_string())));
+        let in_file = || file(Some("file-id"), Some("file-secret"), Some("key"));
+        let config = resolve(&env(&[]), own(), in_file(), BUILT, || None, || None);
+        assert_eq!(client(&config), pair("own-id", "own-secret"));
+        let config = config.unwrap();
+        assert!(config.own && config.client_from == KeySource::Keychain);
+        // The Jev key is of the app.
+        assert_eq!(config.typesafe_api_key.as_deref(), Some("key"));
+
+        let config = resolve(&env(&[]), None, in_file(), BUILT, || None, || None);
+        assert!(!config.unwrap().own);
+
+        let variables = env(&[("FAX_GOOGLE_CLIENT_ID", "env-id"), ("FAX_GOOGLE_CLIENT_SECRET", "env-secret")]);
+        let config = resolve(&variables, own(), in_file(), BUILT, || None, || None);
+        assert_eq!(client(&config), pair("env-id", "env-secret"));
+        assert!(!config.unwrap().own);
+
+        // A client without its secret never takes the secret of another client.
+        let half = Some(("own-id".to_string(), None));
+        let config = resolve(&env(&[]), half, in_file(), BUILT, || None, || None);
+        assert!(config.err().unwrap().contains("This account has a client ID"));
+    }
+
+    #[test]
+    fn the_client_of_an_account_is_saved_in_its_own_file() {
+        let dir = std::env::temp_dir().join(format!("fax-own-client-{}", rand::random::<u64>()));
+        let path = dir.join("accounts/2/client.json");
+        assert!(own_client(&path, || panic!("no keychain read")).is_none());
+        write_client(&path, "own-id").unwrap();
+        let own = own_client(&path, || Some("own-secret".into()));
+        assert_eq!(own, Some(("own-id".into(), Some("own-secret".into()))));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn the_id_and_the_secret_come_from_one_source() {
         let variables = env(&[("FAX_GOOGLE_CLIENT_ID", "env-id")]);
-        let config = resolve(&variables, File::default(), BUILT, || None, || None);
+        let config = resolve(&variables, None, File::default(), BUILT, || None, || None);
         assert!(
             config
                 .err()
@@ -567,11 +663,11 @@ mod tests {
         );
 
         let in_file = file(Some("file-id"), None, None);
-        let config = resolve(&env(&[]), in_file, BUILT, || None, || None);
+        let config = resolve(&env(&[]), None, in_file, BUILT, || None, || None);
         assert!(config.err().unwrap().contains("no client secret"));
 
         let half = (Some("built-id"), None);
-        let config = resolve(&env(&[]), File::default(), half, || None, || None);
+        let config = resolve(&env(&[]), None, File::default(), half, || None, || None);
         assert!(config.is_err());
     }
 
@@ -584,6 +680,7 @@ mod tests {
         ]);
         let config = resolve(
             &variables,
+            None,
             file(Some(""), Some(""), Some("")),
             BUILT,
             || None,
@@ -597,21 +694,21 @@ mod tests {
     fn the_jev_key_comes_from_env_then_file_then_keychain() {
         let both = || file(Some("id"), Some("secret"), Some("file-key"));
         let variables = env(&[("TYPESAFE_API_KEY", "env-key")]);
-        let config = resolve(&variables, both(), NONE, || None, || panic!("no keychain read")).unwrap();
+        let config = resolve(&variables, None, both(), NONE, || None, || panic!("no keychain read")).unwrap();
         assert_eq!(config.typesafe_api_key.as_deref(), Some("env-key"));
         assert_eq!(config.jev_key_from, Some(KeySource::Env));
 
-        let config = resolve(&env(&[]), both(), NONE, || None, || panic!("no keychain read")).unwrap();
+        let config = resolve(&env(&[]), None, both(), NONE, || None, || panic!("no keychain read")).unwrap();
         assert_eq!(config.typesafe_api_key.as_deref(), Some("file-key"));
         assert_eq!(config.jev_key_from, Some(KeySource::File));
 
         let no_key = file(Some("id"), Some("secret"), None);
-        let config = resolve(&env(&[]), no_key, NONE, || None, || Some("stored-key".into())).unwrap();
+        let config = resolve(&env(&[]), None, no_key, NONE, || None, || Some("stored-key".into())).unwrap();
         assert_eq!(config.typesafe_api_key.as_deref(), Some("stored-key"));
         assert_eq!(config.jev_key_from, Some(KeySource::Keychain));
 
         let no_key = file(Some("id"), Some("secret"), None);
-        let config = resolve(&env(&[]), no_key, NONE, || None, || None).unwrap();
+        let config = resolve(&env(&[]), None, no_key, NONE, || None, || None).unwrap();
         assert_eq!(config.typesafe_api_key, None);
         assert_eq!(config.jev_key_from, None);
     }
@@ -622,7 +719,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.json");
         std::fs::write(&path, r#"{ "typesafe_api_key": "file-key" }"#).unwrap();
-        let config = resolve(&env(&[]), read(&path), BUILT, || None, || None).unwrap();
+        let config = resolve(&env(&[]), None, read(&path), BUILT, || None, || None).unwrap();
         assert_eq!(config.typesafe_api_key.as_deref(), Some("file-key"));
         assert_eq!(config.google_client_id, "built-id");
         std::fs::remove_dir_all(dir).unwrap();
@@ -670,7 +767,7 @@ mod tests {
 
     /// The client that `load` gives for the file at `path` and this keychain.
     fn loaded(path: &Path, keychain: &Fake) -> Result<Config, String> {
-        resolve(&env(&[]), read(path), NONE, || keychain.get(), || None)
+        resolve(&env(&[]), None, read(path), NONE, || keychain.get(), || None)
     }
 
     const OLD: &str = r#"{ "google_client_id": "file-id", "google_client_secret": "file-secret",
@@ -829,13 +926,13 @@ mod tests {
 
     #[test]
     fn the_source_of_the_client_is_known() {
-        let config = resolve(&env(&[]), File::default(), BUILT, || None, || None).unwrap();
+        let config = resolve(&env(&[]), None, File::default(), BUILT, || None, || None).unwrap();
         assert_eq!(config.client_from, KeySource::Build);
         let variables = env(&[
             ("FAX_GOOGLE_CLIENT_ID", "env-id"),
             ("FAX_GOOGLE_CLIENT_SECRET", "env-secret"),
         ]);
-        let config = resolve(&variables, File::default(), NONE, || None, || None).unwrap();
+        let config = resolve(&variables, None, File::default(), NONE, || None, || None).unwrap();
         assert_eq!(config.client_from, KeySource::Env);
     }
 
@@ -954,7 +1051,7 @@ mod tests {
         assert_eq!(undo_send_seconds(), 10);
         assert!(save_scheme(Scheme::Paper).is_err());
         assert_eq!(scheme(), Scheme::Graphite);
-        assert!(save_client("id", "secret").is_err());
+        assert!(save_client(None, "id", "secret").is_err());
         assert!(remove_client().is_err());
         assert!(keychain().is_err());
         assert!(client_keychain().is_err());

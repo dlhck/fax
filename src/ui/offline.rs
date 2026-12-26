@@ -317,16 +317,16 @@ impl Fax {
         waiting_line(self.waiting())
     }
 
-    /// What a change of the Google client would drop.
+    /// What the removal of the Google client would drop.
     pub(super) fn waiting_line_everywhere(&self, cx: &App) -> Option<String> {
         waiting_line(self.waiting_everywhere(cx))
     }
 
     /// The warning in the dialog of the import, while the second import can come. `None`
     /// when no warning shows.
-    pub(super) fn drop_warning(&self, cx: &App) -> Option<String> {
+    pub(super) fn drop_warning(&self) -> Option<String> {
         self.offline.warned?;
-        Some(format!("{}. Import again to drop them.", self.waiting_line_everywhere(cx)?))
+        Some(format!("{}. Import again to drop them.", self.waiting_line()?))
     }
 
     /// Give the threads the changes of the queue. A thread that a queued change took out
@@ -410,7 +410,7 @@ impl Fax {
     /// or messages wait, the first import only says so, in the status line and in the
     /// dialog. True when the import can go on.
     pub(super) fn confirm_drop(&mut self, cx: &mut Context<Self>) -> bool {
-        let (changes_count, messages_count) = self.waiting_everywhere(cx);
+        let (changes_count, messages_count) = self.waiting();
         let count = changes_count + messages_count;
         if count == 0 || self.offline.warned == Some(count) {
             self.offline.warned = None;
@@ -1074,11 +1074,11 @@ mod tests {
             import_other(fax, window, cx);
         });
         press(cx, window, "enter");
-        with(cx, window, &fax, |fax, _, cx| {
+        with(cx, window, &fax, |fax, _, _| {
             assert_eq!(fax.status, "1 change not in Gmail yet. Import again to drop them");
             assert_eq!(fax.offline.warned, Some(1));
             assert!(fax.setup_file_is_open(), "the dialog stays");
-            assert_eq!(fax.drop_warning(cx).as_deref(), Some("1 change not in Gmail yet. Import again to drop them."));
+            assert_eq!(fax.drop_warning().as_deref(), Some("1 change not in Gmail yet. Import again to drop them."));
             assert_eq!(queued(fax).len(), 1);
         });
         // The second import goes on. A test build writes no configuration, so it stops

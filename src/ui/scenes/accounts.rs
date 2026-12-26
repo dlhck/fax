@@ -40,6 +40,7 @@ impl Act for SignIn {
             google_client_id: "scene".into(),
             google_client_secret: "scene".into(),
             client_from: crate::config::KeySource::Keychain,
+            own: false,
             typesafe_api_key: None,
             jev_key_from: None,
         });
@@ -53,6 +54,34 @@ struct Switcher;
 impl Act for Switcher {
     fn play(&self, fax: &mut Fax, window: &mut Window, cx: &mut Context<Fax>) {
         fax.open_switcher(window, cx);
+    }
+}
+
+/// The Google client of the account that shows: its own, or the one of the app.
+struct Client {
+    own: bool,
+}
+
+impl Act for Client {
+    fn play(&self, fax: &mut Fax, _: &mut Window, cx: &mut Context<Fax>) {
+        fax.config = Ok(crate::config::Config {
+            google_client_id: "123456789012-demo.apps.example.com".into(),
+            google_client_secret: "scene".into(),
+            client_from: crate::config::KeySource::Keychain,
+            own: self.own,
+            typesafe_api_key: None,
+            jev_key_from: None,
+        });
+        cx.notify();
+    }
+}
+
+/// Click "Use another Google client…" on the sign-in.
+struct OtherClient;
+
+impl Act for OtherClient {
+    fn play(&self, fax: &mut Fax, window: &mut Window, cx: &mut Context<Fax>) {
+        fax.open_other_client(window, cx);
     }
 }
 
@@ -76,6 +105,26 @@ pub const SCENES: &[Scene] = &[
         name: "accounts-sign-in-again",
         about: "An account that Google signed out: sign in, go back or remove it",
         steps: &[Do(&Several), Do(&SignIn { new: false })],
+    },
+    Scene {
+        name: "accounts-client",
+        about: "The setup screen for a Google client that only the new account uses",
+        steps: &[Do(&Several), Do(&SignIn { new: true }), Do(&OtherClient)],
+    },
+    Scene {
+        name: "accounts-client-import",
+        about: "The import of a client for the account that shows: the other accounts stay signed in",
+        steps: &[Do(&Several), Do(&Client { own: false }), Press("cmd-,"), Press("cmd-o")],
+    },
+    Scene {
+        name: "accounts-client-remove",
+        about: "Remove the client of one account: the question says that the other accounts stay",
+        steps: &[Do(&Several), Do(&Client { own: true }), Press("cmd-,"), Do(&Ask(Question::RemoveClient))],
+    },
+    Scene {
+        name: "accounts-client-settings",
+        about: "The settings page scrolled to its end, with the Google client of one account",
+        steps: &[Do(&Several), Do(&Client { own: true }), Press("cmd-,"), Do(&super::settings::End)],
     },
     Scene {
         name: "accounts-remove",
