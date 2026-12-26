@@ -267,7 +267,8 @@ struct Run {
 }
 
 impl Run {
-    /// One line on stderr. It has counts, a label id and times only, never mail content.
+    /// One line on stderr. It has counts, a label id, times and the category of
+    /// an error only, never mail content.
     fn report(&self, outcome: &str) {
         eprintln!(
             "fax: sync view={} path={} page={} listed={} fetched={} {} total={:.2}s outcome={outcome}",
@@ -1450,7 +1451,7 @@ impl Fax {
         }
         let text = error.to_string();
         self.setup.gmail_off = text == net::GMAIL_OFF;
-        self.finish(Some(&text), cx);
+        self.finish(Some(&error), cx);
         if let Some(end) = session_end(&text) {
             self.end_session(end, cx);
         }
@@ -1458,7 +1459,7 @@ impl Fax {
     }
 
     /// End the sync that runs, with the error that ended it, if any.
-    fn finish(&mut self, error: Option<&str>, cx: &mut Context<Self>) {
+    fn finish(&mut self, error: Option<&anyhow::Error>, cx: &mut Context<Self>) {
         if error.is_none() && self.settle_history(cx) {
             return;
         }
@@ -1466,7 +1467,7 @@ impl Fax {
             return;
         };
         self.sync_ended(error.is_none());
-        run.report(if error.is_some() { "failed" } else { "done" });
+        run.report(&error.map_or("done".into(), |error| format!("failed reason={}", net::reason(error))));
         if error.is_none() {
             self.setup.gmail_off = false;
             if !run.fill {

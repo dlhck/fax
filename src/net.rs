@@ -174,6 +174,40 @@ pub fn not_reached(error: &anyhow::Error) -> bool {
     })
 }
 
+/// The category of an error for the log: `http-404-notFound`, `auth`, `network`, `parse`
+/// or `other`. It never has the text of the error, which can hold mail data.
+pub fn reason(error: &anyhow::Error) -> String {
+    let text = error.to_string();
+    if error.is::<Unauthorized>() || text == crate::oauth::NEW_PERMISSION || text == crate::oauth::REVOKED {
+        return "auth".into();
+    }
+    if text == GMAIL_OFF {
+        return "gmail-off".into();
+    }
+    // The start of `error_text`: the status, then the reason of Google.
+    if let Some(raw) = text.strip_prefix("HTTP ") {
+        let head = raw.split(':').next().unwrap_or_default();
+        let mut words = head.split(' ');
+        let status = words.next().unwrap_or_default();
+        if status.len() == 3 && status.bytes().all(|b| b.is_ascii_digit()) {
+            let word = |w: &&str| !w.is_empty() && w.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+            return match words.next().filter(word) {
+                Some(reason) => format!("http-{status}-{reason}"),
+                None => format!("http-{status}"),
+            };
+        }
+    }
+    if error.chain().any(|cause| {
+        cause.is::<serde_json::Error>() || matches!(cause.downcast_ref(), Some(ureq::Error::Json(_)))
+    }) {
+        return "parse".into();
+    }
+    if not_reached(error) || error.chain().any(|cause| cause.is::<ureq::Error>()) {
+        return "network".into();
+    }
+    "other".into()
+}
+
 /// Gmail refused the access token (HTTP 401), so it did nothing. The text is the
 /// error of the answer.
 #[derive(Debug)]
@@ -444,6 +478,28 @@ pub fn decode(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_reason_of_an_error_has_no_text_of_the_answer() {
+        let http = |status, body: &str| {
+            let text = super::error_text(&super::Reply { status, retry_after: None, body: body.into() });
+            super::reason(&anyhow::anyhow!(text))
+        };
+        let limit = r#"{"error":{"message":"a@example.com","errors":[{"reason":"rateLimitExceeded"}]}}"#;
+        assert_eq!(http(403, limit), "http-403-rateLimitExceeded");
+        assert_eq!(http(404, r#"{"error":{"message":"a@example.com"}}"#), "http-404");
+        assert_eq!(http(502, "<p>a@example.com</p>"), "http-502");
+        let gone = super::NotFound("HTTP 404 notFound: Requested entity was not found.".into());
+        assert_eq!(super::reason(&gone.into()), "http-404-notFound");
+        assert_eq!(super::reason(&super::Unauthorized("HTTP 401 authError: x".into()).into()), "auth");
+        assert_eq!(super::reason(&anyhow::anyhow!(crate::oauth::REVOKED)), "auth");
+        assert_eq!(super::reason(&anyhow::anyhow!(super::GMAIL_OFF)), "gmail-off");
+        assert_eq!(super::reason(&ureq::Error::HostNotFound.into()), "network");
+        assert_eq!(super::reason(&ureq::Error::TooManyRedirects.into()), "network");
+        let parse = serde_json::from_str::<u8>("a@example.com").unwrap_err();
+        assert_eq!(super::reason(&parse.into()), "parse");
+        assert_eq!(super::reason(&anyhow::anyhow!("a@example.com")), "other");
+    }
 
     #[test]
     fn an_http_error_is_a_sentence_with_the_text_before_it() {
