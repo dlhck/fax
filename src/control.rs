@@ -39,7 +39,7 @@ pub(crate) trait Control: Sized {
 
 impl Control for Stateful<Div> {
     fn control_on(self, pressed: Hsla, p: Palette) -> Self {
-        control_with(self, pressed, p.focus_ring(), p)
+        control_with(self, pressed, Vec::new(), p.focus_ring(), p)
     }
 
     fn key(self, name: impl Into<SharedString>, key: &'static str) -> Self {
@@ -65,10 +65,13 @@ impl Control for Stateful<Div> {
 fn control_with(
     control: Stateful<Div>,
     pressed: Hsla,
+    pressed_shadow: Vec<BoxShadow>,
     ring: Vec<BoxShadow>,
     p: Palette,
 ) -> Stateful<Div> {
-    let button = control.role(Role::Button).active(|style| style.bg(pressed));
+    let button = control
+        .role(Role::Button)
+        .active(|style| style.bg(pressed).shadow(pressed_shadow));
     if !p.tab_stops {
         return button;
     }
@@ -92,7 +95,8 @@ fn control_with(
         })
 }
 
-/// The look of a `button`.
+/// The look of a `button`. The filled looks and `Outline` are raised, and they go flat
+/// while the pointer is down.
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Look {
     /// The default action of a dialog.
@@ -115,11 +119,12 @@ pub(crate) fn button(
     let button = button_shape(id, label).cursor_pointer();
     let filled = |fill: Hsla, hover: Hsla, pressed: Hsla, text: Hsla, button: Stateful<Div>| {
         let button = button
+            .border_color(fill)
             .bg(fill)
             .text_color(text)
-            .shadow(p.control_shadow())
+            .shadow(p.raised_shadow(fill))
             .hover(|style| style.bg(hover));
-        control_with(button, pressed, p.outer_focus_ring(), p)
+        control_with(button, pressed, p.pressed_shadow(), p.outer_focus_ring(), p)
     };
     match look {
         Look::Primary => filled(
@@ -137,6 +142,7 @@ pub(crate) fn button(
             button,
         ),
         Look::Outline => field_look(button, p)
+            .shadow(p.outline_shadow())
             .text_color(p.text)
             .hover(|style| style.bg(p.selected))
             .control(p),
@@ -147,7 +153,8 @@ pub(crate) fn button(
     }
 }
 
-/// The size and the text of a `button`, without colors and without an action.
+/// The size and the text of a `button`, without colors and without an action. The edge
+/// is there in each look, so a button keeps its width when its look changes.
 pub(crate) fn button_shape(id: impl Into<ElementId>, label: impl IntoElement) -> Stateful<Div> {
     div()
         .id(id)
@@ -158,6 +165,8 @@ pub(crate) fn button_shape(id: impl Into<ElementId>, label: impl IntoElement) ->
         .h(theme::CONTROL_HEIGHT)
         .px(px(12.))
         .rounded(theme::RADIUS_8)
+        .border_1()
+        .border_color(transparent_black())
         .font_weight(theme::WEIGHT_MEDIUM)
         .child(label)
 }
