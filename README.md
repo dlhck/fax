@@ -64,7 +64,7 @@ You need macOS 13 or later, Rust stable and the Xcode Command Line Tools.
 2. Open the disk image and drag `Fax.app` to `Applications`.
 3. Open Fax. macOS asks once if you want to open an app from the internet. Click **Open**.
 
-Apple notarized each release after 0.10.0. macOS blocks 0.10.0 and older versions at the first start: open **System Settings › Privacy & Security** and click **Open Anyway** next to the message about Fax.
+Apple notarized each release after 0.10.1. macOS blocks 0.10.1 and older versions at the first start: open **System Settings › Privacy & Security** and click **Open Anyway** next to the message about Fax.
 
 After that, Fax [updates itself](docs/updates.md) when you click Install. It checks an Ed25519 signature first.
 
