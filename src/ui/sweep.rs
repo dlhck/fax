@@ -193,7 +193,7 @@ impl Fax {
                 None
             }
             View::Inbox | View::Label(_) | View::All | View::Search(_) => more.then(|| self.view.source()),
-            View::Action | View::Rest | View::Smart(_) | View::Scheduled => None,
+            View::Unified | View::Action | View::Rest | View::Smart(_) | View::Scheduled => None,
         }
     }
 

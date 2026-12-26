@@ -89,6 +89,7 @@ pub(crate) mod test_support;
 #[cfg(test)]
 mod tests;
 mod undo_send;
+mod unified;
 mod update;
 
 use actions::{Kind, Tip};
@@ -135,6 +136,8 @@ const SYSTEM_VIEWS: [(&str, &str, &str); 5] = [
 #[derive(Clone, PartialEq)]
 enum View {
     Inbox,
+    /// The inboxes of all accounts. See `unified`.
+    Unified,
     Action,
     Rest,
     Category(Category),
@@ -968,6 +971,9 @@ impl Fax {
 
     /// The list scrolled. The top row in view is the place of the user now.
     fn scrolled(&mut self, cx: &mut Context<Self>) {
+        if self.view == View::Unified {
+            return self.scrolled_unified(cx);
+        }
         let top = self.list.logical_scroll_top().item_ix;
         self.seen = self
             .rows()
@@ -1027,7 +1033,7 @@ impl Fax {
     fn load_more(&mut self, cx: &mut Context<Self>) {
         let pages = matches!(
             self.view,
-            View::Inbox | View::Label(_) | View::All | View::Search(_)
+            View::Inbox | View::Unified | View::Label(_) | View::All | View::Search(_)
         );
         if self.run.is_some() || !pages || self.seen + NEAR_END < self.listed.len() {
             return;
@@ -1717,7 +1723,14 @@ impl Fax {
     }
 
     fn set_view(&mut self, view: View, cx: &mut Context<Self>) {
+        let unified = view == View::Unified;
+        if unified != (self.view == View::Unified) {
+            self.reset_list();
+        }
         self.view = view;
+        if unified {
+            cx.emit(accounts::Request::Unify);
+        }
         self.settings = None;
         self.selection.clear();
         if self.view == View::Scheduled {
@@ -1736,6 +1749,7 @@ impl Fax {
     fn view_title(&self, view: &View) -> SharedString {
         match view {
             View::Inbox => "Inbox".into(),
+            View::Unified => "All inboxes".into(),
             View::Action => Group::Action.title().into(),
             View::Rest => Group::Rest.title().into(),
             View::Category(category) => category.name().into(),
@@ -1755,7 +1769,7 @@ impl Fax {
     /// The count after the title of the list. Each view but the inbox has one group
     /// and no header row, so its count is here.
     fn list_count(&self) -> Option<usize> {
-        if self.view == View::Inbox {
+        if matches!(self.view, View::Inbox | View::Unified) {
             return None;
         }
         Some(self.rows().len()).filter(|count| *count > 0)
@@ -1992,7 +2006,7 @@ impl Fax {
             }
         }
         let groups = match self.view {
-            View::Inbox => vec![
+            View::Inbox | View::Unified => vec![
                 (Group::Action, action),
                 (Group::Rest, rest),
                 (Group::Unsorted, unsorted),
@@ -2047,7 +2061,7 @@ impl Fax {
         if self.loaded != INBOX {
             return 0;
         }
-        if *view == View::Inbox {
+        if matches!(view, View::Inbox | View::Unified) {
             return self.listed.len();
         }
         if let View::Smart(id) = view {
@@ -2066,7 +2080,7 @@ impl Fax {
         self.threads
             .iter()
             .filter(|thread| match (view, self.triage.get(&thread.id)) {
-                (View::Label(_) | View::All | View::Search(_) | View::Inbox | View::Smart(_) | View::Scheduled, _) => {
+                (View::Label(_) | View::All | View::Search(_) | View::Inbox | View::Unified | View::Smart(_) | View::Scheduled, _) => {
                     false
                 }
                 (View::Action, Some(triage)) => triage.needs_action(),
@@ -2085,6 +2099,7 @@ impl Fax {
     }
 
     fn select(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.come_forward(cx);
         if self.selected.as_deref() == Some(id) {
             return;
         }
@@ -2329,6 +2344,9 @@ impl Fax {
 
     /// Move the selection up or down the visible list.
     fn step(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.view == View::Unified {
+            return self.step_unified(delta, window, cx);
+        }
         let rows = self.rows();
         let threads: Vec<(usize, &str)> = rows
             .iter()
@@ -2570,7 +2588,7 @@ impl Fax {
             return self.reveal_saved(cx);
         }
         if modifiers.platform && key == "r" {
-            return self.sync(cx);
+            return self.sync_shown(cx);
         }
         // The keys of the reply box open it first.
         if modifiers.platform && modifiers.shift && key == "a" && self.compose.is_none() && self.settings.is_none() {
@@ -2672,7 +2690,7 @@ impl Fax {
         if key == "enter" && !modifiers.shift && self.open_selected_draft(window, cx) {
             return cx.stop_propagation();
         }
-        if !modifiers.shift && self.reopen_key(key, window, cx) {
+        if !modifiers.shift && (self.unified_notice_key(key, window, cx) || self.reopen_key(key, window, cx)) {
             return cx.stop_propagation();
         }
         if !self.selection.is_empty() && self.selection_key(key, modifiers.shift, window, cx) {
@@ -3511,7 +3529,10 @@ impl Fax {
     ) -> Stateful<Div> {
         // The settings page covers the view.
         let active = self.view == view && self.settings.is_none();
-        let count = self.count(&view);
+        let count = match view {
+            View::Unified => self.unified_count(cx).unwrap_or(0),
+            _ => self.count(&view),
+        };
         let title = self.view_title(&view);
         let key = match &view {
             View::Label(id) => id.clone(),
@@ -3621,6 +3642,10 @@ impl Fax {
                     .px_2()
                     .pt_2()
                     .overflow_y_scroll()
+                    .when(self.has_unified(cx), |nav| {
+                        let icon = icon("layers", self.nav_icon_color(&View::Unified, p));
+                        nav.child(self.nav_item(View::Unified, icon.into_any_element(), p, cx))
+                    })
                     .child(self.nav_item(
                         View::Inbox,
                         icon("inbox", self.nav_icon_color(&View::Inbox, p)).into_any_element(),
@@ -3876,6 +3901,17 @@ impl Fax {
                             })
                             .child(sender),
                     )
+                    .children(self.unified_name(cx).map(|name| {
+                        hide_on_hover(
+                            div()
+                                .flex_none()
+                                .max_w(px(140.))
+                                .truncate()
+                                .text_size(theme::TEXT_MINI)
+                                .text_color(p.text_tertiary)
+                                .child(name),
+                        )
+                    }))
                     .when(thread.starred(), |line| {
                         line.child(hide_on_hover(
                             div().flex_none().child(icon("star-fill", p.yellow).size(px(12.))),
@@ -3921,7 +3957,8 @@ impl Fax {
                     ),
             )
             .child(hover_actions)
-            .child(checkbox)
+            // A selection acts on one account, so the unified list has none.
+            .when(self.view != View::Unified, |row| row.child(checkbox))
             // Lets UI tests find the row. It does nothing in release builds.
             .test_support()
             .into_any_element()
@@ -3929,7 +3966,7 @@ impl Fax {
 
     /// Tell the list which rows changed since the last frame, so that it keeps its place.
     fn show_rows(&mut self, rows: &[Row], loading: usize) {
-        let keys: Vec<RowKey> = rows
+        let keys = rows
             .iter()
             .map(|row| match row {
                 Row::Header(group, _) => RowKey::Header(*group),
@@ -3937,6 +3974,10 @@ impl Fax {
             })
             .chain((0..loading).map(RowKey::Loading))
             .collect();
+        self.show_keys(keys);
+    }
+
+    fn show_keys(&mut self, keys: Vec<RowKey>) {
         if keys == self.row_keys {
             return;
         }
@@ -3956,14 +3997,15 @@ impl Fax {
     /// The sync button. Its arrows turn while a sync runs.
     fn render_sync_button(&self, p: Palette, cx: &mut Context<Self>) -> Stateful<Div> {
         let button = icon_button("sync", "refresh-cw", p);
-        let button = if self.run.is_some() {
+        let runs = self.syncs(cx);
+        let button = if runs {
             icon_button_with("sync", spinner("sync-turn", "refresh-cw", p.text_tertiary), p)
         } else {
             button
         };
         with_tip(
-            button.on_click(cx.listener(|this, _, _, cx| this.sync(cx))),
-            if self.run.is_some() { "Syncing…" } else { "Sync" },
+            button.on_click(cx.listener(|this, _, _, cx| this.sync_shown(cx))),
+            if runs { "Syncing…" } else { "Sync" },
             "⌘R",
         )
     }
@@ -3997,6 +4039,9 @@ impl Fax {
             .children(self.render_smart_banner(p, cx));
         if self.view == View::Scheduled {
             return self.render_scheduled_list(column, p, cx);
+        }
+        if self.view == View::Unified {
+            return self.render_unified(column, p, cx);
         }
         // A row without data shows as a loading row. Before the list arrives, an empty
         // view shows loading rows too, and so does the end of the list while its next
@@ -4401,7 +4446,7 @@ impl Render for Fax {
                         None => panel.child(self.render_list(behind, cx)).child(self.render_detail(behind, cx)),
                     }),
             )
-            .children(self.render_notice(p, cx))
+            .children(self.render_shown_notice(p, cx))
             .children(self.render_discard_prompt(p, cx))
             .children(self.render_labels(p, cx))
             .children(self.render_palette(p, cx))

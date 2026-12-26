@@ -32,6 +32,7 @@ impl Fax {
     }
 
     pub(super) fn reopen(&mut self, reopen: Reopen, window: &mut Window, cx: &mut Context<Self>) {
+        self.come_forward(cx);
         match reopen {
             Reopen::Undo(id) | Reopen::Open(id) => self.undo_send(id, window, cx),
             Reopen::Drafts => {

@@ -17,7 +17,7 @@ impl Fax {
 
     /// The list shows the empty inbox.
     pub(super) fn shows_inbox_zero(&self) -> bool {
-        self.inbox_zero && self.view == View::Inbox && self.listed.is_empty()
+        self.inbox_zero && matches!(self.view, View::Inbox | View::Unified) && self.listed.is_empty()
     }
 }
 
