@@ -36,6 +36,7 @@ impl Act for OwnClient {
             google_client_id: "123456789012-demo.apps.example.com".into(),
             google_client_secret: "scene".into(),
             client_from: crate::config::KeySource::Keychain,
+            own: false,
             typesafe_api_key: None,
             jev_key_from: None,
         });

@@ -146,7 +146,7 @@ mod tests {
             theme::apply(Scheme::Paper, WindowAppearance::Dark, cx);
             gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
                 cx.new(|cx| {
-                    let accounts = Accounts::new(Err("No Google OAuth client".into()), window, cx);
+                    let accounts = Accounts::new(window, cx);
                     let fax = accounts.active(cx);
                     fax.update(cx, |fax, cx| fax.open_setup(window, cx));
                     accounts

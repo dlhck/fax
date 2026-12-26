@@ -2770,7 +2770,7 @@ impl Fax {
         if self.setup_file_is_open() {
             return self.close_setup_file(window, cx);
         }
-        if self.close_signature_editor(window, cx) {
+        if self.close_signature_editor(window, cx) || self.close_other_client(window, cx) {
             return;
         }
         if self.settings.is_some() {
@@ -3404,7 +3404,11 @@ impl Fax {
 
     fn render_welcome(&self, p: Palette, cx: &mut Context<Self>) -> Div {
         let status = div().text_color(p.text_tertiary).child(self.plain_status());
-        if let Err(problem) = &self.config {
+        let problem = match &self.config {
+            Err(problem) => Some(problem.as_str()),
+            Ok(_) => self.setup.other_client.then_some(crate::config::NO_CLIENT),
+        };
+        if let Some(problem) = problem {
             return div()
                 .flex()
                 .size_full()
@@ -3414,7 +3418,12 @@ impl Fax {
                 .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                     this.import_paths(paths.paths().to_vec(), window, cx)
                 }))
-                .child(self.render_setup(problem, p, cx).child(status));
+                .child(
+                    self.render_setup(problem, p, cx)
+                        .child(status)
+                        // Without the other setup, this account has no client to go back to.
+                        .children(self.config.is_err().then(|| self.render_other_accounts(p, cx)).flatten()),
+                );
         }
         if self.setup.own_client {
             return div()
@@ -3458,6 +3467,22 @@ impl Fax {
                 .rounded(theme::RADIUS_8)
                 .on_click(cx.listener(|this, _, _, cx| this.sign_in(cx))),
         );
+        // The client of the environment variables is the client of all accounts.
+        let fixed = self.config.as_ref().is_ok_and(|config| config.client_from == crate::config::KeySource::Env);
+        let column = column.when(!fixed && accounts::has_others(self.account, cx), |column| {
+            column
+                .child(
+                    div()
+                        .text_center()
+                        .text_color(p.text_secondary)
+                        .child("A Personal client works only for the account that made it. This account can have its own client."),
+                )
+                .child(
+                    setup_file::button("other-client", "Use another Google client…", None, p.text, p)
+                        .on_click(cx.listener(|this, _, window, cx| this.open_other_client(window, cx)))
+                        .test_support(),
+                )
+        });
         div()
             .flex()
             .flex_col()

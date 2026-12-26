@@ -47,11 +47,14 @@ impl Account {
         }
     }
 
-    /// Delete all files of the account, also those that a sign-out keeps for the next
-    /// sign-in. No store of the account can be open.
+    /// Delete all files of the account and its Google client, also those that a sign-out
+    /// keeps for the next sign-in. No store of the account can be open.
     fn delete_files(self) {
         if cfg!(test) {
             return;
+        }
+        if let Err(error) = crate::config::remove_own_client(self) {
+            eprintln!("fax: client of a removed account not deleted: {error}");
         }
         let report = |result: std::io::Result<()>| {
             if let Err(error) = result
@@ -112,14 +115,16 @@ pub struct Live {
     pub waiting: (usize, usize),
     /// A scheduled message waits for an answer of the user.
     pub asks: bool,
+    /// The account has a Google client that no other account uses.
+    pub own_client: bool,
 }
 
 impl PartialEq for Live {
     fn eq(&self, other: &Self) -> bool {
         let photo = |live: &Self| live.photo.as_ref().map(Arc::as_ptr);
         photo(self) == photo(other)
-            && (&self.name, self.signed_in, self.unread, self.waiting, self.asks)
-                == (&other.name, other.signed_in, other.unread, other.waiting, other.asks)
+            && (&self.name, self.signed_in, self.unread, self.waiting, self.asks, self.own_client)
+                == (&other.name, other.signed_in, other.unread, other.waiting, other.asks, other.own_client)
     }
 }
 
