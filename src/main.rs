@@ -37,6 +37,7 @@ mod signature;
 mod signatures;
 mod smart;
 mod setup_file;
+mod share;
 mod smart_log;
 mod smart_suggest;
 mod smart_sync;
@@ -181,6 +182,7 @@ fn main() {
             let clicks = notifications::install();
             cx.spawn(async move |cx| {
                 let (window, accounts) = opening.await.expect("the window opens");
+                share::remove_expired();
                 // A click on a notification for new mail. See `notifications`.
                 if let Some(clicks) = clicks {
                     let accounts = accounts.clone();

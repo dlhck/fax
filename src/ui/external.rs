@@ -6,6 +6,7 @@ use gpui_kit::{Context, Window};
 
 use super::Fax;
 use crate::compose::{Prefill, Recipient};
+use crate::share::{self, Share};
 
 const SCHEME: &str = "fax";
 const URL_LIMIT: usize = 16 * 1024;
@@ -31,6 +32,8 @@ pub(super) fn is_status(status: &str) -> bool {
 enum Action {
     Compose(Prefill),
     Search(String),
+    /// The id of a share of the share extension.
+    Share(String),
 }
 
 fn parse(url: &str) -> Result<Action, &'static str> {
@@ -49,6 +52,7 @@ fn parse(url: &str) -> Result<Action, &'static str> {
     let allowed: &[&str] = match action {
         "compose" => &["to", "cc", "bcc", "subject", "body"],
         "search" => &["q"],
+        "share" => &["id"],
         _ => return Err("action"),
     };
     let mut fields = HashMap::new();
@@ -82,6 +86,12 @@ fn parse(url: &str) -> Result<Action, &'static str> {
         } else {
             Ok(Action::Search(query))
         };
+    }
+    if action == "share" {
+        return Some(take("id"))
+            .filter(|id| share::is_id(id))
+            .map(Action::Share)
+            .ok_or("id");
     }
     Ok(Action::Compose(Prefill {
         to: recipients(&take("to"))?,
@@ -159,6 +169,12 @@ impl Fax {
                 return self.set_status(REJECTED, cx);
             }
         };
+        // Take a share before the checks, so that a refused one leaves no copy.
+        let share = match &action {
+            Action::Share(_) if self.fixture.is_some() => Some(demo_share()),
+            Action::Share(id) => share::take(id),
+            _ => None,
+        };
         if self.gmail.is_none() {
             return self.set_status("Sign in to open Fax links", cx);
         }
@@ -178,10 +194,46 @@ impl Fax {
                 }
             }
             Action::Search(query) => self.fill_search(query, window, cx),
+            Action::Share(_) => match share {
+                Some(share) => self.open_share(share, window, cx),
+                None => {
+                    eprintln!("fax: rejected 1 URL action (share)");
+                    return self.set_status(REJECTED, cx);
+                }
+            },
         }
         if is_status(&self.status) {
             self.set_status("", cx);
         }
+    }
+
+    /// A new message with the shared files and links. The user sends it.
+    fn open_share(&mut self, share: Share, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(view) = self.open_compose(window, cx) else {
+            return;
+        };
+        if let Some(compose) = self.compose.as_mut() {
+            compose.unmodified_link = true;
+        }
+        view.update(cx, |composer, cx| {
+            let fields = Prefill { body: share.links, ..Default::default() };
+            composer.prefill(fields, window, cx);
+            if !share.files.is_empty() {
+                composer.add_files(share.files, cx);
+            }
+            if let Some(error) = share.error {
+                composer.set_note(error, cx);
+            }
+        });
+    }
+}
+
+/// Demo mode reads no file of this Mac.
+fn demo_share() -> Share {
+    Share {
+        links: "https://example.com/roadmap".into(),
+        files: crate::demo::attachable(),
+        error: None,
     }
 }
 
@@ -243,6 +295,9 @@ mod tests {
             ("search?q=hi&body=test", "parameter"),
             ("search?q=a&q=b", "duplicate"),
             ("search", "query"),
+            ("share", "id"),
+            ("share?id=../../x", "id"),
+            ("share?id=0B7C6C4E-63D5-4F0B-9A55-2C6B9E1D0F3A&file=x", "parameter"),
             ("search?q=%20", "query"),
             ("search?q=a%0Ab", "control"),
         ] {
@@ -368,6 +423,52 @@ mod tests {
             let opened = crate::gmail::drafts::open_raw(drafts[0].0.clone(), &drafts[0].1);
             assert!(opened.message.subject.contains("edited"));
         });
+    }
+
+    #[gpui_kit::test]
+    fn a_share_fills_a_message_and_sends_nothing(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, false);
+        let url = "fax://share?id=0B7C6C4E-63D5-4F0B-9A55-2C6B9E1D0F3A";
+        // No share has this id.
+        open(cx, window, &fax, url);
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            assert!(fax.compose.is_none());
+            assert_eq!(fax.status, "Fax link rejected");
+        });
+
+        let share = |error: Option<&str>| crate::share::Share {
+            links: "https://example.com/a".into(),
+            files: crate::demo::attachable(),
+            error: error.map(Into::into),
+        };
+        cx.update_window(window, |_, window, cx| {
+            fax.update(cx, |fax, cx| fax.open_share(share(Some("Photos is a folder")), window, cx))
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            let composer = fax.compose.as_ref().unwrap().view.read(cx);
+            assert_eq!(composer.files().len(), crate::demo::attachable().len());
+            assert_eq!(composer.note(), Some("Photos is a folder"));
+            assert_eq!(composer.recipients(cx), (vec![], vec![], String::new()));
+            assert!(!composer.editor().read(cx).is_empty(cx));
+            assert!(fax.outbox.is_empty());
+            // A shared file is content: a close saves a draft.
+            assert!(!fax.compose.as_ref().unwrap().unmodified_link);
+        });
+
+        cx.update_window(window, |_, window, cx| {
+            fax.update(cx, |fax, cx| {
+                fax.compose = None;
+                fax.open_share(crate::share::Share { files: Vec::new(), ..share(None) }, window, cx);
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        // A link that the user did not edit leaves no draft.
+        cx.read(|cx| assert!(fax.read(cx).compose.as_ref().unwrap().unmodified_link));
     }
 
     #[gpui_kit::test]

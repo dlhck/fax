@@ -1,0 +1,49 @@
+#!/bin/sh
+# Build the share extension and put it into an app. It is not signed after this.
+#
+#   scripts/add-share-extension <app> <team> <dir>
+#
+# <team> is the Team ID of the signature. The app and the extension share files
+# through the App Group "<team>.<bundle id>". macOS permits a group with this
+# prefix without a provisioning profile, but only to code that the team signed.
+# So an app with an ad-hoc signature has no share extension.
+#
+# The script writes the entitlements to <dir>: app.plist and extension.plist.
+# scripts/sign-app calls it, and signs both bundles with them.
+
+set -eu
+if [ $# -ne 3 ] || [ ! -d "$1" ] || [ -z "$2" ] || [ ! -d "$3" ]; then
+    echo "usage: scripts/add-share-extension <app> <team> <dir>" >&2
+    exit 2
+fi
+root=$(cd "$(dirname "$0")/.." && pwd)
+app=$1
+info="$app/Contents/Info.plist"
+value() { plutil -extract "$1" raw "$info"; }
+bundle_id=$(value CFBundleIdentifier)
+group="$2.$bundle_id"
+
+# The app reads the name of the group from its Info.plist.
+plutil -replace FaxShareGroup -string "$group" "$info"
+
+appex="$app/Contents/PlugIns/FaxShare.appex"
+rm -rf "$appex"
+mkdir -p "$appex/Contents/MacOS"
+sed -e "s/@BUNDLE_ID@/$bundle_id/g" -e "s/@GROUP@/$group/g" \
+    -e "s/@SHORT_VERSION@/$(value CFBundleShortVersionString)/g" \
+    -e "s/@VERSION@/$(value CFBundleVersion)/g" \
+    "$root/share-extension/Info.plist" > "$appex/Contents/Info.plist"
+plutil -lint "$appex/Contents/Info.plist"
+
+# An extension has no main function. Foundation has its entry point.
+arch=$(lipo -archs "$app/Contents/MacOS/$(value CFBundleExecutable)")
+xcrun --sdk macosx swiftc -O -swift-version 5 -warnings-as-errors \
+    -module-cache-path "$3/modules" -parse-as-library -application-extension -module-name FaxShare \
+    -target "$arch-apple-macos$(value LSMinimumSystemVersion)" \
+    -Xlinker -e -Xlinker _NSExtensionMain \
+    -o "$appex/Contents/MacOS/FaxShare" "$root/share-extension/ShareExtension.swift"
+
+for part in app extension; do
+    sed "s/@GROUP@/$group/g" "$root/share-extension/$part.entitlements" > "$3/$part.plist"
+    plutil -lint "$3/$part.plist"
+done

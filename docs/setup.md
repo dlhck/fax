@@ -160,7 +160,7 @@ FAX_GOOGLE_CLIENT_ID=… FAX_GOOGLE_CLIENT_SECRET=… scripts/build-app
 | `FAX_NOTARY_PROFILE` | A profile of `xcrun notarytool store-credentials`. With `FAX_SIGN_IDENTITY`, the script notarizes the app and staples the ticket. |
 | `FAX_NOTARY_KEY`, `FAX_NOTARY_KEY_ID`, `FAX_NOTARY_ISSUER_ID` | In place of the profile: the path of an App Store Connect API key (`.p8`), its Key ID and its Issuer ID. |
 
-With `FAX_SIGN_IDENTITY`, the script calls `scripts/sign-app`, which signs and notarizes. You can also run `scripts/sign-app <app>` on an app that you built before.
+With `FAX_SIGN_IDENTITY`, the script calls `scripts/sign-app`, which signs and notarizes. You can also run `scripts/sign-app <app>` on an app that you built before. It also adds the [share extension](writing.md#share-from-another-app) (`scripts/add-share-extension`, source in `share-extension/`), which needs the Swift compiler of Xcode. An app with an ad-hoc signature has no share extension, because macOS gives an App Group only to code of a signing team.
 
 The workflow "Release" (`.github/workflows/release.yml`) runs the script for a tag `v<version>` and publishes the app on a GitHub Release. See [RELEASING.md](../RELEASING.md). The workflow "Build app" (`.github/workflows/build-app.yml`) is for a test build of any branch without a release. It uploads `Fax.zip` for 1 day. Both workflows build without a Google client, and both stop when the binary contains one.
 
