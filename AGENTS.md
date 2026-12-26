@@ -73,6 +73,14 @@ A capture copies and pastes through a private pasteboard (`src/capture_pasteboar
 - The capture uses `CGWindowListCreateImage`. macOS marks it as deprecated. If a future macOS removes it, the command fails with "macOS gave no image".
 - The code comments explain how a capture draws and paints: `draw` and `capture` in `src/ui/scenes.rs`, `keep_painting` and `focus` in `src/editor.rs`.
 
+## Website
+
+- The website is static HTML, CSS and JavaScript in `site/`, without a build step. To see it, run `python3 -m http.server -d site`. Look at it at 1440 px and at 390 px before you report.
+- Use relative paths for all files of the site. It must work below `/fax/` and at the root of a custom domain.
+- The site loads nothing from other hosts. The fonts are in `site/fonts/`.
+- The images show the default theme. If you change the look of the app, render them again, also those in `assets/readme/`.
+- `.github/workflows/pages.yml` publishes `site/` on a push to `main`. `docs/website.md` tells how to set the custom domain.
+
 ## Builds and CI
 
 - `scripts/build-app` builds and signs `dist/Fax.app`. `docs/setup.md` lists its variables. Do not run the bundle in an agent session: it opens a visible window. Check it with `codesign --verify`, `plutil -lint` and a listing.

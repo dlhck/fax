@@ -10,3 +10,4 @@
 - [Keys](keys.md): all keys of the app and of a new message.
 - [Sync and Gmail quota](sync-and-quota.md): the cost of each request, the pace, the errors and the log.
 - [Limits](limits.md): what Fax does not do.
+- [Website](website.md): how `site/` goes to GitHub Pages, and the custom domain.

@@ -58,6 +58,7 @@ their source is on crates.io unchanged. No crate is under GPL or LGPL.
 | Asset | Where | License | Compatible with Apache-2.0 |
 | --- | --- | --- | --- |
 | Geist Mono font, Regular | `assets/fonts`, compiled into the binary | SIL Open Font License 1.1 (`assets/fonts/GeistMono-OFL.txt`) | Yes. The font must not be sold alone. |
+| Inter, Geist Mono and Handjet fonts, Latin subset | `site/fonts`, only on the website | SIL Open Font License 1.1 (`site/fonts/*-OFL.txt`) | Yes. The fonts must not be sold alone. |
 | Lucide icons | `gpui-kit-assets`, compiled into the binary | ISC. Icons derived from Feather: MIT | Yes |
 
 ## Lucide
