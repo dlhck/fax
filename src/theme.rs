@@ -570,7 +570,39 @@ impl Palette {
         }
     }
 
-    /// For a resting button: a 1 px bottom edge.
+    /// For a resting button with this fill: a light line below its top edge and a drop
+    /// shadow in the color of the fill. The values are those of the buttons of T3 Code.
+    pub fn raised_shadow(&self, fill: Hsla) -> Vec<BoxShadow> {
+        vec![
+            // GPUI measures an inset from the outer side of the 1 px edge, and paints
+            // the edge over it. So 2 px show as a line of 1 px.
+            top_line(alpha(WHITE, 0.16), 2.),
+            BoxShadow {
+                color: fill.opacity(0.24),
+                offset: point(px(0.), px(1.)),
+                blur_radius: px(2.),
+                spread_radius: px(0.),
+                inset: false,
+            },
+        ]
+    }
+
+    /// For a button with a fill while the pointer is down: a dark line below its top edge.
+    pub fn pressed_shadow(&self) -> Vec<BoxShadow> {
+        vec![top_line(alpha(BLACK, 0.08), 2.)]
+    }
+
+    /// For a resting outline button. In dark mode its top edge is lighter. The fill is
+    /// translucent there, so a drop shadow would show through it.
+    pub fn outline_shadow(&self) -> Vec<BoxShadow> {
+        if self.dark {
+            vec![top_line(alpha(WHITE, 0.06), 1.)]
+        } else {
+            self.control_shadow()
+        }
+    }
+
+    /// For a resting field or a raised segment: a 1 px bottom edge.
     pub fn control_shadow(&self) -> Vec<BoxShadow> {
         let shadow = |color: Hsla, blur: f32| BoxShadow {
             color,
@@ -587,6 +619,17 @@ impl Palette {
                 shadow(self.text.opacity(0.04), 2.),
             ]
         }
+    }
+}
+
+/// A line inside the top edge of a control, `height` px from its outer side.
+fn top_line(color: Hsla, height: f32) -> BoxShadow {
+    BoxShadow {
+        color,
+        offset: point(px(0.), px(height)),
+        blur_radius: px(0.),
+        spread_radius: px(0.),
+        inset: true,
     }
 }
 
