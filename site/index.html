@@ -17,6 +17,10 @@
 <link rel="apple-touch-icon" href="img/icon-180.png">
 <link rel="preload" href="fonts/inter.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="style.css">
+<script>
+// The paper comes out of the slot only on a new visit to the top. A reload or a link to a section keeps its position.
+if (!location.hash && performance.getEntriesByType("navigation")[0]?.type === "navigate") document.documentElement.classList.add("feed");
+</script>
 </head>
 <body>
 <a class="skip" href="#cover">Skip to the fax</a>
@@ -39,14 +43,14 @@
 <main class="paper" id="paper">
 
   <section class="page cover" id="cover" data-page="1">
-    <p class="tti"><span>From: Fax</span><span>To: You</span><span class="date"></span><span>Page 1 of 6</span></p>
+    <p class="tti"><span>From: Fax</span><span>To: You</span><span class="date"></span><span>Page 1 of 7</span></p>
     <h1><span class="wordmark">Fax</span> <span class="tagline">A native Gmail client for&nbsp;macOS</span></h1>
     <div class="form">
       <dl>
         <div><dt>To</dt><dd>Anyone with a Mac and too much Gmail</dd></div>
         <div><dt>From</dt><dd><a href="https://github.com/dlhck">@dlhck</a></dd></div>
         <div><dt>Re</dt><dd>Your inbox</dd></div>
-        <div><dt>Pages</dt><dd>6, including this one</dd></div>
+        <div><dt>Pages</dt><dd>7, including this one</dd></div>
       </dl>
       <ul class="ticks">
         <li class="on"><span class="vh">Yes: </span>Keyboard first</li>
@@ -54,7 +58,7 @@
         <li class="on"><span class="vh">Yes: </span>Open source</li>
         <li><span class="vh">No: </span>Electron</li>
         <li><span class="vh">No: </span>Analytics</li>
-        <li><span class="vh">No: </span>A server that reads your mail</li>
+        <li><span class="vh">No: </span>A Fax server that sees your mail</li>
       </ul>
     </div>
     <div class="actions">
@@ -64,7 +68,7 @@
   </section>
 
   <section class="page" id="scan" data-page="2">
-    <p class="tti"><span>From: Fax</span><span>To: You</span><span class="date"></span><span>Page 2 of 6</span></p>
+    <p class="tti"><span>From: Fax</span><span>To: You</span><span class="date"></span><span>Page 2 of 7</span></p>
     <h2>Sharper than any fax you ever got.</h2>
     <figure class="scan" id="scanner">
       <picture>
@@ -80,7 +84,7 @@
   </section>
 
   <section class="page" id="keys" data-page="3">
-    <p class="tti"><span>From: Fax</span><span>To: You</span><span class="date"></span><span>Page 3 of 6</span></p>
+    <p class="tti"><span>From: Fax</span><span>To: You</span><span class="date"></span><span>Page 3 of 7</span></p>
     <h2>Put the mouse down.</h2>
     <p class="lead">These are the real keys of the app. Clear this list without touching the mouse.</p>
     <div class="desk">
@@ -100,8 +104,65 @@
     <p class="after">There are many more. <a href="https://github.com/dlhck/fax/blob/main/docs/keys.md">See all keys</a>.</p>
   </section>
 
-  <section class="page" id="enclosed" data-page="4">
-    <p class="tti"><span>From: Fax</span><span>To: You</span><span class="date"></span><span>Page 4 of 6</span></p>
+  <section class="page" id="sorting" data-page="4">
+    <p class="tti"><span>From: Fax</span><span>To: You</span><span class="date"></span><span>Page 4 of 7</span></p>
+    <h2>Say what mail you mean.</h2>
+    <p class="lead">A smart filter has no rules to build. You describe a kind of mail in your own words, and Jev, a model from TypeSafe, finds it in your inbox. Pick one:</p>
+
+    <div class="sorter">
+      <fieldset class="orders">
+        <legend class="vh">Smart filter</legend>
+        <label><input type="radio" name="filter" value="trips" checked><span><b>Trips</b> Bookings, flights and check-in for my trips.</span></label>
+        <label><input type="radio" name="filter" value="money"><span><b>Money</b> Invoices, receipts and plan renewals that cost me money.</span></label>
+        <label><input type="radio" name="filter" value="builds"><span><b>Builds</b> Deploy and build reports of staging.</span></label>
+      </fieldset>
+      <div class="sorted">
+        <ul id="matches">
+          <li data-trips="94" data-money="38" data-builds="1"><b>Casa Alfama</b><span>Your room in Lisbon is booked</span></li>
+          <li data-trips="2" data-money="96" data-builds="2"><b>Lena Fischer</b><span>Invoice 2318: two items are wrong</span></li>
+          <li data-trips="1" data-money="1" data-builds="98"><b>Build bot</b><span>Deploy to staging succeeded</span></li>
+          <li data-trips="4" data-money="95" data-builds="1"><b>Cobalt Coffee</b><span>Your receipt from Cobalt Coffee</span></li>
+          <li data-trips="2" data-money="3" data-builds="11"><b>The Weekly Byte</b><span>Issue 142: Rust on the desktop</span></li>
+          <li data-trips="97" data-money="22" data-builds="1"><b>Skyline Air</b><span>Check-in is open for your flight</span></li>
+          <li data-trips="1" data-money="91" data-builds="4"><b>Cloudbox</b><span>Your storage plan renews on 1 December</span></li>
+        </ul>
+        <p id="sorted-status" class="status" role="status"></p>
+      </div>
+    </div>
+    <p class="after small">The mail and the numbers on this page are invented. In the app, Jev gives each mail a probability, and 70% or more is a match.</p>
+
+    <article class="enclosure">
+      <figure><img class="dialog" src="img/smart-filter.webp" width="1036" height="1346" loading="lazy" alt="The editor of the smart filter Trips, with its name, description, example, mode, Gmail label and actions"></figure>
+      <div class="points">
+        <div>
+          <h3>It watches before it acts</h3>
+          <p>A new filter starts in Preview and changes nothing in Gmail. Turn it on and it can add a label, star the mail, mark it as read or skip the inbox.</p>
+        </div>
+        <div>
+          <h3>Correct it with one key</h3>
+          <p><kbd>m</kbd> on a mail means "more like this". <kbd>n</kbd> means "not this".</p>
+        </div>
+        <div>
+          <h3>Hiding mail takes more</h3>
+          <p>Fax hides a mail only at 90% or more, when it needs no action from you and one of your examples has the same sender. <kbd>⇧H</kbd> lists the changes, each with Undo.</p>
+        </div>
+      </div>
+    </article>
+
+    <div class="notes two">
+      <div>
+        <h3>The inbox gets sorted too</h3>
+        <p>Jev splits your 50 newest threads into "Action required" and "Everything else", and labels the rest as Newsletter, Receipt, Calendar and so on.</p>
+      </div>
+      <div>
+        <h3>Off until you add a key</h3>
+        <p>You need your own <a href="https://github.com/dlhck/fax/blob/main/docs/setup.md#jev">TypeSafe key</a>, and TypeSafe charges for each call. With a key, Fax sends it the addresses, the subject and up to 6,000 characters of each new inbox mail. Without one, it sends nothing. Filters run while Fax is open. <a href="https://github.com/dlhck/fax/blob/main/docs/triage.md">How it works</a>.</p>
+      </div>
+    </div>
+  </section>
+
+  <section class="page" id="enclosed" data-page="5">
+    <p class="tti"><span>From: Fax</span><span>To: You</span><span class="date"></span><span>Page 5 of 7</span></p>
     <h2>Also enclosed</h2>
 
     <article class="enclosure wide">
@@ -138,14 +199,14 @@
         <p><kbd>⌘1</kbd> to <kbd>⌘9</kbd> change between them. All of them stay in sync.</p>
       </div>
       <div>
-        <h3>AI sorting, if you ask for it</h3>
-        <p>Add a <a href="https://github.com/dlhck/fax/blob/main/docs/setup.md#jev">Jev</a> key and Fax splits the 50 newest threads into "Action required" and "Everything else". Without a key, no mail goes to an AI service.</p>
+        <h3>Three themes</h3>
+        <p>Graphite, Orchid and Paper. Each has light and dark colors and follows macOS.</p>
       </div>
     </div>
   </section>
 
-  <section class="page" id="privacy" data-page="5">
-    <p class="tti"><span>From: Fax</span><span>To: You</span><span class="date"></span><span>Page 5 of 6</span></p>
+  <section class="page" id="privacy" data-page="6">
+    <p class="tti"><span>From: Fax</span><span>To: You</span><span class="date"></span><span>Page 6 of 7</span></p>
     <h2>Transmission report</h2>
     <p class="lead">Every service that Fax itself connects to.</p>
     <div class="report" role="region" aria-label="Transmission report" tabindex="0">
@@ -164,8 +225,8 @@
     <p class="after">Tokens and keys are in the macOS keychain. <a href="https://github.com/dlhck/fax/blob/main/docs/privacy.md">The privacy page</a> lists each service and each file on your Mac.</p>
   </section>
 
-  <section class="page last" id="setup" data-page="6">
-    <p class="tti"><span>From: Fax</span><span>To: You</span><span class="date"></span><span>Page 6 of 6</span></p>
+  <section class="page last" id="setup" data-page="7">
+    <p class="tti"><span>From: Fax</span><span>To: You</span><span class="date"></span><span>Page 7 of 7</span></p>
     <h2>Before the first call, get a line.</h2>
     <p class="lead">Fax has no shared Google client, so you make your own. It is for your account only. The setup screen of the app has these steps too.</p>
     <ol class="steps">

@@ -13,9 +13,10 @@ function showProgress() {
   const end = document.documentElement.scrollHeight - innerHeight;
   const part = end > 0 ? Math.min(scrollY / end, 1) : 1;
   const current = pages.findLast((page) => page.getBoundingClientRect().top < innerHeight / 2) ?? pages[0];
-  $("#display-text").textContent = scrollY < 40 ? "Ready to send"
-    : part > 0.995 ? "Sent, 6 pages OK"
-    : `Sending page ${current.dataset.page} of 6`;
+  const text = scrollY < 40 ? "Ready to send"
+    : part > 0.995 ? `Sent, ${pages.length} pages OK`
+    : `Sending page ${current.dataset.page} of ${pages.length}`;
+  if ($("#display-text").textContent !== text) $("#display-text").textContent = text;
   $("#meter").style.clipPath = `inset(0 ${100 - part * 100}% 0 0)`;
 }
 addEventListener("scroll", showProgress, { passive: true });
@@ -53,7 +54,7 @@ function scan() {
   if (still.matches) return;
   const options = { duration: 2600, easing: "steps(65)", delay: 500, fill: "backwards" };
   $(".dither").animate({ clipPath: ["inset(0)", "inset(100% 0 0)"] }, options);
-  $(".beam").animate({ top: ["0", "100%"], opacity: [1, 1] }, options);
+  $(".beam").animate({ transform: ["none", "translateY(100%)"], opacity: [1, 1] }, options);
 }
 $("#rescan").hidden = still.matches;
 $("#rescan").addEventListener("click", scan);
@@ -151,21 +152,48 @@ const actions = {
     draw("Undone.");
   },
 };
+const releases = {};
 function press(key) {
   beep(TONES[key]);
   const button = $(`[data-key=${key}]`);
   button.classList.add("down");
-  setTimeout(() => button.classList.remove("down"), 110);
+  clearTimeout(releases[key]);
+  releases[key] = setTimeout(() => button.classList.remove("down"), 110);
   if (open().length || key === "z") actions[key]();
 }
-inbox.addEventListener("keydown", (event) => {
+$(".desk").addEventListener("keydown", (event) => {
   if (event.metaKey || event.ctrlKey || event.altKey) return;
   const key = { ArrowDown: "j", ArrowUp: "k" }[event.key] ?? event.key;
   if (!Object.hasOwn(actions, key)) return;
   event.preventDefault();
+  // Only the move keys repeat. Otherwise a long press on e empties the inbox.
+  if (event.repeat && key !== "j" && key !== "k") return;
   press(key);
 });
 for (const button of document.querySelectorAll("[data-key]")) {
-  button.addEventListener("click", () => press(button.dataset.key));
+  button.addEventListener("click", (event) => {
+    press(button.dataset.key);
+    // Safari does not focus a button on a click, so the keyboard would not reach the demo.
+    if (event.detail) inbox.focus({ preventScroll: true });
+  });
 }
 draw(matchMedia("(hover: none)").matches ? "Tap the keys." : "Click the list, then press j.");
+
+// The smart filters. The scores are invented and are in the page.
+const FILTERS = {
+  trips: "This one is on. Fax adds your label Travel to them in Gmail.",
+  money: "This one is in Preview. Gmail stays as it is.",
+  builds: "This one is on. It can skip the inbox and be marked as read.",
+};
+function sort() {
+  const filter = $("[name=filter]:checked").value;
+  const rows = [...document.querySelectorAll("#matches li")];
+  for (const row of rows) {
+    row.dataset.score = `${row.dataset[filter]}%`;
+    row.classList.toggle("match", row.dataset[filter] >= 70);
+  }
+  const count = rows.filter((row) => row.classList.contains("match")).length;
+  $("#sorted-status").textContent = `${count} of ${rows.length} match. ${FILTERS[filter]}`;
+}
+$(".orders").addEventListener("change", sort);
+sort();

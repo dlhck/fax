@@ -1,6 +1,15 @@
 @font-face { font-family: Inter; src: url(fonts/inter.woff2) format("woff2"); font-weight: 400 700; font-display: swap; }
 @font-face { font-family: "Geist Mono"; src: url(fonts/geist-mono.woff2) format("woff2"); font-weight: 400 600; font-display: swap; }
 @font-face { font-family: Handjet; src: url(fonts/handjet.woff2) format("woff2"); font-weight: 400 600; font-display: swap; }
+/* Local fonts with the metrics of Inter, so that the page does not move when Inter arrives. Android has Roboto, not Arial.
+   Inter gets wider at small sizes. So each weight has the factor for the size that the page uses it at. */
+@font-face { font-family: "Inter Arial"; src: local("Arial"), local("ArialMT"); font-weight: 400 500; size-adjust: 104%; ascent-override: 93.2%; descent-override: 23.2%; line-gap-override: 0%; }
+@font-face { font-family: "Inter Arial"; src: local("Arial Bold"), local("Arial-BoldMT"); font-weight: 600; size-adjust: 99%; ascent-override: 97.9%; descent-override: 24.3%; line-gap-override: 0%; }
+@font-face { font-family: "Inter Arial"; src: local("Arial Bold"), local("Arial-BoldMT"); font-weight: 601 700; size-adjust: 95%; ascent-override: 102.0%; descent-override: 25.4%; line-gap-override: 0%; }
+@font-face { font-family: "Inter Roboto"; src: local("Roboto"), local("Roboto-Regular"); font-weight: 400; size-adjust: 105%; ascent-override: 92.3%; descent-override: 23.0%; line-gap-override: 0%; }
+@font-face { font-family: "Inter Roboto"; src: local("Roboto Medium"), local("Roboto-Medium"), local("Roboto"); font-weight: 500; size-adjust: 103%; ascent-override: 94.1%; descent-override: 23.4%; line-gap-override: 0%; }
+@font-face { font-family: "Inter Roboto"; src: local("Roboto Bold"), local("Roboto-Bold"); font-weight: 600; size-adjust: 106%; ascent-override: 91.4%; descent-override: 22.7%; line-gap-override: 0%; }
+@font-face { font-family: "Inter Roboto"; src: local("Roboto Bold"), local("Roboto-Bold"); font-weight: 601 700; size-adjust: 102%; ascent-override: 95.0%; descent-override: 23.6%; line-gap-override: 0%; }
 
 /* Blue, black and paper are the colors of the app icon. */
 :root {
@@ -19,16 +28,18 @@
 }
 * { box-sizing: border-box; }
 html { background: var(--blue); scroll-padding-top: calc(var(--head) + 12px); -webkit-text-size-adjust: 100%; }
-body { margin: 0; background: var(--blue); color: var(--ink); font: 400 18px/1.5 Inter, system-ui, sans-serif; overflow-x: clip; }
+body { margin: 0; background: var(--blue); color: var(--ink); font: 400 18px/1.5 Inter, "Inter Arial", "Inter Roboto", system-ui, sans-serif; overflow-x: clip; }
 h1, h2, h3, p, dl, dd, ul, ol, figure, pre { margin: 0; padding: 0; }
 ul, ol { list-style: none; }
 img { display: block; max-width: 100%; height: auto; }
 a { color: inherit; text-decoration-thickness: 1px; text-underline-offset: .2em; }
-a:hover { text-decoration-thickness: 2px; }
 button { font: inherit; color: inherit; cursor: pointer; }
+button, .button, .start { touch-action: manipulation; user-select: none; -webkit-user-select: none; -webkit-tap-highlight-color: transparent; }
+.button, .quiet, .start, #sound { transition: scale 160ms cubic-bezier(.23, 1, .32, 1); }
+.button:active, .quiet:active, .start:active, #sound:active { scale: .97; }
 :focus-visible { outline: 3px solid var(--stamp); outline-offset: 3px; }
 .vh { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
-.skip { position: fixed; z-index: 9; top: 8px; left: 8px; padding: 10px 14px; background: var(--paper); transform: translateY(-80px); }
+.skip { position: fixed; z-index: 9; top: 8px; left: 8px; padding: 10px 14px; background: var(--paper); transform: translateY(calc(-100% - 12px)); }
 .skip:focus { transform: none; }
 
 /* The machine */
@@ -42,7 +53,6 @@ button { font: inherit; color: inherit; cursor: pointer; }
 .meter i { display: block; height: 100%; background: repeating-linear-gradient(90deg, var(--paper) 0 5px, transparent 5px 8px); clip-path: inset(0 100% 0 0); }
 nav { display: flex; align-items: center; gap: 22px; font-size: 16px; font-weight: 500; }
 nav a, nav button { padding: 8px 0; text-decoration: none; background: none; border: 0; white-space: nowrap; }
-nav a:hover, nav button:hover { text-decoration: underline; }
 nav .start { padding: 8px 18px; border-radius: 99px; background: var(--ink); color: var(--paper); }
 .machine :focus-visible, footer :focus-visible { outline-color: var(--ink); }
 .slot-front, .slot-back { position: relative; height: calc(var(--slot) / 2); overflow: hidden; background: linear-gradient(var(--blue), var(--blue)); }
@@ -55,7 +65,8 @@ nav .start { padding: 8px 18px; border-radius: 99px; background: var(--ink); col
 .page { padding: 28px var(--pad) clamp(72px, 10vw, 128px); background: var(--paper); }
 .page + .page { border-top: 2px dashed var(--fold); }
 .tti { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 2px 24px; margin-bottom: clamp(48px, 7vw, 88px); font: 500 14px/1.4 var(--mono); color: var(--soft); }
-h2 { max-width: 14em; font-size: clamp(2.3rem, 5.6vw, 4.4rem); line-height: 1; letter-spacing: -.045em; font-weight: 650; text-wrap: balance; }
+.date { min-width: 17ch; }
+h2 { max-width: 14em; overflow-wrap: break-word; font-size: clamp(2.3rem, 5.6vw, 4.4rem); line-height: 1; letter-spacing: -.045em; font-weight: 650; text-wrap: balance; }
 h3 { font-size: 1.4rem; line-height: 1.2; letter-spacing: -.02em; font-weight: 650; text-wrap: balance; }
 .lead { max-width: 34em; margin-top: 20px; font-size: 1.2rem; text-wrap: pretty; }
 .after { max-width: 40em; margin-top: 32px; }
@@ -78,17 +89,15 @@ h1 { display: flex; align-items: flex-end; gap: clamp(20px, 3.4vw, 44px); font-w
 .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 18px 28px; margin-top: 36px; }
 .actions p { flex: 1 1 18em; max-width: 30em; font-size: 1rem; }
 .button { padding: 17px 30px; border-radius: 99px; background: var(--ink); color: var(--paper); font-size: 1.15rem; font-weight: 600; text-decoration: none; }
-.button:hover, nav .start:hover { background: #333; text-decoration: none; }
-.button:active { translate: 0 2px; }
 
 .scan { position: relative; margin: 48px calc(var(--pad) * -.55) 0; overflow: hidden; border: 2px solid; }
 .scan .clean { width: 100%; }
 .dither { position: absolute; inset: 0; width: 100%; height: 100%; image-rendering: pixelated; clip-path: inset(100% 0 0); }
-.beam { position: absolute; inset: 0 0 auto; height: 6px; background: var(--blue); box-shadow: 0 0 28px 10px #00aaff99; opacity: 0; }
+.beam { position: absolute; inset: 0; opacity: 0; }
+.beam::before { content: ""; display: block; height: 6px; background: var(--blue); box-shadow: 0 0 28px 10px #00aaff99; }
 .caption { display: flex; justify-content: space-between; align-items: start; gap: 20px 40px; margin-top: 24px; }
 .caption p { max-width: 38em; }
 .quiet { flex: none; padding: 9px 18px; border: 2px solid; border-radius: 99px; background: none; font-weight: 500; }
-.quiet:hover { background: var(--ink); color: var(--paper); border-color: var(--ink); }
 
 .desk { display: grid; grid-template-columns: 1fr 236px; gap: 32px; margin-top: 44px; align-items: start; }
 .inbox { height: 392px; overflow: hidden; border: 2px solid; cursor: default; }
@@ -107,6 +116,24 @@ h1 { display: flex; align-items: flex-end; gap: clamp(20px, 3.4vw, 44px); font-w
 .keypad kbd { font-family: var(--mono); padding: 0; border: 0; font-size: 1.7rem; line-height: 1.2; }
 .keypad button:active, .keypad .down { translate: 0 4px; box-shadow: 0 1px 0 #0068a8; }
 
+.sorter { display: grid; grid-template-columns: 2fr 3fr; margin-top: 44px; border: 2px solid; }
+.orders { display: grid; min-width: 0; margin: 0; padding: 0; border: 0; border-right: 2px solid; }
+.orders label { position: relative; display: grid; align-items: center; padding: 18px 20px; cursor: pointer; }
+.orders label + label { border-top: 2px solid; }
+.orders input { position: absolute; opacity: 0; }
+.orders b { display: block; margin-bottom: 2px; font-size: 1.4rem; line-height: 1.2; letter-spacing: -.02em; font-weight: 650; }
+.orders label:has(:checked) { background: var(--ink); color: var(--paper); }
+.orders label:has(:focus-visible) { outline: 4px solid var(--blue); }
+.sorted { display: flex; flex-direction: column; min-width: 0; }
+.sorted ul { flex: 1; display: grid; }
+.sorted li { display: grid; grid-template-columns: 1fr 3.5em; align-items: center; gap: 0 12px; padding: 8px 20px; border-bottom: 1px solid var(--fold); color: var(--soft); font-size: 1rem; line-height: 1.4; }
+.sorted li b { font-weight: 600; }
+.sorted li span { grid-row: 2; }
+.sorted li::after { content: attr(data-score); grid-area: 1 / 2 / 3; text-align: right; font: 500 1.05rem var(--mono); }
+.sorted li.match { background: var(--blue); border-color: var(--ink); color: var(--ink); }
+.sorted .status { min-height: 4.5em; margin: 0; padding: 14px 20px; }
+.small { font-size: 1rem; }
+
 .enclosure { display: grid; grid-template-columns: 3fr 2fr; gap: 28px 44px; align-items: center; margin-top: 64px; }
 .enclosure.flip > figure { order: 1; }
 .enclosure.flip { grid-template-columns: 2fr 3fr; }
@@ -117,7 +144,10 @@ h1 { display: flex; align-items: flex-end; gap: clamp(20px, 3.4vw, 44px); font-w
 .enclosure.wide h3 + p { margin-top: 0; }
 .enclosure img { width: 100%; border: 2px solid; }
 .enclosure.wide img { border-radius: 2.4% / 8%; }
+.enclosure .dialog { max-width: 520px; border-radius: 2.6% / 2%; }
+.points { display: grid; gap: 36px; }
 .notes { display: grid; grid-template-columns: repeat(3, 1fr); gap: 32px 40px; margin-top: 80px; padding-top: 32px; border-top: 2px solid; }
+.notes.two { grid-template-columns: 1fr 1fr; }
 .notes p { margin-top: 10px; font-size: 1rem; }
 
 .report { margin-top: 40px; overflow-x: auto; }
@@ -151,10 +181,18 @@ pre { margin-top: 10px; padding: 14px 18px; overflow-x: auto; border: 2px solid;
 footer { width: var(--sheet); margin: 72px auto 48px; display: flex; flex-wrap: wrap; justify-content: space-between; gap: 12px 40px; font-size: 1rem; }
 footer a { margin-right: 20px; }
 
-/* On load, the paper comes out of the slot line by line. */
+/* A touch screen keeps the hover style after a tap. */
+@media (hover: hover) and (pointer: fine) {
+  a:hover { text-decoration-thickness: 2px; }
+  nav a:hover, nav button:hover { text-decoration: underline; }
+  .button:hover, nav .start:hover { background: #333; text-decoration: none; }
+  .quiet:hover { background: var(--ink); color: var(--paper); border-color: var(--ink); }
+}
+
+/* On a new visit, the paper comes out of the slot line by line. */
 @media (prefers-reduced-motion: no-preference) {
   html { scroll-behavior: smooth; }
-  .paper { animation: feed 1.5s steps(22) backwards; }
+  .feed .paper { animation: feed 1.5s steps(22) backwards; }
   @keyframes feed { from { translate: 0 -100vh; } }
 }
 
@@ -162,9 +200,10 @@ footer a { margin-right: 20px; }
   :root { --panel: 60px; --slot: 44px; --sheet: calc(100vw - 40px); }
   .meter, nav a:not(.start), nav button { display: none; }
   #display-text { min-width: 0; }
-  .form, .desk, .enclosure, .enclosure.flip, .enclosure.wide > div, .notes, .steps { grid-template-columns: 1fr; }
+  .form, .desk, .enclosure, .enclosure.flip, .enclosure.wide > div, .notes, .notes.two, .steps, .sorter { grid-template-columns: 1fr; }
   .enclosure.flip > figure { order: 0; }
   .ticks { gap: 6px; padding: 14px 16px; border: 0; border-top: 2px solid; }
+  .orders { border: 0; border-bottom: 2px solid; }
   .keypad { grid-template-columns: repeat(3, 1fr); }
   .caption, .signoff { flex-direction: column; align-items: flex-start; }
   .signoff .actions { max-width: 100%; }
