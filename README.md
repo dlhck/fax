@@ -8,7 +8,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-00aaff" alt="License: Apache-2.0" /></a>
 </p>
 
-Fax is a keyboard-first Gmail client for macOS. It is written in Rust and draws its interface on the GPU with [GPUI](https://www.gpui.rs/), the UI framework of the Zed editor. HTML mail and the editor use the WebKit view of macOS. There is no Electron and no server between you and Gmail. The website is at [fax.dlhck.com](https://fax.dlhck.com/).
+Fax is a keyboard-first Gmail client for macOS. It is written in Rust and draws its interface on the GPU with [GPUI](https://www.gpui.rs/), the UI framework of the Zed editor. HTML mail and the editor use the WebKit view of macOS. There is no Electron and no server between you and Gmail.
 
 <p align="center">
   <picture>
@@ -18,21 +18,7 @@ Fax is a keyboard-first Gmail client for macOS. It is written in Rust and draws 
 </p>
 
 > [!NOTE]
-> Fax is in early development. You need [your own Google OAuth client](#connect-gmail). Read the [limits](docs/limits.md) before you connect an account.
-
-## Try it without an account
-
-Click **Try with demo mail** on the first screen of the app. Fax then shows invented mail. It sends nothing and saves nothing, and **Connect Gmail** in the sidebar goes back to the setup.
-
-You can also start the demo mode from the source code:
-
-```sh
-git clone https://github.com/dlhck/fax.git
-cd fax
-cargo run --release -- --demo inbox
-```
-
-You need macOS 13 or later, Rust stable and the Xcode Command Line Tools.
+> Fax is in early development. To read your mail, you need [your own Google OAuth client](#connect-gmail), which you create once in Google Cloud. Read the [limits](docs/limits.md) before you connect an account.
 
 ## What it does
 
@@ -40,9 +26,9 @@ You need macOS 13 or later, Rust stable and the Xcode Command Line Tools.
 - **Search.** `⌘K` shows mail in memory at once and adds the results of Gmail. Operators such as `from:` and `has:attachment` work.
 - **Works offline.** Archive, star, label and send without a connection. The changes wait on your Mac until it is back.
 - **Several accounts.** Change between your Gmail accounts with `⌘1` to `⌘9`. All of them stay in sync. See [which Google client you need](docs/setup.md#several-accounts).
-- **Markdown composer.** Your Gmail signatures, templates, Undo Send and Send later are in it.
+- **Markdown composer.** Write in Markdown, with your Gmail signatures and templates. You can undo a send or [send later](docs/writing.md).
 - **Calendar invites.** Answer an invite next to the agenda of that day.
-- **Optional AI sorting.** With a [Jev](docs/setup.md#jev) key, Fax sorts the 50 newest inbox threads into "Action required" and "Everything else". You can also describe a smart filter in plain words. Without a key, Fax sends no mail to an AI service.
+- **Optional AI sorting.** With a [Jev](docs/setup.md#jev) key, Fax sorts the 50 newest inbox threads into "Action required" and "Everything else". You can also describe a [smart filter](docs/triage.md#smart-filters) in plain words. Without a key, Fax sends no mail to an AI service.
 
 <table>
   <tr>
@@ -63,19 +49,34 @@ You need macOS 13 or later, Rust stable and the Xcode Command Line Tools.
 
 ## Install a release
 
+You need macOS 13 or later and a Mac with Apple silicon.
+
 1. Download `Fax-<version>.dmg` from the [latest release](https://github.com/dlhck/fax/releases/latest). `SHA256SUMS` has its SHA-256.
 2. Open the disk image and drag `Fax.app` to `Applications`.
-3. Open Fax. macOS asks once if you want to open an app from the internet. Click **Open**.
+3. Open Fax. When macOS asks if you want to open an app from the internet, click **Open**.
 
-Apple notarized each release after 0.10.1. macOS blocks 0.10.1 and older versions at the first start: open **System Settings › Privacy & Security** and click **Open Anyway** next to the message about Fax.
+> [!IMPORTANT]
+> Apple did not notarize 0.10.1 and older versions, so macOS blocks them at the first start. Open **System Settings › Privacy & Security** and click **Open Anyway** next to the message about Fax.
 
-After that, Fax [updates itself](docs/updates.md) when you click Install. It checks an Ed25519 signature first.
+Fax looks for new versions and [updates itself](docs/updates.md) when you click **Install**. It checks an Ed25519 signature first.
+
+## Try it without an account
+
+In versions after 0.10.1, click **Try with demo mail** on the first screen. Fax then shows invented mail. It sends nothing and saves nothing. **Connect Gmail** in the sidebar goes back to the setup.
+
+You can also start the demo from the source code. You need Rust stable and the Xcode Command Line Tools.
+
+```sh
+git clone https://github.com/dlhck/fax.git
+cd fax
+cargo run --release -- --demo inbox
+```
 
 ## Connect Gmail
 
-Fax has no shared Google client, so you create one in Google Cloud. The app shows four steps with links to the pages of Google Cloud, and [Google setup](docs/setup.md#google-setup) explains each one.
+Fax has no shared Google client, so you create one in Google Cloud. The app shows the steps with links to the pages of Google Cloud, and [Google setup](docs/setup.md#google-setup) explains each one.
 
-Your client is for your own Google account only. A Google Workspace organization can make one client for all its members and share it with a setup file.
+A Personal client permits one Google account. For more accounts, see [Several accounts](docs/setup.md#several-accounts). A Google Workspace organization can make one client for all its members and share it with a [setup file](docs/setup.md#setup-file).
 
 ## Privacy
 
@@ -83,7 +84,7 @@ Fax has no server and no analytics. It talks to Google, to GitHub for updates, a
 
 ## Documentation
 
-- [Setup](docs/setup.md): Google, Jev, configuration and builds
+- [Setup](docs/setup.md): Google, Jev, themes, configuration and builds
 - [Mail](docs/mail.md), [Writing](docs/writing.md), [Triage and smart filters](docs/triage.md), [Notifications](docs/notifications.md)
 - [Keys](docs/keys.md) and [Limits](docs/limits.md)
 - [Privacy](docs/privacy.md), [Updates](docs/updates.md), [Sync and Gmail quota](docs/sync-and-quota.md)
