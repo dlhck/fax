@@ -18,6 +18,8 @@ cargo run --release
 
 A build from source has no Google client. At the first start, Fax shows a setup screen. Do the steps of [Google setup](#google-setup) and import the JSON file of Google. You can also click **Paste the client ID and the secret instead**, paste both and click **Save**. Or import a setup file of your organization (see [Setup file](#setup-file)). Fax saves the client secret in the macOS keychain and the client ID in `~/Library/Application Support/fax/config.json` with mode 0600. Then click **Continue with Google** and sign in in your browser.
 
+To see Fax before you make a client, click **Try with demo mail** on the setup screen. This shows the app with invented mail. It needs no account, sends no mail and saves no setting. **Connect Gmail** in the sidebar goes back to the setup screen.
+
 `scripts/build-app` builds `Fax.app` in `dist/`. See [Builds with a Google client](#builds-with-a-google-client).
 
 ## Google setup

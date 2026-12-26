@@ -199,8 +199,7 @@ fn main() {
                 }
                 while let Ok(urls) = opened_urls.recv().await {
                     let _ = window.update(cx, |_, window, cx| {
-                        let fax = accounts.read(cx).active(cx);
-                        fax.update(cx, |fax, cx| fax.open_urls(urls, window, cx))
+                        accounts.update(cx, |accounts, cx| accounts.open_urls(urls, window, cx))
                     });
                 }
             })

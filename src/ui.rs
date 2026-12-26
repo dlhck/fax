@@ -43,6 +43,7 @@ mod attach_preview;
 mod bulk;
 mod confirm;
 mod context_menu;
+mod demo_mail;
 mod drafts;
 mod edit_keys;
 mod external;
@@ -3633,6 +3634,7 @@ impl Fax {
                     .children(self.render_smart_nav(p, cx))
                     .child(self.render_label_nav(p, cx)),
             )
+            .children(self.render_demo_mail(p, cx))
             .children(self.in_updates(cx, |fax, cx| fax.render_update(p, cx)))
             .children(self.render_offline(p))
             .children(self.render_outbox_line(p, cx))

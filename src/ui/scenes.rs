@@ -25,6 +25,7 @@ mod attachments;
 mod compose;
 mod confirm;
 mod context_menu;
+mod demo_mail;
 mod drafts;
 mod edit_keys;
 mod editor_checks;
@@ -63,6 +64,7 @@ const FEATURES: &[&[Scene]] = &[
     compose::SCENES,
     confirm::SCENES,
     context_menu::SCENES,
+    demo_mail::SCENES,
     drafts::SCENES,
     edit_keys::SCENES,
     editor_checks::SCENES,
@@ -248,18 +250,9 @@ const SETTLE: Duration = Duration::from_millis(1500);
 const FRAME: Duration = Duration::from_millis(100);
 
 impl Fax {
-    /// The app with the fixture data. It makes no network calls and reads
+    /// A session with the fixture data. It makes no network calls and reads
     /// no credentials. A Gmail call fails with a status message.
-    pub fn demo(
-        scene: &'static Scene,
-        screenshot: Option<PathBuf>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        // Before the first editor opens. See `editor::keep_painting`.
-        if screenshot.is_some() {
-            editor::set_capture();
-        }
+    pub(super) fn with_fixture(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut fax = Fax::new(Err("Demo mode".into()), None, window, cx);
         let fixture = demo::fixture();
         fax.gmail = Some(Arc::new(Gmail::offline()));
@@ -294,7 +287,21 @@ impl Fax {
         fax.demo_drafts(false, cx);
         fax.status = "Demo data".into();
         fax.setup.demo_key = Some(crate::config::KeySource::Keychain);
+        fax
+    }
 
+    /// The app with the fixture data plays the steps of `scene`.
+    pub fn demo(
+        scene: &'static Scene,
+        screenshot: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        // Before the first editor opens. See `editor::keep_painting`.
+        if screenshot.is_some() {
+            editor::set_capture();
+        }
+        let fax = Fax::with_fixture(window, cx);
         let progress = Arc::new(AtomicUsize::new(0));
         if screenshot.is_some() {
             watchdog(scene, progress.clone());
