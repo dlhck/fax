@@ -1,6 +1,6 @@
 [package]
 name = "fax-mail"
-version = "0.10.1"
+version = "0.10.2-preview.1"
 edition = "2024"
 description = "A native Gmail client for macOS"
 license = "Apache-2.0"
