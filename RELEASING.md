@@ -78,7 +78,7 @@ When the certificate expires, make a new one for the same Apple team and replace
    - stops when the tag is not `v` and the version in `Cargo.toml`, when the version is not `MAJOR.MINOR.PATCH` or `MAJOR.MINOR.PATCH-preview.N`, or when a secret or a variable is not set;
    - builds `Fax.app` with `scripts/build-app` and the public key, and without a Google client;
    - stops when the binary contains a Google client ID (`.apps.googleusercontent.com`) or client secret (`GOCSPX-`);
-   - signs `Fax.app` with the Developer ID, sends it to Apple, waits for the answer and puts the ticket into the app (`scripts/sign-app`). This usually takes a few minutes. The step stops after 45 minutes, or when Apple does not accept the app, and prints the log of Apple;
+   - adds the share extension, signs it and `Fax.app` with the Developer ID, sends it to Apple, waits for the answer and puts the ticket into the app (`scripts/sign-app`). This usually takes a few minutes. The step stops after 45 minutes, or when Apple does not accept the app, and prints the log of Apple;
    - makes `Fax.tar.gz` and signs it with the release key;
    - reads the archive back with the code of the app: the signature, the extract, the version and the bundle id in `Info.plist`, and then the code signature and the ticket of Apple in the result. An archive that the app would refuse stops the release here, not on the Mac of a user. A link or a special file in the bundle stops it with "The archive has a link or a special file";
    - makes the disk image `Fax-<version>.dmg` (volume "Fax", with `Fax.app` and a link to `/Applications`) with `hdiutil`, and checks it with `hdiutil verify`;

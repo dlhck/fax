@@ -27,6 +27,7 @@ Fax is a keyboard-first Gmail client for macOS. It is written in Rust and draws 
 - **Works offline.** Archive, star, label and send without a connection. The changes wait on your Mac until it is back.
 - **Several accounts.** Change between your Gmail accounts with `⌘1` to `⌘9`. All of them stay in sync. See [which Google client you need](docs/setup.md#several-accounts).
 - **Markdown composer.** Write in Markdown, with your Gmail signatures and templates. You can undo a send or [send later](docs/writing.md).
+- **Share from other apps.** Send a file from Finder or a link from Safari to a new message with the Share menu. See [Share from another app](docs/writing.md#share-from-another-app).
 - **Calendar invites.** Answer an invite next to the agenda of that day.
 - **Optional AI sorting.** With a [Jev](docs/setup.md#jev) key, Fax sorts the 50 newest inbox threads into "Action required" and "Everything else". You can also describe a [smart filter](docs/triage.md#smart-filters) in plain words. Without a key, Fax sends no mail to an AI service.
 

@@ -48,3 +48,11 @@ jobs:
       - name: release-build
         if: ${{ !cancelled() && steps.clippy.outcome != 'skipped' }}
         run: cargo build --locked --offline --release
+      # A release adds the share extension when it signs the app. Build it here
+      # too, so that an error shows in the pull request.
+      - name: share-extension
+        if: ${{ !cancelled() && steps.clippy.outcome != 'skipped' }}
+        run: |
+          scripts/build-app
+          mkdir "$RUNNER_TEMP/share"
+          scripts/add-share-extension dist/Fax.app TESTTEAM00 "$RUNNER_TEMP/share"

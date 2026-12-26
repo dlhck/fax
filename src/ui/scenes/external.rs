@@ -46,6 +46,11 @@ pub const SCENES: &[Scene] = &[
         steps: &[Do(&OpenUrl("fax://compose?attachment=example.txt"))],
     },
     Scene {
+        name: "url-share",
+        about: "A new message with the files and the link that another app shared",
+        steps: &[Do(&OpenUrl("fax://share?id=0B7C6C4E-63D5-4F0B-9A55-2C6B9E1D0F3A"))],
+    },
+    Scene {
         name: "url-compose-busy",
         about: "A Fax link leaves the open message in place",
         steps: &[Do(COMPOSE), Do(SEARCH)],

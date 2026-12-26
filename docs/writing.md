@@ -33,6 +33,16 @@ Use a `fax://` link to fill a new message or a search in Fax. In Shortcuts, pass
 - Use percent encoding for values. Encode a space as `%20`. Both `+` and `%2B` give a plus sign. Fax accepts up to 16 KiB for the URL, 8 KiB for the decoded body and 1 KiB for each other decoded value. Fax rejects unknown or repeated fields, including file and attachment fields.
 - Open the link while signed in. If the composer, settings or a dialog is already open, close it before you try again. Closing a message filled by a link discards it if you have made no edits. After your first edit, the usual draft rules apply. Use the controls in Fax to send, schedule or discard it.
 
+## Share from another app
+
+Click **Share** in Finder, Safari or another app, and choose **Fax**. Fax opens a new message with the files or the web link. You write the rest and send it in Fax. A share never sends mail.
+
+- **Turn it on.** If Fax is not in the Share menu, turn it on in System Settings, in the list of the Share extensions. Only a release and a build with a Developer ID have this entry.
+- **Files.** The usual [limits](#compose) apply: Gmail sends at most 25 MB of files, and Fax attaches no folders and no links to files. Fax attaches the file as it was when you shared it. A later change of the original does not matter.
+- **Links.** Fax takes `http` and `https` links only, and does not load the page.
+- **When Fax is not ready.** Sign in first, and close the open message, the settings or the dialog. Fax drops a share that it cannot open. Share again after that.
+- **Close.** A message with only a shared link closes without a draft if you did not edit it. A message with a shared file becomes a draft, as with each attachment.
+
 ## From address
 
 If your Gmail account has more than one send-as address, the composer has a From row above To, and the reply box has the From address next to its paperclip. Click it or press `⌘⇧F` to choose another address. Up, Down and Enter move in the list, and Escape closes it.

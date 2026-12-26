@@ -117,6 +117,23 @@ pub fn file(path: &Path) -> Result<Attached> {
     })
 }
 
+/// The file at `path` with its bytes, for a file that goes away after this.
+/// A file with more than `left` bytes does not fit into the message.
+pub fn file_in_memory(path: &Path, left: u64) -> Result<Attached> {
+    let mut file = file(path)?;
+    if file.size > left {
+        bail!(
+            "{} is not attached: Gmail sends at most {} of files",
+            file.name,
+            attachments::size(MAX_FILES)
+        );
+    }
+    if let Source::Path { path, modified } = &file.source {
+        file.source = Source::Bytes(Arc::new(read(path, &file, *modified)?));
+    }
+    Ok(file)
+}
+
 /// The bytes of a local file at send. It must be as it was at attach.
 fn read(path: &Path, file: &Attached, modified: Option<SystemTime>) -> Result<Vec<u8>> {
     guard(path)?;

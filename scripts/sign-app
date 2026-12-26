@@ -1,5 +1,6 @@
 #!/bin/sh
-# Sign an app with a Developer ID, notarize it and staple the ticket.
+# Add the share extension to an app, sign both with a Developer ID, notarize the
+# app and staple the ticket.
 #
 #   scripts/sign-app <app>
 #
@@ -21,9 +22,26 @@ if [ $# -ne 1 ] || [ ! -d "$1" ]; then
     exit 2
 fi
 app=$1
+root=$(cd "$(dirname "$0")/.." && pwd)
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
 
-codesign --force --options runtime --timestamp --sign "$FAX_SIGN_IDENTITY" "$app"
-codesign --verify --strict --verbose=2 "$app"
+# The Team ID of the identity is in each signature that it makes.
+cp /usr/bin/true "$work/team"
+codesign --force --timestamp=none --sign "$FAX_SIGN_IDENTITY" "$work/team"
+team=$(codesign -d --verbose=2 "$work/team" 2>&1 | sed -n 's/^TeamIdentifier=//p')
+if [ -z "$team" ] || [ "$team" = "not set" ]; then
+    echo "The identity has no Team ID. It is not a Developer ID." >&2
+    exit 1
+fi
+
+# Sign from the inside to the outside: the app seals the signed extension.
+"$root/scripts/add-share-extension" "$app" "$team" "$work"
+codesign --force --options runtime --timestamp --sign "$FAX_SIGN_IDENTITY" \
+    --entitlements "$work/extension.plist" "$app/Contents/PlugIns/FaxShare.appex"
+codesign --force --options runtime --timestamp --sign "$FAX_SIGN_IDENTITY" \
+    --entitlements "$work/app.plist" "$app"
+codesign --verify --strict --deep --verbose=2 "$app"
 
 if [ -n "${FAX_NOTARY_PROFILE:-}" ]; then
     set -- --keychain-profile "$FAX_NOTARY_PROFILE"
@@ -34,8 +52,6 @@ else
     exit 0
 fi
 
-work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
 ditto -c -k --keepParent "$app" "$work/app.zip"
 # notarytool can end with status 0 for an app that Apple refused, so read the
 # status from its answer.

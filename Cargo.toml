@@ -30,7 +30,7 @@ markdown = "1.0.0"
 # The screenshot of a scene reads the window number of its own window.
 objc2 = "0.6.5"
 # Notifications for new mail and the Dock badge. GPUI already builds these crates.
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSBundle", "NSError", "NSObject", "NSString"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSBundle", "NSError", "NSFileManager", "NSObject", "NSString", "NSURL"] }
 objc2-user-notifications = { version = "0.3.2", default-features = false, features = ["std", "bitflags", "block2", "UNNotification", "UNNotificationContent", "UNNotificationRequest", "UNNotificationResponse", "UNNotificationSettings", "UNNotificationSound", "UNNotificationTrigger", "UNUserNotificationCenter"] }
 rand = "0.10.4"
 raw-window-handle = "0.6.2"
