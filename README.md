@@ -63,14 +63,9 @@ You need macOS 13 or later, Rust stable and the Xcode Command Line Tools.
 
 1. Download `Fax-<version>.dmg` from the [latest release](https://github.com/dlhck/fax/releases/latest). `SHA256SUMS` has its SHA-256.
 2. Open the disk image and drag `Fax.app` to `Applications`.
-3. Open Fax. macOS blocks it the first time, because the project has no Apple Developer ID and the app has only an ad-hoc signature.
-4. Open **System Settings › Privacy & Security** and click **Open Anyway** next to the message about Fax.
+3. Open Fax. macOS asks once if you want to open an app from the internet. Click **Open**.
 
-You can also remove the quarantine attribute in Terminal. Do this only for an app that you downloaded from the release page of `dlhck/fax`:
-
-```sh
-xattr -dr com.apple.quarantine /Applications/Fax.app
-```
+Apple notarized each release after 0.10.1. macOS blocks 0.10.1 and older versions at the first start: open **System Settings › Privacy & Security** and click **Open Anyway** next to the message about Fax.
 
 After that, Fax [updates itself](docs/updates.md) when you click Install. It checks an Ed25519 signature first.
 

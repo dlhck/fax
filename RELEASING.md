@@ -11,7 +11,7 @@ The workflow "Release" (`.github/workflows/release.yml`) makes the release when 
 
 A release has no Google client. Each user creates a client and types it on the setup screen of the app (see "Google setup" in `docs/setup.md`). The workflow gets no Google secret, and it stops when the binary contains a Google client ID or client secret.
 
-The project has no Apple Developer ID. A release has an ad-hoc signature. So macOS blocks it at the first start ("Install a release" in `README.md` tells users how to open it), and macOS asks again for the keychain items of Fax after each update.
+A release has a Developer ID signature, and Apple notarizes it. The workflow stops when a credential is missing or when Apple does not accept the app. 0.10.1 and older versions have an ad-hoc signature.
 
 ## Set up the release key once
 
@@ -35,6 +35,33 @@ The release key is an Ed25519 key pair. The private key signs each release. The 
 
 Never put the private key in the repository, in an issue, in a chat, in a log or in a build. The workflow passes it only to the step "Sign", and the tool never prints it.
 
+## Set up the Apple signature once
+
+You need an active membership in the Apple Developer Program.
+
+1. Make the certificate. In Keychain Access, choose **Certificate Assistant › Request a Certificate From a Certificate Authority**, and save the request to disk. On the [certificates page](https://developer.apple.com/account/resources/certificates/list), add a certificate of the type **Developer ID Application**, and upload the request. Download the certificate and open it.
+2. In Keychain Access, under **My Certificates**, export the certificate with its private key as a `.p12` file with a strong password.
+3. Make the notary key. In [App Store Connect](https://appstoreconnect.apple.com/access/integrations/api), under **Users and Access › Integrations**, generate a **team key** with the role **Developer**. Download the `.p8` file. Apple gives it only once. Note the Key ID and the Issuer ID.
+4. Put the two files and the password into the password manager.
+5. Set the three secrets in the environment `release`, not in the repository. `gh` asks for the password, so that it does not go into the shell history:
+
+   ```sh
+   base64 -i certificate.p12 | gh secret set FAX_SIGN_CERTIFICATE --env release
+   gh secret set FAX_SIGN_CERTIFICATE_PASSWORD --env release
+   gh secret set FAX_NOTARY_KEY --env release < AuthKey_XXXXXXXXXX.p8
+   ```
+
+6. Set the two variables. They are not secret:
+
+   ```sh
+   gh variable set FAX_NOTARY_KEY_ID --body <Key ID>
+   gh variable set FAX_NOTARY_ISSUER_ID --body <Issuer ID>
+   ```
+
+7. Delete the `.p12` and `.p8` files from the disk.
+
+When the certificate expires, make a new one for the same Apple team and replace the first two secrets. Never release with the certificate of another team: the apps in use refuse such an update.
+
 ## Make a release
 
 1. Set the new version in `Cargo.toml` (`version = "0.2.0"`), run `cargo build` to update `Cargo.lock`, and merge the change into `main` with a pull request.
@@ -48,11 +75,12 @@ Never put the private key in the repository, in an issue, in a chat, in a log or
 
 3. Approve the job of the environment `release` in the Actions tab, if it has a reviewer.
 4. The workflow:
-   - stops when the tag is not `v` and the version in `Cargo.toml`, when the version is not `MAJOR.MINOR.PATCH` or `MAJOR.MINOR.PATCH-preview.N`, or when `FAX_UPDATE_PUBLIC_KEY` is not set;
-   - builds `Fax.app` with `scripts/build-app`, the public key and an ad-hoc signature, and without a Google client;
+   - stops when the tag is not `v` and the version in `Cargo.toml`, when the version is not `MAJOR.MINOR.PATCH` or `MAJOR.MINOR.PATCH-preview.N`, or when a secret or a variable is not set;
+   - builds `Fax.app` with `scripts/build-app` and the public key, and without a Google client;
    - stops when the binary contains a Google client ID (`.apps.googleusercontent.com`) or client secret (`GOCSPX-`);
-   - makes `Fax.tar.gz` and signs it;
-   - reads the archive back with the code of the app: the signature, the extract, the version and the bundle id in `Info.plist`, and then `codesign --verify --strict --deep` on the result. An archive that the app would refuse stops the release here, not on the Mac of a user. A link or a special file in the bundle stops it with "The archive has a link or a special file";
+   - signs `Fax.app` with the Developer ID, sends it to Apple, waits for the answer and puts the ticket into the app (`scripts/sign-app`). This usually takes a few minutes. The step stops after 45 minutes, or when Apple does not accept the app, and prints the log of Apple;
+   - makes `Fax.tar.gz` and signs it with the release key;
+   - reads the archive back with the code of the app: the signature, the extract, the version and the bundle id in `Info.plist`, and then the code signature and the ticket of Apple in the result. An archive that the app would refuse stops the release here, not on the Mac of a user. A link or a special file in the bundle stops it with "The archive has a link or a special file";
    - makes the disk image `Fax-<version>.dmg` (volume "Fax", with `Fax.app` and a link to `/Applications`) with `hdiutil`, and checks it with `hdiutil verify`;
    - makes `SHA256SUMS`;
    - creates the GitHub Release with notes that GitHub makes from the pull requests, and the four files.
@@ -98,7 +126,7 @@ The tests cover the parts: the signature, the archive reader, the swap and the r
 
 1. Do "Set up the release key once".
 2. Release `v0.2.0` (the first version with the install).
-3. Download `Fax-0.2.0.dmg` from the release page in Safari. Check it against `SHA256SUMS` with `shasum -a 256`. Open it, and drag `Fax.app` to the `Applications` link. Open Fax. macOS blocks an app with an ad-hoc signature: open **System Settings › Privacy & Security** and click **Open Anyway**. Expected: the setup screen, because a release has no Google client. Type your client ID and client secret, and sign in.
+3. Download `Fax-0.2.0.dmg` from the release page in Safari. Check it against `SHA256SUMS` with `shasum -a 256`. Open it, and drag `Fax.app` to the `Applications` link. Open Fax. Expected: macOS asks once if you want to open an app from the internet. Click **Open**. Expected: the setup screen, because a release has no Google client. Type your client ID and client secret, and sign in.
 4. In Fax, press `⌘,`. Expected: "Version 0.2.0".
 5. Release `v0.2.1`.
 6. In Fax, press `⌘⇧U`. Expected: the notice "Fax 0.2.1 is available" with Release notes and Install.
@@ -106,6 +134,6 @@ The tests cover the parts: the signature, the archive reader, the swap and the r
 8. Click **Restart**. Expected: the status line says "Send or close the message first, then restart". Close the message, and discard it.
 9. Click **Restart**. Expected: Fax quits and opens again in a few seconds. `⌘,` shows "Version 0.2.1". macOS shows no Gatekeeper prompt.
 10. In Terminal: `xattr -l /Applications/Fax.app` shows no `com.apple.quarantine`, and `codesign --verify --strict --deep /Applications/Fax.app` passes. `ls -a /Applications | grep fax-update` shows nothing.
-11. **Keychain check.** Expected: after the restart, macOS asks for access to the keychain items of Fax (the Google token, and the Jev key if you added one), because a build with an ad-hoc signature is a new program for the keychain. Click **Always Allow**. Fax then works as before, without a new sign-in. If macOS does not ask, or if Fax asks you to sign in again, correct "Keychain" in `docs/updates.md`.
+11. **Keychain check.** Expected: after the restart, macOS does not ask for access to the keychain items of Fax, and Fax works without a new sign-in. An update from 0.10.1 or an older version is different: macOS asks once for each item. Click **Always Allow**. If you see something else, correct "Keychain" in `docs/updates.md`.
 12. **Read-only place.** Copy `Fax.app` to `~/Downloads` with Finder, run `xattr -w com.apple.quarantine "0081;00000000;Safari;" ~/Downloads/Fax.app`, and open it from there. If macOS runs it from a translocated copy, the notice of a newer release says "Fax runs from a read-only place. Move it to Applications" and offers only Release notes.
 13. **Bad signature.** Optional, before the repository has users: make a full release `v0.2.2` by hand, without the workflow, with a changed `Fax.tar.gz` and the `.sig` of `v0.2.1`. Install must fail with "The signature of the update is not valid", and `/Applications/Fax.app` must stay 0.2.1. Then delete that release and its tag, and do not use 0.2.2 again.

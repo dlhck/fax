@@ -1,7 +1,8 @@
 # Release Fax for a tag `v<version>`. See RELEASING.md.
 # The tag must be the version in Cargo.toml. The workflow builds Fax.app with
 # scripts/build-app, without a Google client and with the public release key.
-# It makes Fax.tar.gz (for the update of the app), signs it with the release
+# scripts/sign-app signs the app with the Developer ID, and Apple notarizes it.
+# The workflow makes Fax.tar.gz (for the update of the app), signs it with the release
 # key, reads it back with the reader of the app and checks the code signature
 # of the result. Then it makes Fax-<version>.dmg (for the first install) and
 # SHA256SUMS, and creates a GitHub Release with these files and
@@ -13,7 +14,9 @@
 # when the binary contains a Google client ID or client secret.
 #
 # The job runs in the environment "release". Its secret FAX_UPDATE_PRIVATE_KEY
-# goes only to the step "Sign". The pull request CI never gets it.
+# goes only to the step "Sign the archive". The certificate and the key for
+# Apple go only to the step "Sign and notarize the app", which compiles nothing.
+# The pull request CI never gets a secret.
 name: Release
 
 on:
@@ -29,7 +32,7 @@ concurrency:
 jobs:
   release:
     runs-on: macos-15
-    timeout-minutes: 60
+    timeout-minutes: 90
     environment: release
     permissions:
       contents: write
@@ -50,6 +53,24 @@ jobs:
               echo "The version $version is not MAJOR.MINOR.PATCH or MAJOR.MINOR.PATCH-preview.N." >&2
               exit 1
           fi
+      - name: Check the credentials
+        # Before the build, so that a missing one does not cost a build. The step
+        # gets no secret, only true or false for each one.
+        env:
+          FAX_UPDATE_PRIVATE_KEY: ${{ secrets.FAX_UPDATE_PRIVATE_KEY != '' }}
+          FAX_SIGN_CERTIFICATE: ${{ secrets.FAX_SIGN_CERTIFICATE != '' }}
+          FAX_SIGN_CERTIFICATE_PASSWORD: ${{ secrets.FAX_SIGN_CERTIFICATE_PASSWORD != '' }}
+          FAX_NOTARY_KEY: ${{ secrets.FAX_NOTARY_KEY != '' }}
+          FAX_NOTARY_KEY_ID: ${{ vars.FAX_NOTARY_KEY_ID != '' }}
+          FAX_NOTARY_ISSUER_ID: ${{ vars.FAX_NOTARY_ISSUER_ID != '' }}
+          FAX_UPDATE_PUBLIC_KEY: ${{ vars.FAX_UPDATE_PUBLIC_KEY != '' }}
+        run: |
+          missing=$(env | sed -n 's/^\(FAX_[A-Z_]*\)=false$/\1/p')
+          if [ -n "$missing" ]; then
+              echo "Set these secrets and variables. See RELEASING.md." >&2
+              echo "$missing" >&2
+              exit 1
+          fi
       - name: Install Rust
         run: |
           rustup toolchain install stable --profile minimal
@@ -57,12 +78,7 @@ jobs:
       - name: Build Fax.app
         env:
           FAX_UPDATE_PUBLIC_KEY: ${{ vars.FAX_UPDATE_PUBLIC_KEY }}
-        run: |
-          if [ -z "$FAX_UPDATE_PUBLIC_KEY" ]; then
-              echo "Set the variable FAX_UPDATE_PUBLIC_KEY. See RELEASING.md." >&2
-              exit 1
-          fi
-          scripts/build-app --out dist
+        run: scripts/build-app --out dist
       - name: Check that the build has no Google client
         # A Google client ID ends with .apps.googleusercontent.com. A client
         # secret starts with GOCSPX-. The source has neither outside the tests.
@@ -71,11 +87,44 @@ jobs:
               echo "The binary contains a Google client. A release must not contain one." >&2
               exit 1
           fi
+      - name: Sign and notarize the app
+        # The certificate goes into a temporary keychain. The step deletes this
+        # keychain and the key files at its end, also when it fails.
+        env:
+          FAX_SIGN_CERTIFICATE: ${{ secrets.FAX_SIGN_CERTIFICATE }}
+          FAX_SIGN_CERTIFICATE_PASSWORD: ${{ secrets.FAX_SIGN_CERTIFICATE_PASSWORD }}
+          FAX_NOTARY_API_KEY: ${{ secrets.FAX_NOTARY_KEY }}
+          FAX_NOTARY_KEY_ID: ${{ vars.FAX_NOTARY_KEY_ID }}
+          FAX_NOTARY_ISSUER_ID: ${{ vars.FAX_NOTARY_ISSUER_ID }}
+        run: |
+          umask 077
+          keys=$(mktemp -d)
+          keychain="$keys/sign.keychain-db"
+          trap 'security delete-keychain "$keychain" || true; rm -rf "$keys"' EXIT
+          printf '%s' "$FAX_SIGN_CERTIFICATE" | base64 --decode > "$keys/certificate.p12"
+          printf '%s\n' "$FAX_NOTARY_API_KEY" > "$keys/notary.p8"
+          password=$(openssl rand -hex 32)
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$keys/certificate.p12" -k "$keychain" -f pkcs12 \
+              -P "$FAX_SIGN_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          # Without this, codesign asks for the password of the keychain.
+          security set-key-partition-list -S apple-tool:,apple:,codesign: \
+              -s -k "$password" "$keychain" > /dev/null
+          security list-keychains -d user -s "$keychain" login.keychain-db
+          identity=$(security find-identity -v -p codesigning "$keychain" |
+              sed -n 's/^.*) \([0-9A-F]\{40\}\) "Developer ID Application: .*/\1/p' | head -n 1)
+          if [ -z "$identity" ]; then
+              echo "FAX_SIGN_CERTIFICATE has no valid \"Developer ID Application\" certificate with its private key." >&2
+              exit 1
+          fi
+          FAX_SIGN_IDENTITY=$identity FAX_NOTARY_KEY="$keys/notary.p8" scripts/sign-app dist/Fax.app
       - name: Make the archive
         # A ustar archive without the AppleDouble files of macOS. The app reads
         # only regular files and directories from it.
         run: COPYFILE_DISABLE=1 tar --format ustar -czf dist/Fax.tar.gz -C dist Fax.app
-      - name: Sign
+      - name: Sign the archive
         env:
           FAX_UPDATE_PRIVATE_KEY: ${{ secrets.FAX_UPDATE_PRIVATE_KEY }}
         run: |
@@ -84,7 +133,7 @@ jobs:
       - name: Check the release as the app does
         # The signature with the public key of the build, the reader of the app,
         # the version and the bundle id in Info.plist, and the code signature
-        # of the extracted app.
+        # and the ticket of Apple of the extracted app.
         env:
           FAX_UPDATE_PUBLIC_KEY: ${{ vars.FAX_UPDATE_PUBLIC_KEY }}
         run: |
@@ -92,7 +141,8 @@ jobs:
           app=$(cargo run --release --locked --example update-key -- check \
               "${GITHUB_REF_NAME#v}" dist/Fax.tar.gz dist/Fax.tar.gz.sig \
               "$FAX_UPDATE_PUBLIC_KEY" "$RUNNER_TEMP/check")
-          codesign --verify --strict --deep --verbose=2 "$app"
+          codesign --verify --strict --deep --verbose=2 -R=notarized --check-notarization "$app"
+          xcrun stapler validate "$app"
       - name: Make the disk image
         # The volume "Fax" with Fax.app and a link to /Applications, compressed
         # (UDZO). hdiutil opens no window.

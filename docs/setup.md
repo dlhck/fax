@@ -150,6 +150,9 @@ FAX_GOOGLE_CLIENT_ID=… FAX_GOOGLE_CLIENT_SECRET=… scripts/build-app
 | `FAX_VERSION` | The version in `Info.plist`. Default: the version in `Cargo.toml`. |
 | `FAX_SIGN_IDENTITY` | A "Developer ID Application" identity in your keychain. Without it, the signature is ad hoc, and Gatekeeper blocks the app on other Macs. |
 | `FAX_NOTARY_PROFILE` | A profile of `xcrun notarytool store-credentials`. With `FAX_SIGN_IDENTITY`, the script notarizes the app and staples the ticket. |
+| `FAX_NOTARY_KEY`, `FAX_NOTARY_KEY_ID`, `FAX_NOTARY_ISSUER_ID` | In place of the profile: the path of an App Store Connect API key (`.p8`), its Key ID and its Issuer ID. |
+
+With `FAX_SIGN_IDENTITY`, the script calls `scripts/sign-app`, which signs and notarizes. You can also run `scripts/sign-app <app>` on an app that you built before.
 
 The workflow "Release" (`.github/workflows/release.yml`) runs the script for a tag `v<version>` and publishes the app on a GitHub Release. See [RELEASING.md](../RELEASING.md). The workflow "Build app" (`.github/workflows/build-app.yml`) is for a test build of any branch without a release. It uploads `Fax.zip` for 1 day. Both workflows build without a Google client, and both stop when the binary contains one.
 
