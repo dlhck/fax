@@ -1,7 +1,6 @@
 @font-face { font-family: Inter; src: url(fonts/inter.woff2) format("woff2"); font-weight: 400 700; font-display: swap; }
 @font-face { font-family: "Geist Mono"; src: url(fonts/geist-mono.woff2) format("woff2"); font-weight: 400 600; font-display: swap; }
 @font-face { font-family: Handjet; src: url(fonts/handjet.woff2) format("woff2"); font-weight: 400 600; font-display: swap; }
-@font-face { font-family: "Courier Prime"; src: url(fonts/courier-prime-bold.woff2) format("woff2"); font-weight: 700; font-display: swap; }
 /* Local fonts with the metrics of Inter, so that the page does not move when Inter arrives. Android has Roboto, not Arial.
    Inter gets wider at small sizes. So each weight has the factor for the size that the page uses it at. */
 @font-face { font-family: "Inter Arial"; src: local("Arial"), local("ArialMT"); font-weight: 400 500; size-adjust: 104%; ascent-override: 93.2%; descent-override: 23.2%; line-gap-override: 0%; }
@@ -20,7 +19,6 @@
   --fold: #e4dcca;
   --soft: #5d574b;
   --stamp: #0068b3;
-  --type: "Courier Prime", "Courier New", monospace;
   --mono: "Geist Mono", ui-monospace, monospace;
   --panel: 68px;
   --slot: 64px;
@@ -68,8 +66,8 @@ nav .start { padding: 8px 18px; border-radius: 99px; background: var(--ink); col
 .page + .page { border-top: 2px dashed var(--fold); }
 .tti { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 2px 24px; margin-bottom: clamp(48px, 7vw, 88px); font: 500 14px/1.4 var(--mono); color: var(--soft); }
 .date { min-width: 17ch; }
-h2 { max-width: 14em; overflow-wrap: break-word; font: 700 clamp(1.9rem, 5.2vw, 4rem)/1.05 var(--type); letter-spacing: -.05em; text-wrap: balance; }
-h3 { font: 700 1.4rem/1.2 var(--type); letter-spacing: -.04em; text-wrap: balance; }
+h2 { max-width: 14em; overflow-wrap: break-word; font-size: clamp(2.3rem, 5.6vw, 4.4rem); line-height: 1; letter-spacing: -.045em; font-weight: 650; text-wrap: balance; }
+h3 { font-size: 1.4rem; line-height: 1.2; letter-spacing: -.02em; font-weight: 650; text-wrap: balance; }
 .lead { max-width: 34em; margin-top: 20px; font-size: 1.2rem; text-wrap: pretty; }
 .after { max-width: 40em; margin-top: 32px; }
 kbd, code { font: 500 .86em var(--mono); }
@@ -77,8 +75,8 @@ kbd { font-family: system-ui, sans-serif; padding: .1em .4em; border: 1.5px soli
 
 .cover { padding-bottom: 80px; }
 .cover .tti { margin-bottom: clamp(20px, 4vw, 44px); }
-h1 { display: flex; align-items: flex-end; align-items: last baseline; gap: clamp(20px, 3.4vw, 44px); }
-.wordmark { margin-left: -.02em; font: 700 clamp(8rem, 29vw, 23rem)/.8 var(--type); letter-spacing: -.1em; }
+h1 { display: flex; align-items: flex-end; gap: clamp(20px, 3.4vw, 44px); font-weight: 650; }
+.wordmark { margin-left: -.06em; font-size: clamp(8rem, 29vw, 23rem); line-height: .8; letter-spacing: -.065em; }
 .tagline { padding-bottom: .1em; font-size: clamp(1.4rem, 3.1vw, 2.5rem); line-height: 1.15; letter-spacing: -.025em; font-weight: 500; }
 .form { display: grid; grid-template-columns: 3fr 2fr; margin-top: clamp(40px, 5vw, 64px); border: 2px solid; }
 .form dl > div { display: grid; grid-template-columns: 5em 1fr; align-items: baseline; padding: 11px 16px; }
@@ -123,7 +121,7 @@ h1 { display: flex; align-items: flex-end; align-items: last baseline; gap: clam
 .orders label { position: relative; display: grid; align-items: center; padding: 18px 20px; cursor: pointer; }
 .orders label + label { border-top: 2px solid; }
 .orders input { position: absolute; opacity: 0; }
-.orders b { display: block; margin-bottom: 2px; font: 700 1.4rem/1.2 var(--type); letter-spacing: -.04em; }
+.orders b { display: block; margin-bottom: 2px; font-size: 1.4rem; line-height: 1.2; letter-spacing: -.02em; font-weight: 650; }
 .orders label:has(:checked) { background: var(--ink); color: var(--paper); }
 .orders label:has(:focus-visible) { outline: 4px solid var(--blue); }
 .sorted { display: flex; flex-direction: column; min-width: 0; }
