@@ -27,6 +27,25 @@ pub fn photo() -> gpui_kit::Image {
     gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Svg, SVG.as_bytes().to_vec())
 }
 
+/// The logos of the invented companies, by the address of the sender.
+pub fn logos() -> [(&'static str, gpui_kit::Image); 7] {
+    [
+        ("news@example.com", "#1d4ed8", "<path d='M14 20h36M14 32h36M14 44h22' stroke='#fff' stroke-width='6'/>"),
+        ("hello@example.com", "#0f766e", "<path d='M10 48 26 20l10 17 7-10 12 21z' fill='#fff'/>"),
+        ("receipts@example.com", "#1e40af", "<path d='M16 24h26v12a13 13 0 0 1-26 0z' fill='#fff'/><path d='M42 28h6v8h-6' fill='none' stroke='#fff' stroke-width='4'/>"),
+        ("builds@example.com", "#18181b", "<path d='m16 22 12 10-12 10M34 44h14' fill='none' stroke='#4ade80' stroke-width='6'/>"),
+        ("club@example.com", "#c2410c", "<path d='M32 12 52 50H12z' fill='#fff'/><path d='m32 12 7 14-7 6-7-6z' fill='#fdba74'/>"),
+        ("billing@example.com", "#ffffff", "<path d='M20 46a11 11 0 0 1 1-22 14 14 0 0 1 26 5 9 9 0 0 1-2 17z' fill='#0284c7'/>"),
+        ("trips@example.com", "#be123c", "<path d='M10 38 54 14 42 50l-11-9-8 8v-12z' fill='#fff'/>"),
+    ]
+    .map(|(email, fill, mark)| {
+        let svg = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='64' height='64'><rect width='64' height='64' fill='{fill}'/>{mark}</svg>"
+        );
+        (email, gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Svg, svg.into_bytes()))
+    })
+}
+
 /// The signature of the send-as address billing@example.com.
 pub const BILLING_SIGNATURE: &str = "<p><b>Fernhill Billing</b><br>Invoices and payments<br>billing@example.com</p>";
 

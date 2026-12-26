@@ -65,6 +65,7 @@ A capture copies and pastes through a private pasteboard (`src/capture_pasteboar
 
 - The image is the window as macOS shows it, with the mail web view and the traffic lights. An image has 2560 × 1600 pixels on a Retina display. The window has 1280 × 800 points.
 - The traffic lights are grey, because a capture never makes its app active. This is not a defect of the app.
+- The sidebar is translucent, but the window of a capture has no desktop behind it. An image shows the tint without the blur, and the corners of the window are transparent. To see the blur, a person must start the app.
 - A capture can show a hover state when the real pointer is over the position of the hidden window. Use the `Hover` step for the hover state of a row.
 - The dates in the list are relative to today. The text of an older date changes each day. Compare images from the same day only.
 - A capture must never take the focus of the system. If it does, it gets the keys that the developer types. `src/focus_guard.rs` has the four barriers. If a capture prints `fax: capture took the focus at step <n>` (0 is before the first step), stop and find the cause. `scripts/screenshot` and `scripts/check-editor` stop at once and do not start the next scene.

@@ -1,4 +1,5 @@
 mod accounts;
+mod assets;
 mod attach;
 mod attachments;
 mod autosave;
@@ -19,6 +20,7 @@ mod ics;
 mod imap_idle;
 mod jev;
 mod key_log;
+mod logos;
 mod mail_html;
 mod mail_quote;
 mod mail_store;
@@ -107,7 +109,7 @@ fn main() {
     // A capture runs in the background: no Dock icon, no focus, no window
     // on a display.
     let background = demo.as_ref().is_some_and(|demo| demo.screenshot.is_some());
-    let mut app = gpui_kit::application().with_assets(gpui_kit::assets::AllAssets);
+    let mut app = gpui_kit::application().with_assets(assets::Assets);
     if background {
         app = app.with_windowing(WindowingRequest::Headless);
     }
@@ -150,8 +152,10 @@ fn main() {
             titlebar: Some(TitlebarOptions {
                 title: Some("Fax".into()),
                 appears_transparent: true,
-                traffic_light_position: Some(point(px(14.), px(14.))),
+                traffic_light_position: Some(point(px(17.), px(17.))),
             }),
+            // The desktop shows through the sidebar. See `Palette::window`.
+            window_background: WindowBackgroundAppearance::Blurred,
             show: !background,
             focus: !background,
             ..Default::default()

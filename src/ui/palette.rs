@@ -1023,6 +1023,9 @@ mod tests {
         // A sync keeps the thread in the results.
         cx.update_window(window, |_, _, cx| fax.update(cx, |fax, cx| fax.sync(cx))).unwrap();
         cx.read(|cx| assert_eq!(fax.read(cx).selected.as_deref(), Some("kickoff")));
+        // The first Escape closes the thread.
+        keys(cx, window, "escape");
+        cx.read(|cx| assert!(fax.read(cx).selected.is_none() && fax.read(cx).view != View::Inbox));
         keys(cx, window, "escape");
         cx.read(|cx| assert!(fax.read(cx).view == View::Inbox));
     }

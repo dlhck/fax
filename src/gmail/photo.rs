@@ -16,7 +16,7 @@ use crate::{focus_guard, net, oauth};
 
 const USERINFO: &str = "https://openidconnect.googleapis.com/v1/userinfo";
 /// The largest image, in bytes. Google sends a photo of 96 × 96 pixels.
-const MAX_BYTES: usize = 256 * 1024;
+pub const MAX_BYTES: usize = 256 * 1024;
 /// The largest width and height, in pixels.
 const MAX_SIDE: u32 = 1024;
 
@@ -77,7 +77,7 @@ fn allowed(url: &str) -> bool {
 }
 
 /// The format of an image that is in the limits.
-fn check(bytes: &[u8]) -> Result<ImageFormat> {
+pub fn check(bytes: &[u8]) -> Result<ImageFormat> {
     ensure!(bytes.len() <= MAX_BYTES, "The photo is too large");
     let (format, width, height) = size(bytes).context("The photo is not a PNG or a JPEG")?;
     ensure!(
@@ -88,7 +88,7 @@ fn check(bytes: &[u8]) -> Result<ImageFormat> {
 }
 
 /// The format, the width and the height from the header of a PNG or a JPEG.
-fn size(bytes: &[u8]) -> Option<(ImageFormat, u32, u32)> {
+pub fn size(bytes: &[u8]) -> Option<(ImageFormat, u32, u32)> {
     let u16_at = |at: usize| Some(u16::from_be_bytes(bytes.get(at..at + 2)?.try_into().ok()?));
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         let u32_at = |at: usize| Some(u32::from_be_bytes(bytes.get(at..at + 4)?.try_into().ok()?));

@@ -514,8 +514,7 @@ impl Fax {
         if self.scheduled.schedule.entries().is_empty() {
             return None;
         }
-        let color = self.nav_icon_color(&View::Scheduled, p);
-        Some(self.nav_item(View::Scheduled, icon("calendar-clock", color).into_any_element(), p, cx))
+        Some(self.nav_icon_item(View::Scheduled, "nav-scheduled", p, cx))
     }
 
     fn subject(&self, draft: &str) -> (String, String) {
@@ -546,7 +545,7 @@ impl Fax {
                 .py(px(10.))
                 .rounded(theme::RADIUS_8)
                 .cursor_pointer()
-                .when(index == self.scheduled.highlight, |row| row.bg(p.selected))
+                .when(index == self.scheduled.highlight, |row| row.bg(p.row_selected))
                 .hover(|row| row.bg(p.hover))
                 .pressable(p)
                 .on_click(cx.listener(move |this, _, _, cx| {

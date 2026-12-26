@@ -3,6 +3,7 @@
 Fax sends data to these services only:
 
 - **Google**: the OAuth sign-in (`accounts.google.com`, `oauth2.googleapis.com`) and the Gmail API (`gmail.googleapis.com`). All mail data comes from there, and all changes go there. While Fax runs, it also keeps one IMAP connection to `imap.gmail.com` as the signal for new mail. See [Instant new mail](#instant-new-mail). The Google Calendar API (`www.googleapis.com/calendar`) gets the answers to invites. See [Calendar invites](#calendar-invites).
+- **The favicon service of Google** (`www.google.com/s2/favicons`, which sends the image from `gstatic.com`): it gives the logo of a sender in the list. It gets the domain of the sender only. See [Sender logos](#sender-logos).
 - **TypeSafe**, only when a Jev key is set: for each new inbox thread, Fax sends your address and the sender, the recipients, the subject and the first 6,000 characters of the body of the newest message to `api.typesafe.ai`. See [Triage](triage.md#triage).
 - **Image hosts**: an open mail loads its remote images while **Show images in mails** is on (the default). The images of your Gmail signature load in the editor.
 - **Your browser** opens the links that you click.
@@ -34,6 +35,15 @@ The file also contains the list of each view after its last sync (the thread ids
 - The file also has the [outbox](writing.md#outbox): each message that you sent without a connection, as the full message with its recipients, subject, text, files and inline images, the id of its Gmail draft, the thread id and the time. A message stays in the file until Gmail accepts its send, or until you open it with **Edit** and the composer saves it as a draft, sends it or discards it. A message that Gmail refused stays until you edit it. The log on stderr has only counts and times of the outbox.
 - When messages wait in the outbox, the question of **Sign out** and **Remove client** says how many messages are not sent. A yes drops them, with the file. Signed in, **Clear local mail** keeps the outbox: it writes the messages into the new file. Signed out, its question also says how many messages it drops. When Google revoked the access, Fax deletes the file and the outbox, as at a sign-out.
 - Demo mode, a capture and a test build write no such file. Their store is in memory.
+
+## Sender logos
+
+Each row of the list has a tile with the logo of the sender. Fax asks the favicon service of Google for the logo of a domain, such as `example.com`. Without a logo, the tile shows the first letter of the name.
+
+- **What Google sees.** Google gets the domain of the sender and your IP address. It does not get the address, the name or the subject. The mail is in Gmail, so Google has this data already. Fax sends no request to the sender.
+- **No request** goes out for a mailbox provider such as `gmail.com`, or for the domain of your own address. The tiles of these senders show the letter.
+- **The files.** Fax keeps the logos in the folder `logos` in `~/Library/Caches/fax`, with one file for each domain. The names of the files show which domains wrote to you. Only your macOS user can read the folder. An empty file means that the domain has no logo. Fax asks again for a domain after 30 days. Sign-out deletes the folder.
+- Demo mode, a capture and a test build send no request for a logo.
 
 ## Instant new mail
 

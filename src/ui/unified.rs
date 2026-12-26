@@ -27,6 +27,7 @@ impl Global for Sessions {}
 pub(super) struct Place {
     top: ListOffset,
     keys: Vec<RowKey>,
+    wide: bool,
 }
 
 const GROUPS: [Group; 4] = [Group::Action, Group::Rest, Group::Unsorted, Group::Older];
@@ -169,6 +170,7 @@ impl Fax {
 
     /// Close the open thread, because another account shows in the unified list.
     pub(super) fn leave_thread(&mut self, cx: &mut Context<Self>) {
+        self.closed = None;
         if self.selected.is_none() {
             return;
         }
@@ -183,13 +185,14 @@ impl Fax {
     pub(super) fn give_place(&mut self) -> Place {
         let top = self.list.logical_scroll_top();
         self.list.reset(0);
-        Place { top, keys: std::mem::take(&mut self.row_keys) }
+        Place { top, keys: std::mem::take(&mut self.row_keys), wide: self.wide }
     }
 
     pub(super) fn take_place(&mut self, place: Place) {
         self.list.reset(place.keys.len());
         self.list.scroll_to(place.top);
         self.row_keys = place.keys;
+        self.wide = place.wide;
     }
 
     /// `j` and `k` in the unified list.
@@ -211,7 +214,7 @@ impl Fax {
         };
         let current = threads
             .iter()
-            .position(|(_, account, id)| *account == self.account && Some(id) == self.selected.as_ref());
+            .position(|(_, account, id)| *account == self.account && Some(id) == self.selected.as_ref().or(self.closed.as_ref()));
         let next = current.map_or(0, |at| at.saturating_add_signed(delta).min(last));
         let (row, account, id) = threads.swap_remove(next);
         self.list.scroll_to_reveal_item(row);
@@ -308,18 +311,19 @@ impl Fax {
             .collect();
         self.show_keys(keys);
         let rows = Rc::new(rows);
+        let wide = !self.pane_open();
         column.child(
             list(
                 self.list.clone(),
                 cx.processor(move |this, index: usize, _, cx| {
                     let p = p.no_tab_stops();
                     let row = match rows.get(index) {
-                        Some((account, row)) if *account == this.account => this.render_row(row, p, cx),
+                        Some((account, row)) if *account == this.account => this.render_row(row, wide, p, cx),
                         Some((account, row)) => match others.iter().find(|(other, _)| other == account) {
-                            Some((_, fax)) => fax.update(cx, |fax, cx| fax.render_row(row, p, cx)),
+                            Some((_, fax)) => fax.update(cx, |fax, cx| fax.render_row(row, wide, p, cx)),
                             None => div().into_any_element(),
                         },
-                        None => loading_row(index, p).into_any_element(),
+                        None => loading_row(index, wide, p).into_any_element(),
                     };
                     div().flex().flex_col().w_full().child(row).into_any_element()
                 }),
@@ -339,7 +343,7 @@ impl Fax {
     }
 }
 
-fn key(account: Account, id: &str) -> RowKey {
+pub(super) fn key(account: Account, id: &str) -> RowKey {
     RowKey::Thread(row_key(&account.notification(id)))
 }
 

@@ -13,6 +13,16 @@ impl Act for Hover {
     }
 }
 
+/// Scroll the list to its start.
+struct Top;
+
+impl Act for Top {
+    fn play(&self, fax: &mut Fax, _: &mut Window, cx: &mut Context<Fax>) {
+        fax.list.scroll_to(Default::default());
+        cx.notify();
+    }
+}
+
 /// Open an inbox view of one group, as a click in the sidebar does.
 struct Section(crate::ui::View);
 
@@ -85,13 +95,18 @@ impl Act for Wide {
 pub const SCENES: &[Scene] = &[
     Scene {
         name: "inbox",
-        about: "The inbox with both sections, no thread open",
+        about: "The inbox with both sections, no thread open: the list has the full width, with one line for each thread",
         steps: &[],
     },
     Scene {
+        name: "thread-closed",
+        about: "A thread opened and closed with Escape: the list has the full width again, and the row has the hover fill",
+        steps: &[Open("contract"), Press("escape")],
+    },
+    Scene {
         name: "thread",
-        about: "An HTML mail open, without the reply box",
-        steps: &[Open("weekly")],
+        about: "An HTML mail open, without the reply box, and the list at its start",
+        steps: &[Open("weekly"), Do(&Top)],
     },
     Scene {
         name: "thread-text",
@@ -117,6 +132,11 @@ pub const SCENES: &[Scene] = &[
         name: "row-hover",
         about: "The hover actions of one row, with another thread open",
         steps: &[Open("roadmap"), Do(&Hover("standup"))],
+    },
+    Scene {
+        name: "row-hover-list",
+        about: "The hover actions of one row of the full-width list, with no thread open",
+        steps: &[Do(&Hover("standup"))],
     },
     Scene {
         name: "view-action",

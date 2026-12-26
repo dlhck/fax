@@ -723,7 +723,10 @@ impl Fax {
                 .absolute()
                 .bottom(px(24.))
                 .left(super::SIDEBAR_WIDTH)
-                .w(super::LIST_WIDTH + px(2.))
+                .map(|place| match self.pane_open() {
+                    true => place.w(super::LIST_WIDTH + px(2.)),
+                    false => place.right(px(8.)),
+                })
                 .flex()
                 .justify_center()
                 .child(

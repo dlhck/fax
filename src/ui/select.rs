@@ -55,6 +55,11 @@ impl Selection {
         }
     }
 
+    /// The row that the last click or key changed.
+    pub(super) fn head(&self) -> Option<&str> {
+        self.head.as_deref()
+    }
+
     /// Select or deselect one row. A range starts there.
     fn toggle(&mut self, id: &str) {
         self.whole = None;
@@ -396,7 +401,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn escape_closes_the_picker_then_clears_the_selection_then_leaves_a_search(
+    fn escape_closes_the_picker_then_the_selection_then_the_thread_then_a_search(
         cx: &mut TestAppContext,
     ) {
         let (window, fax) = inbox(cx, true);
@@ -437,6 +442,39 @@ mod tests {
             assert!(matches!(fax.view, View::Search(_)));
         });
         press(cx, window, "escape");
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            assert!(fax.selected.is_none() && !fax.pane_open());
+            assert!(matches!(fax.view, View::Search(_)));
+        });
+        press(cx, window, "escape");
         cx.read(|cx| assert!(fax.read(cx).view == View::Inbox));
+    }
+
+    /// The pane opens with a thread. After Escape, the list has the full width, and the keys go
+    /// on from the closed thread.
+    #[gpui_kit::test]
+    fn the_keys_go_on_from_the_thread_that_escape_closed(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        let ids = cx.update_window(window, |_, _, cx| {
+            fax.update(cx, |fax, cx| {
+                let session = fax.gmail.clone().unwrap();
+                fax.set_view(View::Search("subject".into()), cx);
+                fax.take_page(run(fax), &session, Ok((refs(&["a", "b", "c"]), None)), cx);
+                fax.place(["a", "b", "c"].map(|id| fetched(id, "1", true)).into());
+                fax.order()
+            })
+        });
+        assert_eq!(ids.unwrap(), ["a", "b", "c"]);
+        cx.read(|cx| assert!(!fax.read(cx).pane_open()));
+        open(cx, window, "b");
+        cx.read(|cx| assert!(fax.read(cx).pane_open()));
+        press(cx, window, "escape");
+        cx.read(|cx| assert!(!fax.read(cx).pane_open()));
+        press(cx, window, "enter");
+        cx.read(|cx| assert_eq!(fax.read(cx).selected.as_deref(), Some("b")));
+        press(cx, window, "escape");
+        press(cx, window, "j");
+        cx.read(|cx| assert_eq!(fax.read(cx).selected.as_deref(), Some("c")));
     }
 }

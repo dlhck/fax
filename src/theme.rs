@@ -62,6 +62,10 @@ pub const WEIGHT_NORMAL: FontWeight = FontWeight::NORMAL;
 pub const WEIGHT_MEDIUM: FontWeight = FontWeight::MEDIUM;
 pub const WEIGHT_SEMIBOLD: FontWeight = FontWeight::SEMIBOLD;
 
+/// The part of the window that its own color covers. The blurred desktop has the rest. The
+/// tests check the text of the sidebar on a black and on a white desktop.
+const WINDOW_TINT: f32 = 0.82;
+
 /// An OKLCH color: lightness, chroma and hue in degrees.
 #[derive(Clone, Copy)]
 struct Oklch(f64, f64, f64);
@@ -120,7 +124,6 @@ const NEUTRAL_100: Oklch = Oklch(0.94, 0.008, 85.);
 const NEUTRAL_200: Oklch = Oklch(0.86, 0.007, 85.);
 const NEUTRAL_400: Oklch = Oklch(0.68, 0.008, 85.);
 const NEUTRAL_500: Oklch = Oklch(0.55, 0.007, 85.);
-const NEUTRAL_800: Oklch = Oklch(0.275, 0.005, 85.);
 const NEUTRAL_900: Oklch = Oklch(0.18, 0.004, 85.);
 const NEUTRAL_950: Oklch = Oklch(0.12, 0.003, 85.);
 // The surfaces: paper in light mode, ink in dark mode.
@@ -186,8 +189,13 @@ fn mix(a: Oklch, b: Oklch, t: f64) -> Hsla {
 
 #[derive(Clone, Copy)]
 pub struct Palette {
-    /// Window and sidebar.
+    /// The opaque ground below the panels, and the text of a tooltip.
     pub bg: Hsla,
+    /// The window and the sidebar: `bg` over the blurred desktop. Text on it needs the
+    /// palette of `on_window`.
+    pub window: Hsla,
+    /// The open row and a checked row of the list: a tint of `brand`.
+    pub row_selected: Hsla,
     /// Content panel.
     pub panel: Hsla,
     /// Dialogs, the composer and the reply box.
@@ -275,7 +283,6 @@ struct Tones {
     bg: Oklch,
     panel: Oklch,
     elevated: Oklch,
-    sidebar_active: Oklch,
     text: Oklch,
     text_secondary: Oklch,
     text_tertiary: Oklch,
@@ -293,7 +300,6 @@ const GRAPHITE_LIGHT: Tones = Tones {
     bg: Oklch(0.985, 0., 0.),
     panel: Oklch(0.991, 0., 0.),
     elevated: WHITE,
-    sidebar_active: Oklch(0.945, 0.002, 286.),
     text: Oklch(0.274, 0.006, 286.),
     text_secondary: Oklch(0.4, 0.014, 286.),
     text_tertiary: Oklch(0.505, 0.016, 286.),
@@ -311,7 +317,6 @@ const GRAPHITE_DARK: Tones = Tones {
     bg: BLACK,
     panel: Oklch(0.145, 0., 0.),
     elevated: Oklch(0.178, 0., 0.),
-    sidebar_active: Oklch(0.22, 0.002, 197.),
     text: Oklch(0.97, 0., 0.),
     text_secondary: Oklch(0.86, 0., 0.),
     text_tertiary: Oklch(0.69, 0., 0.),
@@ -329,7 +334,6 @@ const ORCHID_LIGHT: Tones = Tones {
     bg: Oklch(0.94, 0.027, 322.6),
     panel: Oklch(0.982, 0.01, 325.7),
     elevated: WHITE,
-    sidebar_active: Oklch(0.985, 0.006, 325.),
     text: Oklch(0.326, 0.116, 325.),
     text_secondary: Oklch(0.4, 0.1, 322.),
     text_tertiary: Oklch(0.48, 0.11, 335.),
@@ -347,7 +351,6 @@ const ORCHID_DARK: Tones = Tones {
     bg: Oklch(0.186, 0.019, 322.),
     panel: Oklch(0.228, 0.02, 307.5),
     elevated: Oklch(0.28, 0.022, 309.5),
-    sidebar_active: Oklch(0.262, 0.03, 330.),
     text: Oklch(0.981, 0.004, 301.4),
     text_secondary: Oklch(0.88, 0.031, 320.),
     text_tertiary: Oklch(0.75, 0.03, 320.),
@@ -365,7 +368,6 @@ const PAPER_LIGHT: Tones = Tones {
     bg: PAPER_WINDOW,
     panel: PAPER_PANEL,
     elevated: PAPER_RAISED,
-    sidebar_active: NEUTRAL_100,
     text: NEUTRAL_900,
     text_secondary: Oklch(0.37, 0.007, 85.),
     text_tertiary: Oklch(0.5, 0.008, 85.),
@@ -383,7 +385,6 @@ const PAPER_DARK: Tones = Tones {
     bg: NEUTRAL_900,
     panel: INK_PANEL,
     elevated: INK_RAISED,
-    sidebar_active: NEUTRAL_800,
     text: Oklch(0.955, 0.007, 85.),
     text_secondary: NEUTRAL_200,
     text_tertiary: Oklch(0.715, 0.008, 85.),
@@ -414,6 +415,8 @@ impl Palette {
     fn from_dark(scheme: Scheme, t: Tones) -> Self {
         Self {
             bg: solid(t.bg),
+            window: alpha(t.bg, WINDOW_TINT),
+            row_selected: alpha(t.brand, 0.22),
             panel: solid(t.panel),
             elevated: solid(t.elevated),
             menu: solid(t.elevated),
@@ -423,7 +426,7 @@ impl Palette {
             code: alpha(t.text, 0.07),
             field: alpha(t.text, 0.045),
             field_border: alpha(WHITE, 0.11),
-            sidebar_active: solid(t.sidebar_active),
+            sidebar_active: alpha(t.text, 0.12),
             border: alpha(WHITE, 0.075),
             border_strong: alpha(WHITE, 0.13),
             control_border: alpha(t.text, 0.4),
@@ -462,6 +465,8 @@ impl Palette {
     fn from_light(scheme: Scheme, t: Tones) -> Self {
         Self {
             bg: solid(t.bg),
+            window: alpha(t.bg, WINDOW_TINT),
+            row_selected: alpha(t.brand, 0.12),
             panel: solid(t.panel),
             elevated: solid(t.elevated),
             menu: solid(t.elevated),
@@ -471,7 +476,7 @@ impl Palette {
             code: alpha(t.text, 0.07),
             field: solid(t.elevated),
             field_border: alpha(t.text, 0.12),
-            sidebar_active: solid(t.sidebar_active),
+            sidebar_active: alpha(t.text, 0.08),
             border: alpha(t.text, 0.0975),
             border_strong: alpha(t.text, 0.18),
             control_border: solid(Oklch(0.62, t.text_tertiary.1, t.text_tertiary.2)),
@@ -511,6 +516,25 @@ impl Palette {
     /// This palette for controls that `Tab` skips.
     pub fn no_tab_stops(self) -> Self {
         Self { tab_stops: false, ..self }
+    }
+
+    /// This palette for text and icons on `window`. The desktop can be dark in light mode and
+    /// light in dark mode, so the muted text is stronger.
+    pub fn on_window(self) -> Self {
+        Self { text_tertiary: self.text_secondary, ..self }
+    }
+
+    /// The fill and the text of the tile of a sender without a logo. The same `key` always
+    /// gives the same hue.
+    pub fn tile(&self, key: &str) -> (Hsla, Hsla) {
+        const HUES: [f64; 8] = [18., 55., 95., 150., 200., 250., 290., 335.];
+        let sum = key.bytes().fold(0u32, |sum, byte| sum.wrapping_mul(31).wrapping_add(byte.into()));
+        let hue = HUES[sum as usize % HUES.len()];
+        if self.dark {
+            (solid(Oklch(0.34, 0.06, hue)), solid(Oklch(0.87, 0.08, hue)))
+        } else {
+            (solid(Oklch(0.92, 0.045, hue)), solid(Oklch(0.44, 0.11, hue)))
+        }
     }
 
     /// The ring of a control that the keyboard has. It is inside the control, so a
@@ -590,6 +614,22 @@ impl Palette {
     /// For a button with a fill while the pointer is down: a dark line below its top edge.
     pub fn pressed_shadow(&self) -> Vec<BoxShadow> {
         vec![top_line(alpha(BLACK, 0.08), 2.)]
+    }
+
+    /// For the round button that floats on the sidebar.
+    pub fn float_shadow(&self) -> Vec<BoxShadow> {
+        let shadow = |alpha_: f32, y: f32, blur: f32, spread: f32| BoxShadow {
+            color: alpha(BLACK, alpha_),
+            offset: point(px(0.), px(y)),
+            blur_radius: px(blur),
+            spread_radius: px(spread),
+            inset: false,
+        };
+        if self.dark {
+            vec![shadow(0.5, 1., 4., 0.), top_line(alpha(WHITE, 0.12), 1.)]
+        } else {
+            vec![shadow(0.06, 0., 0., 0.5), shadow(0.14, 1., 4., 0.)]
+        }
     }
 
     /// For a resting outline button. In dark mode its top edge is lighter. The fill is
@@ -703,6 +743,16 @@ pub fn load_fonts(cx: &App) {
         .expect("the bundled font loads");
 }
 
+/// "Reduce transparency" of the accessibility settings of macOS.
+fn reduce_transparency() -> bool {
+    use objc2::{class, msg_send, runtime::AnyObject};
+    // SAFETY: both methods take no arguments, and the shared workspace lives as long as the app.
+    unsafe {
+        let workspace: *mut AnyObject = msg_send![class!(NSWorkspace), sharedWorkspace];
+        msg_send![workspace, accessibilityDisplayShouldReduceTransparency]
+    }
+}
+
 /// Set the palette of the theme for the appearance and give the same tokens to
 /// the gpui-kit controls (inputs, scrollbars).
 pub fn apply(scheme: Scheme, appearance: WindowAppearance, cx: &mut App) {
@@ -710,7 +760,10 @@ pub fn apply(scheme: Scheme, appearance: WindowAppearance, cx: &mut App) {
         appearance,
         WindowAppearance::Dark | WindowAppearance::VibrantDark
     );
-    let p = Palette::new(scheme, dark);
+    let mut p = Palette::new(scheme, dark);
+    if reduce_transparency() {
+        p.window = p.bg;
+    }
     cx.set_global(p);
 
     Theme::change(
@@ -882,6 +935,7 @@ mod tests {
                 }
             }
             fills.push(("sidebar_active".into(), over(p.sidebar_active, p.bg)));
+            fills.push(("row_selected".into(), over(p.row_selected, p.panel)));
             let texts = [
                 ("text", p.text),
                 ("text_secondary", p.text_secondary),
@@ -927,6 +981,34 @@ mod tests {
             for (name, text, fill) in pairs {
                 let ratio = contrast(text.to_rgb(), fill.to_rgb());
                 assert!(ratio >= 4.5, "{mode}: {name} is {ratio:.2}:1");
+            }
+        }
+    }
+
+    /// The sidebar is translucent, so its text holds 4.5:1 on each desktop.
+    #[test]
+    fn sidebar_text_holds_contrast_on_each_desktop() {
+        for (mode, p) in palettes() {
+            let p = p.on_window();
+            for desktop in [solid(BLACK), solid(WHITE)] {
+                let window: Hsla = over(p.window, desktop).into();
+                for fill in [window.to_rgb(), over(p.sidebar_active, window), over(p.hover, window)] {
+                    for text in [p.text, p.text_secondary, p.text_tertiary] {
+                        let ratio = contrast(text.to_rgb(), fill);
+                        assert!(ratio >= 4.5, "{mode}: {} on {} is {ratio:.2}:1", css(text), css(fill.into()));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_initial_of_a_tile_holds_contrast() {
+        for (mode, p) in palettes() {
+            for key in ["a", "b", "c", "d", "e", "f", "g", "h"] {
+                let (fill, text) = p.tile(key);
+                let ratio = contrast(text.to_rgb(), fill.to_rgb());
+                assert!(ratio >= 4.5, "{mode}: {key} is {ratio:.2}:1");
             }
         }
     }
