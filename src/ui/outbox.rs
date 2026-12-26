@@ -1209,7 +1209,7 @@ mod tests {
             add(fax, None, false);
             assert!(!fax.confirm_drop(cx));
             assert_eq!(fax.status, "2 messages not sent. Import again to drop them");
-            assert_eq!(fax.drop_warning(cx).as_deref(), Some("2 messages not sent. Import again to drop them."));
+            assert_eq!(fax.drop_warning().as_deref(), Some("2 messages not sent. Import again to drop them."));
             assert!(fax.confirm_drop(cx));
             fax.sign_out(cx);
             assert!(fax.unsent.list.is_empty());

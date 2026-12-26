@@ -242,6 +242,12 @@ pub(super) struct Notice {
     hide: Option<Task<()>>,
 }
 
+impl Notice {
+    pub(super) fn since(&self) -> Instant {
+        self.since
+    }
+}
+
 /// What the button of a notice about a sent message does.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Reopen {

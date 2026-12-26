@@ -40,6 +40,9 @@ pub const CALENDAR_SCOPE: &str = "https://www.googleapis.com/auth/calendar.event
 /// The error when a stored token has fewer scopes than Fax asks for now.
 pub const NEW_PERMISSION: &str = "Fax needs a new permission. Sign in again.";
 
+/// The error when Google ended the session.
+pub const REVOKED: &str = "Google revoked the session. Sign in again.";
+
 /// The error of a sign-in when the user cleared a box of a required scope.
 const BOX_CLEARED: &str =
     "Google did not give Fax all the permissions. Continue with Google again and select all the boxes.";
@@ -253,7 +256,7 @@ impl Auth {
         let tokens: TokenResponse = match net::json(response) {
             Ok(tokens) => tokens,
             Err(error) if error.to_string().contains("invalid_grant") => {
-                bail!("Google revoked the session. Sign in again.")
+                bail!(REVOKED)
             }
             Err(error) => return Err(error),
         };
@@ -373,6 +376,7 @@ mod tests {
             google_client_id: "client".into(),
             google_client_secret: "secret".into(),
             client_from: crate::config::KeySource::Keychain,
+            own: false,
             typesafe_api_key: None,
             jev_key_from: None,
         };

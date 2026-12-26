@@ -147,6 +147,9 @@ pub(super) struct Setup {
     /// The user added a client of their own in this session and did not sign in yet. The
     /// sign-in then shows the last steps of the setup.
     pub(super) own_client: bool,
+    /// The setup screen shows while the account has a client: the user adds a client for
+    /// this account only.
+    pub(super) other_client: bool,
     /// The last sync failed because the Gmail API is off for the client.
     pub(super) gmail_off: bool,
     /// Demo mode has no configuration. This is its Jev key.
@@ -166,12 +169,14 @@ impl Setup {
     pub(super) fn close_form(&mut self) {
         self.form = None;
         self.paste = false;
+        self.other_client = false;
         self._events.clear();
     }
 
     /// A session starts.
     pub(super) fn connected(&mut self) {
         self.own_client = false;
+        self.other_client = false;
         self.gmail_off = false;
     }
 }
@@ -197,6 +202,25 @@ impl Fax {
         }
         self.setup.form = Some(Form { id, secret });
         cx.notify();
+    }
+
+    /// Show the setup screen for a client that only this account uses.
+    pub(super) fn open_other_client(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_setup(window, cx);
+        self.setup.other_client = true;
+        self.set_status("", cx);
+    }
+
+    /// Go back to the sign-in with the client that the account has. False when the setup
+    /// screen of `open_other_client` does not show.
+    pub(super) fn close_other_client(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.setup.other_client {
+            return false;
+        }
+        self.setup.close_form();
+        self.focus.focus(window, cx);
+        self.set_status("", cx);
+        true
     }
 
     /// The project of the Google client.
@@ -227,10 +251,9 @@ impl Fax {
         if self.fixture.is_some() {
             return self.set_status("Demo mode saves nothing", cx);
         }
-        if let Err(error) = config::save_client(&id, &secret) {
+        if let Err(error) = self.store_client(&id, &secret, cx) {
             return self.set_status(format!("Not saved: {error}"), cx);
         }
-        self.config = config::load();
         cx.emit(super::accounts::Request::Config);
         if self.config.is_ok() {
             self.setup.close_form();
@@ -354,17 +377,31 @@ impl Fax {
                     .gap_8()
                     .child(
                         heading(
-                            "Connect Gmail",
-                            format!(
-                                "{problem}Fax has no server. It connects to Gmail with a free Google \
-                                 client that belongs to you. You do this once."
-                            ),
+                            if self.setup.other_client { "Add a Google client for this account" } else { "Connect Gmail" },
+                            if self.setup.other_client {
+                                "Only this account uses the new client. The other accounts keep theirs.".into()
+                            } else {
+                                format!(
+                                    "{problem}Fax has no server. It connects to Gmail with a free Google \
+                                     client that belongs to you. You do this once."
+                                )
+                            },
                             p,
                         )
                         .flex_1()
                         .min_w_0(),
                     )
-                    .child(self.render_try_demo(p, cx)),
+                    .child(if self.setup.other_client {
+                        super::setup_file::button("setup-back", "Back", Some("Esc"), p.text, p)
+                            .flex_none()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.close_other_client(window, cx);
+                            }))
+                            .test_support()
+                            .into_any_element()
+                    } else {
+                        self.render_try_demo(p, cx).into_any_element()
+                    }),
             )
             .child(div().flex().gap_8().child(self.render_setup_agent(p, cx)).child(classic))
     }

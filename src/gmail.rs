@@ -2701,6 +2701,7 @@ mod tests {
             google_client_id: "id".into(),
             google_client_secret: "secret".into(),
             client_from: crate::config::KeySource::Keychain,
+            own: false,
             typesafe_api_key: None,
             jev_key_from: None,
         };

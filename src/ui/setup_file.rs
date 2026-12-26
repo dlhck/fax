@@ -48,10 +48,11 @@ fn may_open_panel() -> bool {
 
 /// What an import does on this Mac, one line for each part of the file.
 /// `client` is the Google client of this Mac and its source, `jev` the source of
-/// the Jev key.
+/// the Jev key. With `own`, the new client is for the account that shows only.
 fn effects(
     file: &SetupFile,
     client: Option<(&str, KeySource)>,
+    own: bool,
     jev: Option<KeySource>,
     signed_in: bool,
 ) -> Vec<String> {
@@ -63,6 +64,12 @@ fn effects(
                 "Not imported: the Google client comes from FAX_GOOGLE_CLIENT_ID.".into()
             }
             Some((id, _)) if id == new.id => "Replaces the secret of the same Google client.".into(),
+            Some(_) if own && signed_in => {
+                "Only this account uses the new Google client. Fax signs it out. The other accounts stay \
+                 signed in."
+                    .into()
+            }
+            Some(_) if own => "Only this account uses the new Google client. The other accounts keep theirs.".into(),
             Some((id, _)) if signed_in => {
                 format!("Replaces the Google client {id}. Fax signs you out.")
             }
@@ -152,7 +159,7 @@ impl Fax {
             cx.notify();
             return true;
         }
-        let setup_screen = self.gmail.is_none() && (self.config.is_err() || self.setup.own_client);
+        let setup_screen = self.gmail.is_none() && (self.config.is_err() || self.setup.own_client || self.setup.other_client);
         let settings = self.settings.is_some();
         if !modifiers.platform || !(setup_screen || settings) {
             return false;
@@ -309,7 +316,7 @@ impl Fax {
         }
         if let Some(client) = &file.client
             && !matches!(old, Some((_, KeySource::Env)))
-            && let Err(error) = config::save_client(&client.id, &client.secret)
+            && let Err(error) = self.store_client(&client.id, &client.secret, cx)
         {
             let error = format!("Fax did not import the Google client: {error}");
             return self.show_setup_file(Dialog::Error(error), window, cx);
@@ -321,13 +328,12 @@ impl Fax {
             let error = format!("Fax did not import the Jev key: {error}");
             return self.show_setup_file(Dialog::Error(error), window, cx);
         }
-        self.config = config::load();
+        self.config = config::load(self.account);
         let new = self.current_client().map(|(id, _)| id);
         // A new client signs out, also before Gmail loads: the scheduled and held
         // messages of the old account must not go out through the new client.
         if old.map(|(id, _)| id) != new {
             self.sign_out(cx);
-            cx.emit(Request::Client);
         }
         cx.emit(Request::Config);
         self.close_setup_file(window, cx);
@@ -351,7 +357,8 @@ impl Fax {
         cx.emit(Request::Remove);
     }
 
-    /// Remove the Google client of `config.json` and its secret, and sign out.
+    /// Remove the Google client of the account, or the one of `config.json`, and its
+    /// secret, and sign out the accounts that use it.
     pub(super) fn remove_client(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !matches!(self.current_client(), Some((_, KeySource::Keychain | KeySource::File))) {
             return;
@@ -359,13 +366,17 @@ impl Fax {
         if self.fixture.is_some() {
             return self.set_status("Demo mode saves nothing", cx);
         }
-        if let Err(error) = config::remove_client() {
+        let own = self.has_own_client();
+        let removed = if own { config::remove_own_client(self.account) } else { config::remove_client() };
+        if let Err(error) = removed {
             return self.set_status(format!("Client not removed: {error}"), cx);
         }
         self.close_settings(window, cx);
         self.sign_out(cx);
-        cx.emit(Request::Client);
-        self.config = config::load();
+        if !own {
+            cx.emit(Request::Client);
+        }
+        self.config = config::load(self.account);
         if self.config.is_err() {
             self.open_setup(window, cx);
         }
@@ -401,6 +412,14 @@ impl Fax {
                     )
                 }),
         );
+        let source = source.or_else(|| {
+            let several = client.is_some() && super::accounts::has_others(self.account, cx);
+            several.then_some(if self.has_own_client() {
+                "Only this account uses it."
+            } else {
+                "The accounts without their own client use it. An import adds a client for this account only."
+            })
+        });
         let row = match client {
             Some((id, _)) => row.help(id),
             None => row,
@@ -547,6 +566,7 @@ impl Fax {
                 let lines = effects(
                     file,
                     client.as_ref().map(|(id, from)| (id.as_str(), *from)),
+                    file.client.as_ref().is_some_and(|client| self.client_target(&client.id, cx).is_some()),
                     self.jev_key(),
                     self.gmail.is_some(),
                 );
@@ -575,7 +595,7 @@ impl Fax {
                                 div().text_color(p.text_secondary).child(line)
                             })),
                     )
-                    .when_some(self.drop_warning(cx), |body, warning| {
+                    .when_some(self.drop_warning(), |body, warning| {
                         body.child(
                             div()
                                 .flex()
@@ -704,7 +724,7 @@ mod tests {
     #[test]
     fn the_confirmation_says_what_the_import_adds_and_replaces() {
         assert_eq!(
-            effects(&file(true, true), None, None, false),
+            effects(&file(true, true), None, false, None, false),
             [
                 "Adds the Google client. You can then sign in.",
                 "Adds the Jev key to the keychain."
@@ -712,16 +732,16 @@ mod tests {
         );
         let old = Some(("1-old.apps.example.com", KeySource::Keychain));
         assert_eq!(
-            effects(&file(true, false), old, Some(KeySource::Keychain), true),
+            effects(&file(true, false), old, false, Some(KeySource::Keychain), true),
             ["Replaces the Google client 1-old.apps.example.com. Fax signs you out."]
         );
         assert_eq!(
-            effects(&file(true, false), old, None, false),
+            effects(&file(true, false), old, false, None, false),
             ["Replaces the Google client 1-old.apps.example.com."]
         );
         let same = Some((DEMO_ID, KeySource::Build));
         assert_eq!(
-            effects(&file(true, true), same, Some(KeySource::Keychain), true),
+            effects(&file(true, true), same, false, Some(KeySource::Keychain), true),
             [
                 "Replaces the secret of the same Google client.",
                 "Replaces the Jev key in the keychain."
@@ -733,14 +753,14 @@ mod tests {
     fn the_confirmation_names_what_the_import_cannot_change() {
         let env = Some(("1-env.apps.example.com", KeySource::Env));
         assert_eq!(
-            effects(&file(true, true), env, Some(KeySource::Env), true),
+            effects(&file(true, true), env, false, Some(KeySource::Env), true),
             [
                 "Not imported: the Google client comes from FAX_GOOGLE_CLIENT_ID.",
                 "Not imported: the Jev key comes from TYPESAFE_API_KEY."
             ]
         );
         assert_eq!(
-            effects(&file(false, true), None, Some(KeySource::File), false),
+            effects(&file(false, true), None, false, Some(KeySource::File), false),
             ["Not imported: the Jev key comes from config.json."]
         );
     }
@@ -883,6 +903,7 @@ mod app_tests {
                 google_client_id: "1-old.apps.example.com".into(),
                 google_client_secret: "old-secret".into(),
                 client_from: KeySource::Keychain,
+                own: false,
                 typesafe_api_key: None,
                 jev_key_from: None,
             };

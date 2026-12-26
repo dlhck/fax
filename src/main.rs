@@ -170,10 +170,9 @@ fn main() {
             })
             .detach();
         } else {
-            let config = config::load();
             let opening = gpui_kit::open_window(options, cx, |window, cx| {
                 cx.new(|cx| {
-                    let mut accounts = ui::accounts::Accounts::new(config, window, cx);
+                    let mut accounts = ui::accounts::Accounts::new(window, cx);
                     accounts.start(window, cx);
                     accounts
                 })

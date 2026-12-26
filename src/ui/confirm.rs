@@ -63,6 +63,8 @@ pub(super) struct Asked {
     lost: Option<String>,
     /// With more than one account, the account of the session.
     account: Option<String>,
+    /// The Google client is of the account only.
+    own_client: bool,
 }
 
 impl Asked {
@@ -86,8 +88,12 @@ impl Asked {
                 "Fax signs out the account and deletes its mail, its smart filters and its Fax \
                  signatures on this Mac. Your mail stays in Gmail. The other accounts stay in Fax."
             }
+            (Question::RemoveClient, Some(_)) if self.own_client => {
+                "Fax signs out this account and deletes its mail on this Mac. Your mail stays in \
+                 Gmail. The other accounts stay in Fax."
+            }
             (Question::RemoveClient, Some(_)) => {
-                "Fax signs out all accounts and deletes the mail that it keeps on this Mac. \
+                "Fax signs out all accounts without their own client and deletes their mail on this Mac. \
                  You need the client ID and its secret to sign in again."
             }
             (question, _) => question.text(),
@@ -112,7 +118,7 @@ impl Fax {
         let account = has_others(self.account, cx)
             .then(|| cx.global::<Directory>().get(self.account).map(|entry| entry.title().to_string()))
             .flatten();
-        self.asked = Some(Asked { question, lost, account });
+        self.asked = Some(Asked { question, lost, account, own_client: self.has_own_client() });
         self.focus.focus(window, cx);
         cx.notify();
     }

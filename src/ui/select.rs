@@ -156,6 +156,9 @@ impl Fax {
     }
 
     pub(super) fn toggle_row(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.view == View::Unified {
+            return;
+        }
         self.selection.toggle(id);
         cx.notify();
     }
@@ -163,6 +166,9 @@ impl Fax {
     /// Shift with `j` or `k`: extend the range. It does not open the threads, so that it
     /// loads no bodies and marks nothing as read.
     pub(super) fn extend_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if self.view == View::Unified {
+            return;
+        }
         let order = self.order();
         let from = self.selected.clone();
         let Some(head) = self.selection.extend(&order, from.as_deref(), delta) else {
@@ -187,6 +193,10 @@ impl Fax {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // The unified list has no selection, so each click opens the thread.
+        if self.view == View::Unified {
+            return self.select(id, window, cx);
+        }
         if modifiers.platform {
             return self.toggle_row(id, cx);
         }
@@ -205,7 +215,7 @@ impl Fax {
     /// `⌘A`: each row of the view that has data. When each one is selected already, the
     /// whole view, with the conversations that did not load.
     pub(super) fn select_all(&mut self, cx: &mut Context<Self>) {
-        if self.selection.whole.is_some() {
+        if self.selection.whole.is_some() || self.view == View::Unified {
             return;
         }
         let order = self.order();
@@ -218,7 +228,7 @@ impl Fax {
 
     /// The button of the list header that does `⌘A`.
     pub(super) fn render_select_all(&self, p: Palette, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
-        if self.view == View::Scheduled || self.search.is_open() {
+        if matches!(self.view, View::Scheduled | View::Unified) || self.search.is_open() {
             return None;
         }
         let button = icon_button("select-all", "list-checks", p)
