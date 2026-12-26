@@ -1,0 +1,263 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fax, a native Gmail client for macOS</title>
+<meta name="description" content="Fax is a keyboard-first Gmail client for macOS, written in Rust. Free and open source, with no server between you and Gmail.">
+<meta name="theme-color" content="#00aaff">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Fax, a native Gmail client for macOS">
+<meta property="og:description" content="Keyboard first, written in Rust, open source. No server between you and Gmail.">
+<!-- Absolute, because link previews need it. GitHub redirects this address to the custom domain. -->
+<meta property="og:image" content="https://dlhck.github.io/fax/img/social.png">
+<meta property="og:image:alt" content="The word Fax above the Fax inbox, which comes out of a black paper slot">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="img/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="img/icon-180.png">
+<link rel="preload" href="fonts/inter.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="style.css">
+<script>
+// The paper comes out of the slot only on a new visit to the top. A reload or a link to a section keeps its position.
+if (!location.hash && performance.getEntriesByType("navigation")[0]?.type === "navigate") document.documentElement.classList.add("feed");
+</script>
+</head>
+<body>
+<a class="skip" href="#cover">Skip to the fax</a>
+
+<!-- The slot is in two parts. The paper lies over the lower part and goes in below the upper part. -->
+<div class="slot-back" aria-hidden="true"><i></i></div>
+<header class="machine">
+  <div class="panel">
+    <p class="display" aria-hidden="true"><span id="display-text">Ready</span><span class="meter"><i id="meter"></i></span></p>
+    <nav aria-label="Main">
+      <button id="sound" type="button" aria-pressed="false">Sound off</button>
+      <a href="https://github.com/dlhck/fax/tree/main/docs">Docs</a>
+      <a href="https://github.com/dlhck/fax">GitHub</a>
+      <a class="start" href="https://github.com/dlhck/fax/releases/latest">Download</a>
+    </nav>
+  </div>
+  <div class="slot-front" aria-hidden="true"><i></i></div>
+</header>
+
+<main class="paper" id="paper">
+
+  <section class="page cover" id="cover" data-page="1">
+    <p class="tti"><span>From: Fax</span><span>To: You</span><span class="date"></span><span>Page 1 of 7</span></p>
+    <h1><span class="wordmark">Fax</span> <span class="tagline">A native Gmail client for&nbsp;macOS</span></h1>
+    <div class="form">
+      <dl>
+        <div><dt>To</dt><dd>Anyone with a Mac and too much Gmail</dd></div>
+        <div><dt>From</dt><dd><a href="https://github.com/dlhck">@dlhck</a></dd></div>
+        <div><dt>Re</dt><dd>Your inbox</dd></div>
+        <div><dt>Pages</dt><dd>7, including this one</dd></div>
+      </dl>
+      <ul class="ticks">
+        <li class="on"><span class="vh">Yes: </span>Keyboard first</li>
+        <li class="on"><span class="vh">Yes: </span>Written in Rust</li>
+        <li class="on"><span class="vh">Yes: </span>Open source</li>
+        <li><span class="vh">No: </span>Electron</li>
+        <li><span class="vh">No: </span>Analytics</li>
+        <li><span class="vh">No: </span>A Fax server that sees your mail</li>
+      </ul>
+    </div>
+    <div class="actions">
+      <a class="button" href="https://github.com/dlhck/fax/releases/latest">Download for macOS</a>
+      <p>Free. Needs macOS 13 or later, a Mac with Apple silicon and <a href="#setup">your own Google client</a>.</p>
+    </div>
+  </section>
+
+  <section class="page" id="scan" data-page="2">
+    <p class="tti"><span>From: Fax</span><span>To: You</span><span class="date"></span><span>Page 2 of 7</span></p>
+    <h2>Sharper than any fax you ever got.</h2>
+    <figure class="scan" id="scanner">
+      <picture>
+        <img class="clean" src="img/thread.webp" width="1920" height="1200" alt="The Fax inbox: a sidebar with labels, the mail sorted into Action required and Everything else, and an open newsletter">
+      </picture>
+      <img class="dither" src="img/thread-1bit.png" width="800" height="500" alt="" aria-hidden="true">
+      <span class="beam" aria-hidden="true"></span>
+    </figure>
+    <div class="caption">
+      <p>Fax draws its interface on the GPU with <a href="https://www.gpui.rs/">GPUI</a>, the framework of the Zed editor. HTML mail opens in the WebKit view that macOS already has. The mail here is invented.</p>
+      <button type="button" class="quiet" id="rescan">Scan it again</button>
+    </div>
+  </section>
+
+  <section class="page" id="keys" data-page="3">
+    <p class="tti"><span>From: Fax</span><span>To: You</span><span class="date"></span><span>Page 3 of 7</span></p>
+    <h2>Put the mouse down.</h2>
+    <p class="lead">These are the real keys of the app. Clear this list without touching the mouse.</p>
+    <div class="desk">
+      <div class="tray">
+        <div id="inbox" class="inbox" role="listbox" tabindex="0" aria-label="Demo inbox" aria-multiselectable="true" aria-describedby="inbox-status"></div>
+        <p id="inbox-status" class="status" role="status"></p>
+      </div>
+      <div class="keypad" role="group" aria-label="Keys for the demo inbox">
+        <button type="button" data-key="j"><kbd>j</kbd>Next</button>
+        <button type="button" data-key="k"><kbd>k</kbd>Previous</button>
+        <button type="button" data-key="x"><kbd>x</kbd>Select</button>
+        <button type="button" data-key="s"><kbd>s</kbd>Star</button>
+        <button type="button" data-key="e"><kbd>e</kbd>Archive</button>
+        <button type="button" data-key="z"><kbd>z</kbd>Undo</button>
+      </div>
+    </div>
+    <p class="after">There are many more. <a href="https://github.com/dlhck/fax/blob/main/docs/keys.md">See all keys</a>.</p>
+  </section>
+
+  <section class="page" id="sorting" data-page="4">
+    <p class="tti"><span>From: Fax</span><span>To: You</span><span class="date"></span><span>Page 4 of 7</span></p>
+    <h2>Say what mail you mean.</h2>
+    <p class="lead">A smart filter has no rules to build. You describe a kind of mail in your own words, and Jev, a model from TypeSafe, finds it in your inbox. Pick one:</p>
+
+    <div class="sorter">
+      <fieldset class="orders">
+        <legend class="vh">Smart filter</legend>
+        <label><input type="radio" name="filter" value="trips" checked><span><b>Trips</b> Bookings, flights and check-in for my trips.</span></label>
+        <label><input type="radio" name="filter" value="money"><span><b>Money</b> Invoices, receipts and plan renewals that cost me money.</span></label>
+        <label><input type="radio" name="filter" value="builds"><span><b>Builds</b> Deploy and build reports of staging.</span></label>
+      </fieldset>
+      <div class="sorted">
+        <ul id="matches">
+          <li data-trips="94" data-money="38" data-builds="1"><b>Casa Alfama</b><span>Your room in Lisbon is booked</span></li>
+          <li data-trips="2" data-money="96" data-builds="2"><b>Lena Fischer</b><span>Invoice 2318: two items are wrong</span></li>
+          <li data-trips="1" data-money="1" data-builds="98"><b>Build bot</b><span>Deploy to staging succeeded</span></li>
+          <li data-trips="4" data-money="95" data-builds="1"><b>Cobalt Coffee</b><span>Your receipt from Cobalt Coffee</span></li>
+          <li data-trips="2" data-money="3" data-builds="11"><b>The Weekly Byte</b><span>Issue 142: Rust on the desktop</span></li>
+          <li data-trips="97" data-money="22" data-builds="1"><b>Skyline Air</b><span>Check-in is open for your flight</span></li>
+          <li data-trips="1" data-money="91" data-builds="4"><b>Cloudbox</b><span>Your storage plan renews on 1 December</span></li>
+        </ul>
+        <p id="sorted-status" class="status" role="status"></p>
+      </div>
+    </div>
+    <p class="after small">The mail and the numbers on this page are invented. In the app, Jev gives each mail a probability, and 70% or more is a match.</p>
+
+    <article class="enclosure">
+      <figure><img class="dialog" src="img/smart-filter.webp" width="1036" height="1346" loading="lazy" alt="The editor of the smart filter Trips, with its name, description, example, mode, Gmail label and actions"></figure>
+      <div class="points">
+        <div>
+          <h3>It watches before it acts</h3>
+          <p>A new filter starts in Preview and changes nothing in Gmail. Turn it on and it can add a label, star the mail, mark it as read or skip the inbox.</p>
+        </div>
+        <div>
+          <h3>Correct it with one key</h3>
+          <p><kbd>m</kbd> on a mail means "more like this". <kbd>n</kbd> means "not this".</p>
+        </div>
+        <div>
+          <h3>Hiding mail takes more</h3>
+          <p>Fax hides a mail only at 90% or more, when it needs no action from you and one of your examples has the same sender. <kbd>⇧H</kbd> lists the changes, each with Undo.</p>
+        </div>
+      </div>
+    </article>
+
+    <div class="notes two">
+      <div>
+        <h3>The inbox gets sorted too</h3>
+        <p>Jev splits your 50 newest threads into "Action required" and "Everything else", and labels the rest as Newsletter, Receipt, Calendar and so on.</p>
+      </div>
+      <div>
+        <h3>Off until you add a key</h3>
+        <p>You need your own <a href="https://github.com/dlhck/fax/blob/main/docs/setup.md#jev">TypeSafe key</a>, and TypeSafe charges for each call. With a key, Fax sends it the addresses, the subject and up to 6,000 characters of each new inbox mail. Without one, it sends nothing. Filters run while Fax is open. <a href="https://github.com/dlhck/fax/blob/main/docs/triage.md">How it works</a>.</p>
+      </div>
+    </div>
+  </section>
+
+  <section class="page" id="enclosed" data-page="5">
+    <p class="tti"><span>From: Fax</span><span>To: You</span><span class="date"></span><span>Page 5 of 7</span></p>
+    <h2>Also enclosed</h2>
+
+    <article class="enclosure wide">
+      <figure><img src="img/search.webp" width="1198" height="361" loading="lazy" alt="The search palette with the filters from:maya and label:clients and one matching mail"></figure>
+      <div>
+        <h3>Search that starts before Gmail answers</h3>
+        <p><kbd>⌘K</kbd> shows matches from the mail in memory at once, then adds what Gmail finds. Operators such as <code>from:</code> and <code>has:attachment</code> work.</p>
+      </div>
+    </article>
+
+    <article class="enclosure flip">
+      <figure><img src="img/invite.webp" width="1106" height="554" loading="lazy" alt="A calendar invite with its guests, the buttons Yes, Maybe and No, and the agenda of that day"></figure>
+      <div>
+        <h3>Invites with your day next to them</h3>
+        <p>See what else is on that day, then answer with <kbd>⇧A</kbd>, <kbd>⇧T</kbd> or <kbd>⇧N</kbd>. You never open the calendar.</p>
+      </div>
+    </article>
+
+    <article class="enclosure">
+      <figure><img src="img/compose.webp" width="1438" height="676" loading="lazy" alt="The composer with a formatted message"></figure>
+      <div>
+        <h3>A composer that takes Markdown</h3>
+        <p>Your Gmail signatures and your templates are in it. So are Undo Send and Send later.</p>
+      </div>
+    </article>
+
+    <div class="notes">
+      <div>
+        <h3>Works on a plane</h3>
+        <p>Archive, star, label and send without a connection. The changes wait on your Mac until it is back.</p>
+      </div>
+      <div>
+        <h3>Several accounts</h3>
+        <p><kbd>⌘1</kbd> to <kbd>⌘9</kbd> change between them. All of them stay in sync.</p>
+      </div>
+      <div>
+        <h3>Three themes</h3>
+        <p>Graphite, Orchid and Paper. Each has light and dark colors and follows macOS.</p>
+      </div>
+    </div>
+  </section>
+
+  <section class="page" id="privacy" data-page="6">
+    <p class="tti"><span>From: Fax</span><span>To: You</span><span class="date"></span><span>Page 6 of 7</span></p>
+    <h2>Transmission report</h2>
+    <p class="lead">Every service that Fax itself connects to.</p>
+    <div class="report" role="region" aria-label="Transmission report" tabindex="0">
+      <table>
+        <thead><tr><th scope="col">Number dialed</th><th scope="col">What goes there</th><th scope="col">When</th><th scope="col">Result</th></tr></thead>
+        <tbody>
+          <tr><th scope="row">Google</th><td>Your mail, and your answers to invites</td><td>While Fax runs</td><td>OK</td></tr>
+          <tr><th scope="row">GitHub</th><td>A check for a new version</td><td>For updates</td><td>OK</td></tr>
+          <tr><th scope="row">Image hosts</th><td>Requests for the images in a mail</td><td>Until you turn it off</td><td>OK</td></tr>
+          <tr><th scope="row">TypeSafe</th><td>New inbox mail, to sort it</td><td>Only with a Jev key</td><td>Optional</td></tr>
+          <tr class="none"><th scope="row">A Fax server</th><td>Nothing</td><td>Never</td><td>No such number</td></tr>
+          <tr class="none"><th scope="row">Analytics</th><td>Nothing</td><td>Never</td><td>No such number</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="after">Tokens and keys are in the macOS keychain. <a href="https://github.com/dlhck/fax/blob/main/docs/privacy.md">The privacy page</a> lists each service and each file on your Mac.</p>
+  </section>
+
+  <section class="page last" id="setup" data-page="7">
+    <p class="tti"><span>From: Fax</span><span>To: You</span><span class="date"></span><span>Page 7 of 7</span></p>
+    <h2>Before the first call, get a line.</h2>
+    <p class="lead">Fax has no shared Google client, so you make your own. It is for your account only. The setup screen of the app has these steps too.</p>
+    <ol class="steps">
+      <li><h3>Make a client</h3><p>Open the <a href="https://console.cloud.google.com/auth/overview/personal">Personal mode page</a> of Google Cloud. Choose Desktop app and download the JSON file.</p></li>
+      <li><h3>Turn on two APIs</h3><p>In the same project, enable the <a href="https://console.cloud.google.com/apis/enableflow;apiid=gmail.googleapis.com">Gmail API</a> and the <a href="https://console.cloud.google.com/apis/enableflow;apiid=calendar-json.googleapis.com">Calendar API</a>.</p></li>
+      <li><h3>Drop the file on Fax</h3><p>Click Import, then Continue with Google. After that you can delete the file.</p></li>
+    </ol>
+    <p class="after">Google Workspace, or more than one account? <a href="https://github.com/dlhck/fax/blob/main/docs/setup.md#google-setup">Read the full setup</a>. Fax is in early development, so read the <a href="https://github.com/dlhck/fax/blob/main/docs/limits.md">limits</a> too.</p>
+
+    <div class="signoff">
+      <div class="actions">
+        <a class="button" href="https://github.com/dlhck/fax/releases/latest">Download for macOS</a>
+        <p>Or try it with invented mail and no account:</p>
+        <pre tabindex="0"><code>git clone https://github.com/dlhck/fax.git
+cd fax
+cargo run --release -- --demo inbox</code></pre>
+      </div>
+      <a class="stamp" href="https://github.com/dlhck/fax">Open source<br><b>Apache 2.0</b><br>Read the code</a>
+    </div>
+  </section>
+
+  <div class="curl" aria-hidden="true">
+    <i></i>
+    <svg viewBox="0 0 216 252"><defs><linearGradient id="fold"><stop offset="0" stop-color="#ddd6c4"/><stop offset="1" stop-color="#f4ecda"/></linearGradient></defs><path fill="#fff7ea" stroke="#fff7ea" d="M0 0H216C210 64 160 108 134 168C116 212 122 250 156 252H0Z"/><path fill="url(#fold)" d="M134 168H216C204 212 180 246 156 252C122 250 116 212 134 168Z"/></svg>
+  </div>
+</main>
+
+<footer>
+  <p><a href="https://github.com/dlhck/fax/tree/main/docs">Docs</a> <a href="https://github.com/dlhck/fax">GitHub</a> <a href="https://github.com/dlhck/fax/issues">Report a bug</a> <a href="https://github.com/dlhck/fax/blob/main/LICENSE">License</a> <a href="https://github.com/dlhck/fax/blob/main/SECURITY.md">Security</a></p>
+  <p>Fax is not affiliated with Google. Gmail is a trademark of Google LLC.</p>
+</footer>
+<script src="script.js"></script>
+</body>
+</html>
