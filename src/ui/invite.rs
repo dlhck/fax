@@ -684,7 +684,16 @@ impl Fax {
             Answering::Note(note) => div()
                 .text_size(theme::TEXT_MINI)
                 .text_color(p.text_tertiary)
-                .child(note),
+                .child(note)
+                .when(note == API_OFF, |footer| {
+                    let url = super::setup::api_url(super::setup::CALENDAR_API, self.project().as_deref());
+                    footer.child(div().flex().pt_1().child(super::setup::link(
+                        "calendar-api-on",
+                        "Turn on the Google Calendar API",
+                        url,
+                        p,
+                    )))
+                }),
             Answering::Buttons(chosen) => div()
                 .flex()
                 .flex_wrap()

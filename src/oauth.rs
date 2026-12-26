@@ -40,6 +40,10 @@ pub const CALENDAR_SCOPE: &str = "https://www.googleapis.com/auth/calendar.event
 /// The error when a stored token has fewer scopes than Fax asks for now.
 pub const NEW_PERMISSION: &str = "Fax needs a new permission. Sign in again.";
 
+/// The error of a sign-in when the user cleared a box of a required scope.
+const BOX_CLEARED: &str =
+    "Google did not give Fax all the permissions. Continue with Google again and select all the boxes.";
+
 /// The scopes that a sign-in asks for, with spaces between them.
 fn scope() -> String {
     format!("{} {PROFILE_SCOPE} {MAIL_SCOPE} {CALENDAR_SCOPE}", REQUIRED.join(" "))
@@ -191,6 +195,9 @@ impl Login {
             ("client_id", &config.google_client_id),
             ("client_secret", &config.google_client_secret),
         ]))?;
+        if check_scope(tokens.scope.as_deref()).is_err() {
+            bail!(BOX_CLEARED);
+        }
         tokens.refresh_token.context("Google returned no refresh token")
     }
 }

@@ -250,7 +250,7 @@ pub fn backoff(retry: u32, retry_after: Option<Duration>, jitter: f64) -> Durati
 }
 
 /// The error when the project of the Google client does not have the Gmail API.
-const GMAIL_OFF: &str =
+pub const GMAIL_OFF: &str =
     "The Gmail API is off for this Google client. Turn it on in Google Cloud, then sync again";
 
 /// `HTTP 403 rateLimitExceeded: Rate Limit Exceeded`. Other bodies go in as text.

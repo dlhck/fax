@@ -180,6 +180,11 @@ pub fn to_json(file: &SetupFile) -> String {
     text
 }
 
+/// True for the client file of Google Cloud, by its extension.
+pub fn is_google(path: &Path) -> bool {
+    path.extension().is_some_and(|extension| extension == GOOGLE_EXTENSION)
+}
+
 /// Read the setup file or the client file of Google Cloud at `path`. The extension
 /// tells which. The error texts never contain the path.
 pub fn read(path: &Path) -> Result<SetupFile, String> {
