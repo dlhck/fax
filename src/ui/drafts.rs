@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use super::{Fax, View, not_sent, respond};
@@ -226,6 +227,11 @@ pub(super) fn recipients(message: &Message) -> String {
     } else {
         names.join(", ")
     }
+}
+
+/// The address of the first recipient, for the tile of the row. Empty without a recipient.
+pub(super) fn first_address(message: &Message) -> String {
+    reply::addresses(&message.to).into_iter().next().map(|r| r.email).unwrap_or_default()
 }
 
 /// A local file or bytes that are there. A file that loads or did not load stops
@@ -1361,7 +1367,10 @@ impl Fax {
                 .absolute()
                 .bottom(px(24.))
                 .left(super::SIDEBAR_WIDTH)
-                .w(super::LIST_WIDTH + px(2.))
+                .map(|place| match self.pane_open() {
+                    true => place.w(super::LIST_WIDTH + px(2.)),
+                    false => place.right(px(8.)),
+                })
                 .flex()
                 .justify_center()
                 .child(content),

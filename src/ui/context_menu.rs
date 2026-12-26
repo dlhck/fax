@@ -16,7 +16,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use super::actions::{Kind, key_hint};
-use super::{Fax, HEADER_HEIGHT, LIST_WIDTH, SIDEBAR_WIDTH, icon, move_actions, read_action, star_action};
+use super::{Fax, HEADER_HEIGHT, icon, move_actions, read_action, star_action};
 use crate::control::Control as _;
 use crate::gmail::Thread;
 use crate::reply::Respond;
@@ -270,7 +270,7 @@ impl Fax {
             })
             .fold(px(8.), |sum, height| sum + height);
         // In the window, and in the list column unless it is the More menu.
-        let right = if menu.more { window.viewport_size().width } else { SIDEBAR_WIDTH + LIST_WIDTH } - MARGIN;
+        let right = if menu.more { window.viewport_size().width } else { self.list_right(window) } - MARGIN;
         let left = menu.at.x.min(right - WIDTH).max(MARGIN);
         let bottom = window.viewport_size().height - MARGIN;
         let top = menu.at.y.min(bottom - height).max(MARGIN);

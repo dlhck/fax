@@ -62,6 +62,7 @@ mod labels;
 mod local_mail;
 pub(crate) mod later;
 mod local_search;
+mod logos;
 mod notify;
 mod offline;
 mod outbox;
@@ -95,8 +96,16 @@ mod update;
 use actions::{Kind, Tip};
 
 const SIDEBAR_WIDTH: Pixels = px(244.);
+/// The list beside the open pane. Without the pane, the list fills the panel.
 const LIST_WIDTH: Pixels = px(400.);
+/// The height of a row with its margins: one line in the wide list, two lines beside the pane.
+const WIDE_ROW: Pixels = px(38.);
+const NARROW_ROW: Pixels = px(62.);
+/// The sender column of the wide list.
+const SENDER_WIDTH: Pixels = px(208.);
 const HEADER_HEIGHT: Pixels = px(44.);
+/// The height of an item of the sidebar.
+const NAV_ROW: Pixels = px(30.);
 /// The reply box grows with its text and the signature to this height,
 /// and scrolls after that. The mail keeps most of the pane.
 const REPLY_MAX_HEIGHT: Pixels = px(200.);
@@ -126,11 +135,11 @@ const INBOX: &str = "INBOX";
 /// Gmail's own views in the sidebar: label id, title and icon. They load as
 /// `View::Label`, as the user's labels do.
 const SYSTEM_VIEWS: [(&str, &str, &str); 5] = [
-    (gmail::STARRED, "Starred", "star"),
-    (gmail::drafts::DRAFT, "Drafts", "file-pen"),
-    ("SENT", "Sent", "send"),
-    (TRASH, "Trash", "trash"),
-    (SPAM, "Spam", "octagon-alert"),
+    (gmail::STARRED, "Starred", "nav-star"),
+    (gmail::drafts::DRAFT, "Drafts", "nav-drafts"),
+    ("SENT", "Sent", "nav-sent"),
+    (TRASH, "Trash", "nav-trash"),
+    (SPAM, "Spam", "nav-spam"),
 ];
 
 #[derive(Clone, PartialEq)]
@@ -304,6 +313,11 @@ pub struct Fax {
     me: String,
     /// The display name of the primary send-as address. It can be empty.
     me_name: String,
+    logos: logos::Logos,
+    /// The thread that the user closed last. `j`, `k` and Enter go on from there.
+    closed: Option<String>,
+    /// The list had the full width in the last frame.
+    wide: bool,
     /// The photo of the account. Without it, the sidebar shows the initial.
     photo: Option<Arc<Image>>,
     /// Gmail label name to label id, for the `Fax/*` labels.
@@ -516,6 +530,7 @@ impl Fax {
             }),
             cx.observe_self(|this, cx| {
                 this.report(cx);
+                this.load_logos(cx);
                 this.update_badge(cx);
             }),
         ];
@@ -526,6 +541,9 @@ impl Fax {
             gmail: None,
             me: String::new(),
             me_name: String::new(),
+            logos: logos::Logos::default(),
+            closed: None,
+            wide: true,
             photo: None,
             labels: Arc::default(),
             user_labels: Vec::new(),
@@ -832,6 +850,7 @@ impl Fax {
         // A missing scope keeps the files, so the next sign-in continues with them.
         if self.config.is_ok() && end == SessionEnd::SignOut {
             Contacts::delete(self.account);
+            crate::logos::delete(self.account);
             // The triage results and the smart filters belong to the account.
             self.cache.delete();
             self.smart.store.delete();
@@ -850,6 +869,7 @@ impl Fax {
         self.me.clear();
         self.me_name.clear();
         self.photo = None;
+        self.logos = logos::Logos::default();
         self.aliases.clear();
         self.reply_from = None;
         self.user_labels.clear();
@@ -2107,6 +2127,7 @@ impl Fax {
         self.close_reply(cx);
         self.end_preview(cx);
         self.selected = Some(id.to_string());
+        self.closed = None;
         self.open_from_disk(id);
         self.images = self.show_images;
         self.reply_open = false;
@@ -2158,6 +2179,47 @@ impl Fax {
             self.modify(id, Vec::new(), vec!["UNREAD".into()], cx);
         }
         cx.notify();
+    }
+
+    /// Close the open thread: the list gets the full width again.
+    fn close_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let closed = self.selected.clone();
+        self.leave_thread(cx);
+        self.closed = closed;
+        self.focus.focus(window, cx);
+    }
+
+    /// The pane beside the list shows a thread, the actions of a selection or a scheduled
+    /// message.
+    fn pane_open(&self) -> bool {
+        self.selected_thread().is_some() || !self.selection.is_empty() || self.view == View::Scheduled
+    }
+
+    /// The right edge of the list in the window, for what must stay in the list.
+    fn list_right(&self, window: &Window) -> Pixels {
+        if self.pane_open() { SIDEBAR_WIDTH + LIST_WIDTH } else { window.viewport_size().width - px(8.) }
+    }
+
+    /// The rows change their height when the pane opens or closes. Scroll the list so that
+    /// the row that the user acted on keeps its place on the screen.
+    fn keep_place(&mut self) {
+        let wide = !self.pane_open();
+        if std::mem::replace(&mut self.wide, wide) == wide {
+            return;
+        }
+        let id = self.selection.head().or(self.selected.as_deref()).or(self.closed.as_deref());
+        let Some(id) = id else { return };
+        let key = match self.view {
+            View::Unified => unified::key(self.account, id),
+            _ => RowKey::Thread(row_key(id)),
+        };
+        let top = self.list.logical_scroll_top();
+        let Some(above) = self.row_keys.iter().position(|k| *k == key).and_then(|at| at.checked_sub(top.item_ix)) else {
+            return;
+        };
+        let (old, new) = if wide { (NARROW_ROW, WIDE_ROW) } else { (WIDE_ROW, NARROW_ROW) };
+        let item_ix = top.item_ix + above - ((above as f32 * (old / new)) as usize).min(top.item_ix + above);
+        self.list.scroll_to(ListOffset { item_ix, offset_in_item: px(0.) });
     }
 
     /// The thread has the headers only.
@@ -2359,9 +2421,8 @@ impl Fax {
         if threads.is_empty() {
             return;
         }
-        let current = threads
-            .iter()
-            .position(|(_, id)| Some(*id) == self.selected.as_deref());
+        let from = self.selected.as_deref().or(self.closed.as_deref());
+        let current = threads.iter().position(|(_, id)| Some(*id) == from);
         let next = match current {
             Some(position) => position.saturating_add_signed(delta).min(threads.len() - 1),
             None => 0,
@@ -2705,6 +2766,12 @@ impl Fax {
             ("k" | "up", false, _) => self.step(-1, window, cx),
             ("j" | "down", true, _) => self.extend_selection(1, cx),
             ("k" | "up", true, _) => self.extend_selection(-1, cx),
+            ("enter", false, None) => {
+                let Some(id) = self.closed.clone().filter(|id| self.threads.iter().any(|t| t.id == *id)) else {
+                    return;
+                };
+                self.select(&id, window, cx);
+            }
             ("x", false, _) => self.toggle_open(cx),
             ("c", false, _) => {
                 self.open_compose(window, cx);
@@ -2764,8 +2831,8 @@ impl Fax {
 
     /// Escape closes a label dialog, the filters, the smart filter editor, the "More like this"
     /// list, the label picker or the file list, then leaves the search field,
-    /// then closes the reply box, then leaves a text field. On the list, it clears the selection, and then, in the
-    /// results of a search, it goes back to the view before the search.
+    /// then closes the reply box, then leaves a text field. On the list, it clears the selection, then closes the
+    /// open thread, and then, in the results of a search, it goes back to the view before the search.
     fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.asked.is_some() {
             return self.close_question(cx);
@@ -2829,6 +2896,9 @@ impl Fax {
         }
         if self.focus.is_focused(window) && !self.selection.is_empty() {
             return self.clear_selection(cx);
+        }
+        if self.focus.is_focused(window) && self.selected.is_some() {
+            return self.close_thread(window, cx);
         }
         if self.focus.is_focused(window) && matches!(self.view, View::Search(_)) {
             return self.leave_search(cx);
@@ -3100,6 +3170,24 @@ fn icon_button_with(id: impl Into<ElementId>, icon: impl IntoElement, p: Palette
         .child(icon)
 }
 
+/// The round button that opens a new message, the only raised control of the sidebar.
+fn compose_button(p: Palette) -> Stateful<Div> {
+    div()
+        .id("compose")
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(30.))
+        .rounded_full()
+        .bg(p.elevated)
+        .shadow(p.float_shadow())
+        .cursor_pointer()
+        .hover(|style| style.bg(p.elevated.blend(p.accent)))
+        .control(p)
+        .child(icon("square-pen", p.text))
+}
+
 /// The button that discards a draft. Gmail deletes it permanently.
 pub(crate) fn discard_button(id: &'static str, p: Palette) -> Stateful<Div> {
     with_tip(icon_button(id, "trash", p), "Discard draft", "⌘⇧D")
@@ -3230,18 +3318,6 @@ fn row_dot(color: Hsla) -> Div {
     div().flex().flex_none().justify_center().w_4().child(dot(color))
 }
 
-/// The brand mark at the left edge of the selected row.
-fn selected_marker(p: Palette) -> Div {
-    div()
-        .absolute()
-        .left_0()
-        .top(px(10.))
-        .bottom(px(10.))
-        .w(px(2.))
-        .rounded_full()
-        .bg(p.brand)
-}
-
 fn avatar(name: &str, size: Pixels, p: Palette) -> Div {
     let initial = mail_html::initial(name, "");
     div()
@@ -3352,36 +3428,40 @@ fn short_date(millis: i64) -> String {
 
 /// A row of the list whose thread loads: grey bars where the sender, the date and
 /// the subject go. It has the height of a thread row.
-fn loading_row(index: usize, p: Palette) -> Div {
+fn loading_row(index: usize, wide: bool, p: Palette) -> Div {
     const SENDERS: [f32; 4] = [128., 96., 152., 112.];
     const SUBJECTS: [f32; 4] = [236., 280., 200., 256.];
-    // A space gives the line the height of a line of text.
-    let bar = |width: f32| {
-        div()
-            .flex()
-            .items_center()
-            .child(div().w(px(width)).h(px(8.)).rounded(px(4.)).bg(p.selected))
-            .child(div().w_0().overflow_hidden().child("\u{a0}"))
-    };
+    let bar = |width: f32| div().flex_none().w(px(width)).h(px(8.)).rounded(px(4.)).bg(p.selected);
+    let (sender, subject) = (bar(SENDERS[index % 4]), bar(SUBJECTS[index % 4]));
+    let size = if wide { px(20.) } else { px(28.) };
     div()
         .flex()
         .flex_none()
-        .flex_col()
-        .gap_1()
+        .items_center()
+        .gap_2()
         .mx_2()
         .my_px()
         .px_2()
-        .py_2()
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(row_dot(gpui_kit::transparent_black()))
-                .child(div().flex_1().child(bar(SENDERS[index % 4])))
-                .child(bar(32.)),
-        )
-        .child(div().pl_6().child(bar(SUBJECTS[index % 4])))
+        .child(row_dot(gpui_kit::transparent_black()))
+        .child(div().flex_none().size(size).rounded(size * 0.25).bg(p.selected))
+        .map(|row| {
+            if wide {
+                return row
+                    .h(WIDE_ROW - px(2.))
+                    .child(div().flex_none().w(SENDER_WIDTH).child(sender))
+                    .child(div().flex_1().child(subject))
+                    .child(bar(32.));
+            }
+            row.h(NARROW_ROW - px(2.)).child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .gap(px(14.))
+                    .child(div().flex().justify_between().child(sender).child(bar(32.)))
+                    .child(subject),
+            )
+        })
 }
 
 fn empty_state(icon_name: &str, text: impl Into<SharedString>, p: Palette) -> Div {
@@ -3511,13 +3591,19 @@ impl Fax {
             .child(column.child(status).children(self.render_other_accounts(p, cx)))
     }
 
-    /// The icon of the active view is the brand mark.
+    /// The icons of the sidebar are grey, so that the active view stands out.
     fn nav_icon_color(&self, view: &View, p: Palette) -> Hsla {
         if self.view == *view && self.settings.is_none() {
-            p.brand
+            p.text
         } else {
-            p.text_tertiary
+            p.text_secondary.opacity(0.6)
         }
+    }
+
+    /// An item of the sidebar with one of the filled icons.
+    fn nav_icon_item(&self, view: View, name: &str, p: Palette, cx: &mut Context<Self>) -> Stateful<Div> {
+        let icon = icon(name, self.nav_icon_color(&view, p));
+        self.nav_item(view, icon.into_any_element(), p, cx)
     }
 
     fn nav_item(
@@ -3545,14 +3631,14 @@ impl Fax {
             .flex_none()
             .items_center()
             .gap_2()
-            .h_7()
+            .h(NAV_ROW)
             .px_2()
-            .rounded(theme::RADIUS_6)
+            .rounded(theme::RADIUS_8)
             .font_weight(theme::WEIGHT_MEDIUM)
             .text_color(if active { p.text } else { p.text_secondary })
             .when(active, |item| item.bg(p.sidebar_active))
             .cursor_pointer()
-            .hover(|style| style.bg(if active { p.accent } else { p.hover }))
+            .hover(|style| style.bg(if active { p.sidebar_active } else { p.hover }))
             .control(p)
             .aria_label(title.clone())
             .aria_selected(active)
@@ -3608,9 +3694,21 @@ impl Fax {
             // Room for the traffic lights. This strip also moves the window.
             .child(
                 div()
-                    .h(px(40.))
+                    .flex()
                     .flex_none()
-                    .window_control_area(WindowControlArea::Drag),
+                    .items_center()
+                    .justify_end()
+                    .h(px(48.))
+                    .pr_3()
+                    .window_control_area(WindowControlArea::Drag)
+                    .child(with_tip(
+                        compose_button(p)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_compose(window, cx);
+                            })),
+                        "New message",
+                        "C",
+                    )),
             )
             .child(
                 div()
@@ -3620,16 +3718,7 @@ impl Fax {
                     .h(px(44.))
                     .pl_4()
                     .pr_2()
-                    .child(self.render_profile(p, cx))
-                    .child(with_tip(
-                        icon_button("compose", "square-pen", p).on_click(cx.listener(
-                            |this, _, window, cx| {
-                                this.open_compose(window, cx);
-                            },
-                        )),
-                        "New message",
-                        "C",
-                    )),
+                    .child(self.render_profile(p, cx)),
             )
             .child(
                 div()
@@ -3643,36 +3732,19 @@ impl Fax {
                     .pt_2()
                     .overflow_y_scroll()
                     .when(self.has_unified(cx), |nav| {
-                        let icon = icon("layers", self.nav_icon_color(&View::Unified, p));
-                        nav.child(self.nav_item(View::Unified, icon.into_any_element(), p, cx))
+                        nav.child(self.nav_icon_item(View::Unified, "nav-unified", p, cx))
                     })
-                    .child(self.nav_item(
-                        View::Inbox,
-                        icon("inbox", self.nav_icon_color(&View::Inbox, p)).into_any_element(),
-                        p,
-                        cx,
-                    ))
-                    .child(self.nav_item(View::Action, group_icon(Group::Action, p), p, cx))
-                    .child(self.nav_item(View::Rest, group_icon(Group::Rest, p), p, cx))
-                    .child(div().flex_none().h_2())
+                    .child(self.nav_icon_item(View::Inbox, "nav-inbox", p, cx))
+                    .child(self.nav_icon_item(View::Action, "nav-action", p, cx))
+                    .child(self.nav_icon_item(View::Rest, "nav-rest", p, cx))
+                    .child(div().flex_none().h_px().mx_2().my_2().bg(p.border))
                     .children(SYSTEM_VIEWS.iter().enumerate().flat_map(|(index, (id, _, icon_name))| {
-                        let item = self.nav_item(
-                            View::Label(id.to_string()),
-                            icon(icon_name, self.nav_icon_color(&View::Label(id.to_string()), p))
-                                .into_any_element(),
-                            p,
-                            cx,
-                        );
+                        let item = self.nav_icon_item(View::Label(id.to_string()), icon_name, p, cx);
                         // Scheduled comes after Drafts.
                         let scheduled = (index == 1).then(|| self.render_scheduled_nav(p, cx)).flatten();
                         std::iter::once(item).chain(scheduled)
                     }))
-                    .child(self.nav_item(
-                        View::All,
-                        icon("mails", self.nav_icon_color(&View::All, p)).into_any_element(),
-                        p,
-                        cx,
-                    ))
+                    .child(self.nav_icon_item(View::All, "nav-all", p, cx))
                     .child(section_title("Categories", p))
                     .children(Category::ALL.into_iter().map(|category| {
                         self.nav_item(
@@ -3718,7 +3790,8 @@ impl Fax {
             )
     }
 
-    fn render_row(&self, row: &Row, p: Palette, cx: &mut Context<Self>) -> AnyElement {
+    /// A row of the list. `wide` puts the sender and the subject on one line.
+    fn render_row(&self, row: &Row, wide: bool, p: Palette, cx: &mut Context<Self>) -> AnyElement {
         let thread = match row {
             Row::Header(group, count) => {
                 return div()
@@ -3741,7 +3814,7 @@ impl Fax {
                     )
                     .into_any_element();
             }
-            Row::Thread(at, None) => return loading_row(*at, p).into_any_element(),
+            Row::Thread(at, None) => return loading_row(*at, wide, p).into_any_element(),
             Row::Thread(_, Some(index)) => &self.threads[*index],
         };
         // A row of the Drafts view shows the draft: its recipients and its subject.
@@ -3768,8 +3841,8 @@ impl Fax {
             .aria_label("Select")
             .aria_toggled(if checked { Toggled::True } else { Toggled::False })
             .absolute()
-            .top(px(9.))
-            .left(px(6.))
+            .top(if wide { (WIDE_ROW - px(2.) - px(14.)) / 2. } else { (NARROW_ROW - px(2.) - px(14.)) / 2. })
+            .left(px(7.))
             .flex()
             .items_center()
             .justify_center()
@@ -3800,34 +3873,49 @@ impl Fax {
             hover_actions.clear();
         }
         // Over the star, the paperclip, the date and the pill, which hide while the
-        // pointer is on the row.
+        // pointer is on the row. The ground has the color of the row, and a long subject
+        // fades into it.
+        let ground = p.panel.blend(if marked { p.row_selected } else { p.hover });
         let hover_actions = div()
             .absolute()
             .top_0()
             .bottom_0()
-            .right(px(6.))
+            .right_0()
             .flex()
-            .items_center()
-            .gap(px(2.))
             .when(!hovered, |actions| {
                 actions
                     .invisible()
                     .group_hover("row", |style| style.visible())
             })
-            .children(
-                hover_actions
-                    .into_iter()
-                    .map(|spec| self.action_button("row", &thread.id, spec, p, cx)),
-            )
-            .when(draft.is_some(), |actions| {
-                let id = thread.id.clone();
-                actions.child(
-                    discard_button("row-discard", p).on_click(cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.ask_discard(vec![id.clone()], cx);
-                    })),
-                )
-            });
+            .child(div().h_full().w(px(20.)).bg(gpui_kit::linear_gradient(
+                90.,
+                gpui_kit::linear_color_stop(ground.opacity(0.), 0.),
+                gpui_kit::linear_color_stop(ground, 1.),
+            )))
+            .child(
+                div()
+                    .h_full()
+                    .pr(px(6.))
+                    .rounded_r(theme::RADIUS_8)
+                    .bg(ground)
+                    .flex()
+                    .items_center()
+                    .gap(px(2.))
+                    .children(
+                        hover_actions
+                            .into_iter()
+                            .map(|spec| self.action_button("row", &thread.id, spec, p, cx)),
+                    )
+                    .when(draft.is_some(), |actions| {
+                        let id = thread.id.clone();
+                        actions.child(
+                            discard_button("row-discard", p).on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.ask_discard(vec![id.clone()], cx);
+                            })),
+                        )
+                    }),
+            );
         let hide_on_hover = move |element: Div| {
             if hovered {
                 element.invisible()
@@ -3841,29 +3929,89 @@ impl Fax {
             .get(&thread.id)
             .filter(|triage| !triage.needs_action());
 
+        let label = format!("{sender}, {}", last.subject);
+        let closed = self.selected.is_none() && self.closed.as_ref() == Some(&thread.id);
+        let email = match draft {
+            Some(draft) => drafts::first_address(draft),
+            None => last.from_email.clone(),
+        };
+        let tile = self.sender_tile(&sender, &email, if wide { px(20.) } else { px(28.) }, p);
+        let dot = row_dot(if unread && !checked && !selecting {
+            p.brand
+        } else {
+            gpui_kit::transparent_black()
+        });
+        let sender = div()
+            .flex()
+            .min_w_0()
+            .gap_2()
+            .when(draft.is_some(), |line| {
+                line.child(div().flex_none().text_color(p.destructive_text).child("Draft"))
+            })
+            .child(div().min_w_0().truncate().child(sender).map(|sender| {
+                if unread {
+                    sender.font_weight(theme::WEIGHT_SEMIBOLD)
+                } else {
+                    sender.text_color(p.text_secondary)
+                }
+            }));
+        let subject = div().flex_1().min_w_0().truncate().child(last.subject.clone()).map(|subject| {
+            match (unread, wide) {
+                (true, true) => subject.font_weight(theme::WEIGHT_SEMIBOLD),
+                (true, false) | (false, true) => subject.text_color(p.text_secondary),
+                (false, false) => subject.text_color(p.text_tertiary),
+            }
+        });
+        let pill = self.smart_pill(thread, p).or_else(|| triage_pill(category, p)).map(hide_on_hover);
+        let marks = [
+            self.unified_name(cx).map(|name| {
+                div()
+                    .flex_none()
+                    .max_w(px(140.))
+                    .truncate()
+                    .text_size(theme::TEXT_MINI)
+                    .text_color(p.text_tertiary)
+                    .child(name)
+            }),
+            thread.starred().then(|| div().flex_none().child(icon("star-fill", p.yellow).size(px(12.)))),
+            thread
+                .has_attachment()
+                .then(|| div().flex_none().child(icon("paperclip", p.text_tertiary).size(px(12.)))),
+        ]
+        .into_iter()
+        .flatten()
+        .map(hide_on_hover);
+        let date = hide_on_hover(
+            div()
+                .flex_none()
+                .text_size(theme::TEXT_MINI)
+                .text_color(p.text_tertiary)
+                .child(short_date(last.date))
+                // The marks before it line up in the wide list.
+                .when(wide, |date| date.flex().justify_end().min_w(px(52.))),
+        );
+
         div()
             .id(SharedString::from(format!("thread-{id}")))
             .role(Role::ListBoxOption)
-            .aria_label(format!("{sender}, {}", last.subject))
+            .aria_label(label)
             .aria_selected(marked)
             .flex()
             .flex_none()
-            .flex_col()
-            .gap_1()
+            .items_center()
+            .gap_2()
             .mx_2()
             .my_px()
             .px_2()
-            .py_2()
-            .rounded(theme::RADIUS_6)
+            .rounded(theme::RADIUS_8)
             .cursor_pointer()
             .relative()
             .group("row")
-            // A checked row has the selected fill and the brand bar. Without a selection, the open row has the
-            // same mark. During a selection, the open row is only the cursor, so
-            // it has the hover fill.
-            .when(marked, |row| row.bg(p.selected).child(selected_marker(p)))
-            .when(!marked && (hovered || selected), |row| row.bg(p.hover))
-            .hover(move |style| style.bg(if marked { p.selected } else { p.hover }))
+            // A checked row has the tint of the open row. During a selection, the open row is
+            // only the cursor, so it has the hover fill. The row that the user closed has it too.
+            .when(marked, |row| row.bg(p.row_selected))
+            .when(!marked && (hovered || selected || closed), |row| row.bg(p.hover))
+            .hover(move |style| style.bg(if marked { p.row_selected } else { p.hover }))
             .pressable(p)
             .on_mouse_down(MouseButton::Right, {
                 let id = id.clone();
@@ -3874,88 +4022,30 @@ impl Fax {
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 this.click_row(&id, event.modifiers(), window, cx)
             }))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(row_dot(if unread && !checked && !selecting {
-                        p.brand
-                    } else {
-                        gpui_kit::transparent_black()
-                    }))
-                    .when(draft.is_some(), |line| {
-                        line.child(div().flex_none().text_color(p.destructive_text).child("Draft"))
-                    })
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .map(|sender| {
-                                if unread {
-                                    sender.font_weight(theme::WEIGHT_SEMIBOLD)
-                                } else {
-                                    sender.text_color(p.text_secondary)
-                                }
-                            })
-                            .child(sender),
-                    )
-                    .children(self.unified_name(cx).map(|name| {
-                        hide_on_hover(
-                            div()
-                                .flex_none()
-                                .max_w(px(140.))
-                                .truncate()
-                                .text_size(theme::TEXT_MINI)
-                                .text_color(p.text_tertiary)
-                                .child(name),
-                        )
-                    }))
-                    .when(thread.starred(), |line| {
-                        line.child(hide_on_hover(
-                            div().flex_none().child(icon("star-fill", p.yellow).size(px(12.))),
-                        ))
-                    })
-                    .when(thread.has_attachment(), |line| {
-                        line.child(hide_on_hover(
-                            div()
-                                .flex_none()
-                                .child(icon("paperclip", p.text_tertiary).size(px(12.))),
-                        ))
-                    })
-                    .child(hide_on_hover(
-                        div()
-                            .flex_none()
-                            .text_size(theme::TEXT_MINI)
-                            .text_color(p.text_tertiary)
-                            .child(short_date(last.date)),
-                    )),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .pl_6()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_color(if unread {
-                                p.text_secondary
-                            } else {
-                                p.text_tertiary
-                            })
-                            .child(last.subject.clone()),
-                    )
-                    .children(
-                        self.smart_pill(thread, p)
-                            .or_else(|| triage_pill(category, p))
-                            .map(hide_on_hover),
-                    ),
-            )
+            .child(dot)
+            .child(tile)
+            .map(|row| {
+                if wide {
+                    return row
+                        .h(WIDE_ROW - px(2.))
+                        .child(sender.flex_none().w(SENDER_WIDTH))
+                        .child(subject)
+                        .children(pill)
+                        .children(marks)
+                        .child(date);
+                }
+                let line = || div().flex().items_center().gap_2();
+                row.h(NARROW_ROW - px(2.)).child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(2.))
+                        .child(line().child(sender.flex_1()).children(marks).child(date))
+                        .child(line().child(subject).children(pill)),
+                )
+            })
             .child(hover_actions)
             // A selection acts on one account, so the unified list has none.
             .when(self.view != View::Unified, |row| row.child(checkbox))
@@ -4015,11 +4105,14 @@ impl Fax {
         let column = div()
             .flex()
             .flex_col()
-            .flex_none()
-            .w(LIST_WIDTH)
             .h_full()
-            .border_r_1()
-            .border_color(p.border)
+            .map(|column| {
+                if self.pane_open() {
+                    column.flex_none().w(LIST_WIDTH).border_r_1().border_color(p.border)
+                } else {
+                    column.flex_1().min_w_0()
+                }
+            })
             .child(
                 div()
                     .flex()
@@ -4064,6 +4157,7 @@ impl Fax {
         }
         self.show_rows(&rows, loading);
         let rows = Rc::new(rows);
+        let wide = !self.pane_open();
         column.child(
             list(
                 self.list.clone(),
@@ -4071,8 +4165,8 @@ impl Fax {
                 cx.processor(move |this, index: usize, _, cx| {
                     let row = match rows.get(index) {
                         // The keys of the list act on the rows, so `Tab` skips their buttons.
-                        Some(row) => this.render_row(row, p.no_tab_stops(), cx),
-                        None => loading_row(index, p).into_any_element(),
+                        Some(row) => this.render_row(row, wide, p.no_tab_stops(), cx),
+                        None => loading_row(index, wide, p).into_any_element(),
                     };
                     div().flex().flex_col().w_full().child(row).into_any_element()
                 }),
@@ -4122,10 +4216,16 @@ impl Fax {
                 .items_center()
                 .gap_1()
                 .h(HEADER_HEIGHT)
-                .pl_6()
+                .pl_3()
                 .pr_2()
                 .border_b_1()
                 .border_color(p.border)
+                .child(with_tip(
+                    icon_button("header-close", "x", p)
+                        .on_click(cx.listener(|this, _, window, cx| this.close_thread(window, cx))),
+                    "Close",
+                    "Esc",
+                ).test_support())
                 .child(
                     div()
                         .flex_1()
@@ -4390,7 +4490,7 @@ impl Render for Fax {
             .relative()
             .flex()
             .size_full()
-            .bg(p.bg)
+            .bg(p.window)
             .font_family(theme::FONT)
             .text_size(theme::TEXT_SMALL)
             .line_height(relative(theme::LINE_RELATIVE))
@@ -4427,7 +4527,7 @@ impl Render for Fax {
         }
         // `Tab` stays in the dialog that is open.
         let behind = if self.dialog_open() || self.compose.is_some() { p.no_tab_stops() } else { p };
-        root.child(self.render_sidebar(behind, cx))
+        root.child(self.render_sidebar(behind.on_window(), cx))
             .child(
                 // The content is a `surface` panel inset in the `background`.
                 div()
@@ -4443,7 +4543,12 @@ impl Render for Fax {
                     .overflow_hidden()
                     .map(|panel| match self.render_settings(behind, cx) {
                         Some(page) => panel.child(page),
-                        None => panel.child(self.render_list(behind, cx)).child(self.render_detail(behind, cx)),
+                        None => {
+                            self.keep_place();
+                            panel
+                                .child(self.render_list(behind, cx))
+                                .when(self.pane_open(), |panel| panel.child(self.render_detail(behind, cx)))
+                        }
                     }),
             )
             .children(self.render_shown_notice(p, cx))

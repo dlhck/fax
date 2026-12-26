@@ -70,6 +70,7 @@ impl Account {
         // The folder of the first account also has the files of the app.
         report(crate::mail_store::delete_file(self));
         crate::contacts::Contacts::delete(self);
+        crate::logos::delete(self);
         for file in FILES {
             report(std::fs::remove_file(self.dir().join(file)));
         }

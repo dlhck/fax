@@ -1,5 +1,13 @@
 # Mail
 
+## The list and the thread
+
+The list has the full width of the window at first. Each mail is one line: the sender, the subject, the label of Jev and the date.
+
+- **Open.** Click a mail, or press `j`. The thread opens at the right, and the list becomes narrow. `j` and `k` open the next and the previous thread.
+- **Close.** Press `Esc` or click `✕` in the header of the thread. The list has the full width again, and the row of the thread stays marked. `↵` opens the thread again. `j` and `k` go on from this row.
+- **Logos.** The tile of a row shows the logo of the sender or the first letter of the name. See [Sender logos](privacy.md#sender-logos).
+
 ## Gmail labels
 
 The sidebar shows Starred, Sent, Trash, Spam and All Mail below the inbox group. All Mail has each thread except spam and trash, as in Gmail. The sidebar lists your own Gmail labels under "Labels", with the colors from Gmail. A click on a label loads its 50 newest threads, archived mail included. Jev does not sort these threads. An open thread shows its labels as pills. Fax reads the label list at each sync, at the same time as the thread list.
@@ -30,7 +38,7 @@ Press `/` or click the magnifier in the header of the list to open the search fi
 Press `⌘K` to open the search palette over the window. Type a query. The palette shows the threads that Fax has in memory at once, at each key. After a pause of 300 ms, Fax sends the same query to Gmail unchanged. The results of Gmail go below the local results when they arrive. A row is never shown twice, and no row moves, so the highlighted row stays under the cursor. The line at the bottom says "Searching Gmail…", the number of results from Gmail, or the error of Gmail. A new key drops the request of the old query.
 
 - **Keys.** `↓` / `↑` or `⌃N` / `⌃P` move. `↵` opens the thread. `Tab`, or `↵` on a filter row, completes the filter. `⌘↵` opens the results view `Search: <query>` with all results of Gmail. `Esc` or a second `⌘K` closes the palette, and the focus goes back to where it was.
-- **Open.** A thread of the open view opens in place. Another thread opens in the results view of the query, at the top of its list, also when Gmail does not list it. `Esc` on the list then goes back to the view before the search.
+- **Open.** A thread of the open view opens in place. Another thread opens in the results view of the query, at the top of its list, also when Gmail does not list it. The first `Esc` on the list closes the thread, and the next one goes back to the view before the search.
 - **Filters.** With an empty field, the palette shows the section "Filters": each operator that the local search and Gmail both know, with an example. `↵` or a click puts the operator into the field, with the cursor after the colon. When the last word starts the name of an operator (for example `fr`), the operator row shows above the threads. The first thread keeps the highlight, so `↵` opens it, and `Tab` completes the operator. After an operator, the rows show values from the loaded mail: the senders for `from:` and `to:`, your labels for `label:`, and the values of `in:`, `is:` and `has:`. The operators that apply show as chips below the field. An unknown or invalid operator gets no chip.
 - **Marks.** A row marks the words of the sender, the subject and the text line that a word of the query starts.
 - **Local matches.** Each word of the query must be the start of a word in the sender, the subject, the snippets or a loaded body, without case and without accents. Threads from the sender come first, then from the subject, then from the text, and then the newest first. The local search knows `from:`, `to:`, `subject:`, `is:unread`, `is:starred`, `has:attachment`, `label:`, `in:inbox`, `in:sent`, `in:starred`, `in:drafts`, `in:spam`, `in:trash` and `in:anywhere`, and `after:` and `before:` with a date as `2026/01/31` or `2026-01-31` (the start of that day in local time. Gmail can use another time zone, so a thread near midnight can differ). A query with another operator, a `-` term, quotes, parentheses or `OR` shows the results of Gmail only, and the palette says so.
@@ -134,7 +142,7 @@ Select several conversations and use the keys of the thread actions on all of th
 
 - **Select.** `x` selects or deselects the open row. `⇧J` / `⇧K` (or `⇧↓` / `⇧↑`) extend a range from there. They do not open the threads, so they load no bodies and mark nothing as read. `⌘`-click selects or deselects one row, `⇧`-click selects the range to a row, and `⌘A` selects each row of the view that has data. A plain click opens a thread and clears the selection. `Esc` clears it.
 - **Rows.** A selected row has a tint and a checked box. The box shows on hover, and on each row while a selection exists.
-- **Panel.** While a selection exists, the detail pane shows "N conversations selected" and the actions with their keys. An action that changes none of the selected threads is off and says why, for example "Not in the Inbox". When the view can have more conversations, the panel says that only the loaded rows are selected.
+- **Panel.** While a selection exists, the pane at the right shows "N conversations selected" and the actions with their keys. An action that changes none of the selected threads is off and says why, for example "Not in the Inbox". When the view can have more conversations, the panel says that only the loaded rows are selected.
 - **Whole view.** `⌘A` or the button in the header of the list selects the loaded rows. A second `⌘A`, or **Select all in …** in the panel, selects each conversation of the view in Gmail, also those that did not load. The panel shows their number. Then `e` archives them and `#` moves them to Trash. The other actions do not work on a whole view. A click on a checkbox goes back to a selection of rows.
   - It works in the inbox, a label, Starred, Sent, All Mail, a search and a category such as Newsletter or Promotion. A category takes each conversation in the inbox that has its `Fax/…` label, also below the 50 newest. For older mail that Jev did not sort, search for `category:promotions` or `from:` and select all results.
   - It does not work in Trash, Spam, Drafts, Action required, Everything else, a smart filter, or a search that names spam, trash or `in:anywhere`.

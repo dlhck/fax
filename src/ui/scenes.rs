@@ -288,6 +288,7 @@ impl Fax {
         // Drafts stay in memory. The step `Drafts` adds those of the fixture.
         fax.demo_drafts(false, cx);
         fax.status = "Demo data".into();
+        fax.logos = super::logos::Logos::demo();
         fax.setup.demo_key = Some(crate::config::KeySource::Keychain);
         fax
     }
