@@ -15,7 +15,7 @@ A release has a Developer ID signature, and Apple notarizes it. The workflow sto
 
 ## The first release with Blood
 
-Fax 0.12.0 and older are a Rust app for macOS 13 and later. The Blood app needs macOS 15. The update of a Rust version does not look at the macOS version: on macOS 13 or 14 it installs an app that does not start. So make the first Blood version a preview, and say in the release notes that it needs macOS 15. Before the first full Blood release, decide how the users on macOS 13 and 14 stay on 0.12.0.
+Fax 0.12.0 and older are a Rust app for macOS 13 and later. The Blood app needs macOS 15. The update of a Rust version does not look at the macOS version: on macOS 13 or 14 it installs an app that does not start. There is no further Rust version to prevent this. So make the first Blood version a preview. In the notes of the preview and of the first full release, say that Fax needs macOS 15 and that users on macOS 13 and 14 must not install the update and must stay on 0.12.0.
 
 ## Set up the release key once
 
