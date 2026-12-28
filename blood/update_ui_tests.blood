@@ -1,0 +1,176 @@
+namespace fax.update_ui
+
+fn stage(s: fax.app.State) -> str {
+    match s.updates.stage {
+        .Idle => "idle"
+        .Checking => "checking"
+        .Available { update, problem } => "available ${update.version.text()} ${problem.clone() ?? "ok"}"
+        .Installing(update) => "installing ${update.version.text()}"
+        .Installed { update, .. } => "installed ${update.version.text()}"
+    }
+}
+
+/// The state of the app with a session, and without the check of its start.
+fn real() -> fax.app.State needs { fax.app.World, std.sys.Env.TestControl } {
+    std.sys.Env.Test.set("HOME", "/home")
+    let s = fax.app.State.new()
+    s.session.on = true
+    s
+}
+
+fn asked(mut s: fax.app.State) -> u64 {
+    let n: u64 = 0
+    for w in std.mem.take(mut s.work) { if w is .Update(_) { n += 1 } }
+    n
+}
+
+fn newer() -> fax.update.Update {
+    let version = fax.update.running().next_minor()
+    fax.update.Update { version, signed_version: version.text(), page: "https://example.com", files: .None }
+}
+
+fn answer(mut s: fax.app.State, found: Option<fax.update.Update>, failed: Option<Failed>) needs { fax.app.World } {
+    fax.app.play(mut s, [.Answer(.Update(.Checked { channel: channel_of(s), found: found.clone(), problem: .None, failed }))])
+}
+
+test "demo mode offers a demo update and sends no request" {
+    provide { fax.app.Fake } {
+        let s = fax.app.State.demo()
+        fax.app.play(mut s, [.Updates(.Tick)])
+        assert stage(s) == "idle"
+        fax.app.play(mut s, [.Updates(.Key)])
+        assert stage(s) == "available 0.13.0 ok" && asked(mut s) == 0
+        fax.app.play(mut s, [.Updates(.Dismiss)])
+        assert s.updates.dismissed is .Some(_)
+        // A check on demand shows a dismissed version again.
+        fax.app.play(mut s, [.Updates(.Check)])
+        assert s.updates.dismissed is .None
+    }
+}
+
+test "the channel changes the update on offer and not a running install" {
+    provide { fax.app.Fake } {
+        let s = fax.app.State.demo()
+        fax.app.play(mut s, [.Updates(.Check), .Updates(.Channel(.Preview))])
+        assert stage(s) == "available 0.13.0-preview.1 ok"
+        fax.app.play(mut s, [.Updates(.Key), .Updates(.Channel(.Stable))])
+        assert channel_of(s) == .Stable && stage(s) == "installing 0.13.0-preview.1"
+        assert s.mail.status == "Installing Fax 0.13.0-preview.1…"
+    }
+}
+
+test "the install waits for the user and a check does not interrupt it" {
+    provide { fax.app.Fake } {
+        let s = fax.app.State.demo()
+        fax.app.play(mut s, [.Updates(.Check), .Updates(.Key), .Updates(.Check), .Updates(.Key)])
+        assert stage(s) == "installing 0.13.0"
+    }
+}
+
+test "a message with content blocks the restart" {
+    provide { fax.app.Fake } {
+        let s = fax.app.State.demo()
+        fax.app.play(mut s, [.Updates(.Demo("installed"))])
+        assert fax.composer_ui.open_new(mut s)
+        fax.app.play(mut s, [.Updates(.Key)])
+        assert s.mail.status == "Send or close the message first, then restart"
+        fax.composer_ui.finish(mut s)
+        fax.app.play(mut s, [.Updates(.Key)])
+        assert s.mail.status == "Demo mode does not restart" && stage(s) == "installed 0.13.0"
+    }
+}
+
+test "the automatic check shows no status, and a check on demand tells the result" {
+    provide { fax.app.Fake } {
+        let s = real()
+        s.mail.status = "before"
+        fax.app.play(mut s, [.Updates(.Tick), .Updates(.Tick)])
+        assert stage(s) == "checking" && asked(mut s) == 1
+        answer(mut s, .None, .Some(.Network))
+        assert stage(s) == "idle" && s.mail.status == "before"
+        fax.app.play(mut s, [.Updates(.Key)])
+        assert s.mail.status == "Checking for updates…"
+        answer(mut s, .None, .None)
+        assert s.mail.status == "Fax ${fax.update.VERSION} is the newest version"
+        fax.app.play(mut s, [.Updates(.Key)])
+        answer(mut s, .None, .Some(.Network))
+        assert s.mail.status == "Fax could not reach GitHub to check for updates"
+        fax.app.play(mut s, [.Updates(.Key)])
+        answer(mut s, .None, .Some(.Quiet))
+        assert s.mail.status.is_empty()
+        // A failed check keeps the update on offer.
+        fax.app.play(mut s, [.Updates(.Key)])
+        answer(mut s, .Some(newer()), .None)
+        fax.app.play(mut s, [.Updates(.Check)])
+        answer(mut s, .None, .Some(.Network))
+        assert stage(s) == "available 0.13.0 ok"
+        s.updates.stage = .Idle
+        s.config.check_for_updates = false
+        let _ = asked(mut s)
+        fax.app.play(mut s, [.Updates(.Tick)])
+        assert asked(mut s) == 0
+    }
+}
+
+test "an answer for the other channel starts a new check" {
+    provide { fax.app.Fake } {
+        let s = real()
+        fax.app.play(mut s, [.Updates(.Key), .Updates(.Channel(.Preview))])
+        assert asked(mut s) == 1 && fax.config.settings(fax.config.path()).preview_updates == .Some(true)
+        fax.app.play(mut s, [.Answer(.Update(.Checked { channel: .Stable, found: .Some(newer()), problem: .None, failed: .None }))])
+        assert stage(s) == "checking" && asked(mut s) == 1
+    }
+}
+
+test "a failed install keeps the offer, and a finished one asks for the restart" {
+    provide { fax.app.Fake } {
+        let s = real()
+        let u = newer()
+        s.updates.stage = .Available { update: u.clone(), problem: .None }
+        fax.app.play(mut s, [.Updates(.Key)])
+        assert stage(s) == "installing 0.13.0" && asked(mut s) == 1
+        fax.app.play(mut s, [.Answer(.Update(.NotInstalled { update: u.clone(), error: "no" }))])
+        assert stage(s) == "available 0.13.0 ok" && s.mail.status == "Update not installed: no"
+        fax.app.play(mut s, [.Answer(.Update(.Installed { update: u.clone(), app: "/A/Fax.app" })), .Updates(.Key)])
+        assert s.work.len() == 1 && s.work[0] is .Update(.Relaunch(app)) && app == "/A/Fax.app"
+        let cmds = ui.Cmds.new<fax.app.Msg>()
+        take(mut s, .Relaunched, mut cmds)
+        assert cmds.pop() is .Some(.Quit)
+        // Without a session, the key does nothing.
+        s.session.on = false
+        let _ = asked(mut s)
+        fax.app.play(mut s, [.Updates(.Key)])
+        assert asked(mut s) == 0
+    }
+}
+
+test "each account can block the restart" {
+    provide { fax.app.Fake } {
+        let s = fax.account_ui.several(2)
+        fax.app.play(mut s, [.Answer(.Update(.Installed { update: newer(), app: "/A/Fax.app" }))])
+        s.smart.smart.store.filters = [fax.smart.new(1, "Trips", "Zzzz.")]
+        fax.app.play(mut s, [.Show(.Smart(1)), .Smart(.Edit), .Updates(.Key)])
+        assert s.mail.status == "user1@example.com: Save or close the smart filter first, then restart"
+        fax.app.play(mut s, [.Escape])
+        s.accounts.hub.others[0].smart_sync.panel.busy = true
+        fax.app.play(mut s, [.Updates(.Key)])
+        assert s.mail.status == "user2@example.com: Wait until the smart filters are synced, then restart"
+        s.accounts.hub.others[0].smart_sync.panel.busy = false
+        let _ = asked(mut s)
+        fax.app.play(mut s, [.Updates(.Key)])
+        assert asked(mut s) == 1
+    }
+}
+
+test "a restart waits for a scheduled send and for the answer about a late message" {
+    provide { fax.app.Fake } {
+        let s = fax.app.State.demo()
+        fax.app.play(mut s, [.Later(.Demo([.Clock(0), .Scheduled]))])
+        assert restart_block(s) is .None
+        s.later.schedule.sending("r-later-2")
+        assert restart_block(s) == .Some("Wait until the message is sent, then restart")
+        s.later.schedule.entries[1].sending = false
+        fax.app.play(mut s, [.Later(.Demo([.Clock(3 * 3600)]))])
+        assert restart_block(s) == .Some("Answer the question about the late message first")
+    }
+}

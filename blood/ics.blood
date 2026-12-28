@@ -1,0 +1,582 @@
+/// The calendar part of an invite mail (`text/calendar`, or an `.ics` file). It is hostile input.
+/// The parser reads only the properties of the card: `METHOD`, and of the first `VEVENT`: `UID`,
+/// `SUMMARY`, `DTSTART`, `DTEND`, `LOCATION`, `ORGANIZER`, `ATTENDEE` with `CN` and `PARTSTAT`, and
+/// `RECURRENCE-ID`. Of a `VTIMEZONE`, it reads `TZID`, and of its `STANDARD` and `DAYLIGHT` blocks
+/// `DTSTART`, `TZOFFSETFROM`, `TZOFFSETTO` and `RRULE`. It ignores each other property and
+/// component, also `DESCRIPTION`, `URL` and `ATTACH`. The values are text only. Fax never opens,
+/// loads or runs a value.
+///
+/// Time zones: a time with `Z` is UTC, and the card shows it in the local time zone. A time with
+/// `TZID` gets its offset from the `VTIMEZONE` of the part, because Fax has no zone database. Fax
+/// reads a change of the offset at `DTSTART`, or a yearly `RRULE` with one `BYMONTH` and one `BYDAY`
+/// with a number, such as `BYDAY=-1SU`. The card then shows the local time first, and the time in
+/// the zone of the event after it. A time with `TZID` and without rules that Fax can read shows as
+/// it is, with the name of the zone. A time without `Z` or `TZID` is a floating time and shows as
+/// it is.
+///
+/// An instant is in Unix seconds, because `std.time.Timestamp` ends in the year 2262 and a part can
+/// have each year up to 9999.
+namespace fax.ics
+
+/// The largest calendar part that Fax reads, in bytes.
+pub const MAX_BYTES: u64 = 256 * 1024
+/// The longest content line after unfolding, in bytes. A longer line is not read: its property is
+/// missing.
+pub const MAX_LINE: u64 = 8 * 1024
+/// The most content lines that Fax reads. A part with more is refused.
+pub const MAX_LINES: u64 = 5_000
+/// The most attendees that the card keeps. `Invite.more` counts the others.
+pub const MAX_ATTENDEES: u64 = 100
+/// The longest text of a value on the card, in characters.
+const MAX_TEXT: u64 = 300
+const DAY: i64 = 86_400
+
+/// What the mail asks for (RFC 5546).
+@derive(Copy, Eq, Show)
+pub enum Method {
+    /// The organizer invites, or changes the event.
+    Request
+    /// The organizer cancelled the event.
+    Cancel
+    /// An attendee answered.
+    Reply
+    /// Another method, such as `PUBLISH` or `COUNTER`.
+    Other
+    /// No `METHOD`: a calendar file, not an invite.
+    Missing
+}
+
+/// The answer of an attendee (`PARTSTAT`).
+@derive(Copy, Eq, Show)
+pub enum Answer {
+    NeedsAction
+    Accepted
+    Tentative
+    Declined
+}
+
+/// The value of `responseStatus` in the Google Calendar API.
+pub fn Answer.api(a: Answer) -> str {
+    match a { .NeedsAction => "needsAction", .Accepted => "accepted", .Tentative => "tentative", .Declined => "declined" }
+}
+
+/// The answer of a `responseStatus` or a `PARTSTAT` value. An unknown value has no answer.
+pub fn answer_of(value: str) -> Answer {
+    match value { "accepted" => .Accepted, "tentative" => .Tentative, "declined" => .Declined, _ => .NeedsAction }
+}
+
+/// An organizer or an attendee.
+@derive(Eq, Show)
+pub struct Person {
+    /// `CN`, or empty.
+    pub name: str
+    /// The address of a `mailto:` value, or empty.
+    pub email: str
+    pub answer: Answer
+}
+
+/// The name, or else the address.
+pub fn Person.label(p: Person) -> str { if p.name.is_empty() { p.email.clone() } else { p.name.clone() } }
+
+/// A date or a time of `DTSTART` or `DTEND`.
+@derive(Eq, Show)
+pub enum When {
+    /// `VALUE=DATE`: an event of a whole day.
+    Date(std.time.Date)
+    /// A time with `Z`.
+    Utc(i64)
+    /// A time with `TZID` (the name of the zone), or a floating time (`.None`).
+    Local { wall: std.time.DateTime, zone: Option<str> }
+    /// A time with `TZID` and a known offset: the instant, the time in the zone of the event, and
+    /// the name of the zone.
+    Zoned { at: i64, wall: std.time.DateTime, zone: str }
+}
+
+/// The fields of the card.
+@derive(Eq, Show)
+pub struct Invite {
+    pub method: Method = .Missing
+    pub uid: str = ""
+    pub summary: str = ""
+    pub start: Option<When> = .None
+    pub end: Option<When> = .None
+    pub location: str = ""
+    pub organizer: Option<Person> = .None
+    pub attendees: Vec<Person> = []
+    /// The attendees after the first `MAX_ATTENDEES`.
+    pub more: u64 = 0
+    /// The event is one changed instance of a repeating event (`RECURRENCE-ID`).
+    pub instance: bool = false
+}
+
+/// Why Fax does not read a calendar part.
+@derive(Copy, Eq, Show)
+pub enum Refused { TooLarge, TooManyLines, NoEvent }
+
+/// Where a property is.
+@derive(Copy, Eq)
+enum Place { Calendar, Zone, Change, Event, Elsewhere }
+
+fn place(stack: Vec<str>) -> Place {
+    if stack.is_empty() || stack[0] != "VCALENDAR" { return .Elsewhere }
+    match stack.len() {
+        1 => .Calendar,
+        2 => if stack[1] == "VTIMEZONE" { .Zone } else if stack[1] == "VEVENT" { .Event } else { .Elsewhere },
+        3 => if stack[1] == "VTIMEZONE" && fax.text.one_of(stack[2], ["STANDARD", "DAYLIGHT"]) { .Change } else { .Elsewhere },
+        _ => .Elsewhere,
+    }
+}
+
+/// Reads the invite of a calendar part.
+pub fn parse(bytes: [u8]) -> Invite fails { Refused } {
+    if bytes.len > MAX_BYTES { fail .TooLarge }
+    let lines = unfold(std.text.from_utf8_lossy(bytes))?
+    let method: Method = .Missing
+    let event = Invite {}
+    // The first `VEVENT` began, and it ended.
+    let begun = false
+    let done = false
+    // The components from `VCALENDAR` down. Only properties directly in the first `VEVENT` count.
+    let stack: Vec<str> = []
+    let zones: Vec<Zone> = []
+    for line in lines {
+        let .Some(p) = split(line) else { continue }
+        if p.name == "BEGIN" {
+            let component = upper(p.value)
+            if component == "VEVENT" && !stack.is_empty() && stack[stack.len() - 1] == "VCALENDAR" { begun = true }
+            stack.push(component)
+            match place(stack) {
+                .Zone => zones.push(Zone {}),
+                .Change => { let last = zones.len() - 1; zones[last].changes.push(Change {}) }
+                _ => (),
+            }
+            continue
+        }
+        if p.name == "END" {
+            if place(stack) == .Event { done = true }
+            try { let _ = stack.pop()? } catch { NotFound {} => {} }
+            continue
+        }
+        match place(stack) {
+            .Calendar => if p.name == "METHOD" {
+                method = match fax.text.lower(p.value.trim()) { "request" => .Request, "cancel" => .Cancel, "reply" => .Reply, _ => .Other }
+            },
+            .Zone => if p.name == "TZID" { let last = zones.len() - 1; zones[last].id = clean(p.value) },
+            .Change => {
+                let z = zones.len() - 1
+                let c = zones[z].changes.len() - 1
+                match p.name {
+                    "DTSTART" => zones[z].changes[c].start = date_time(p.value),
+                    "TZOFFSETFROM" => zones[z].changes[c].from = utc_offset(p.value),
+                    "TZOFFSETTO" => zones[z].changes[c].to = utc_offset(p.value),
+                    "RRULE" => zones[z].changes[c].rule = .Some(p.value.clone()),
+                    _ => (),
+                }
+            }
+            .Event => if !done { read_property(mut event, p) },
+            .Elsewhere => (),
+        }
+    }
+    if !begun { fail .NoEvent }
+    event.method = method
+    event.start = resolved(event.start, zones)
+    event.end = resolved(event.end, zones)
+    event
+}
+
+fn read_property(mut event: Invite, p: Property) {
+    match p.name {
+        "UID" => event.uid = clean(p.value),
+        "SUMMARY" => event.summary = text(p.value),
+        "LOCATION" => event.location = text(p.value),
+        "DTSTART" => event.start = when(p),
+        "DTEND" => event.end = when(p),
+        "RECURRENCE-ID" => event.instance = true,
+        "ORGANIZER" => event.organizer = .Some(person(p)),
+        "ATTENDEE" => if event.attendees.len() < MAX_ATTENDEES { event.attendees.push(person(p)) } else { event.more += 1 },
+        _ => (),
+    }
+}
+
+/// The time with its instant, when the part has the rules of its zone.
+fn resolved(time: Option<When>, zones: Vec<Zone>) -> Option<When> {
+    if time is .Some(.Local { wall, zone: .Some(id) }) {
+        for z in zones {
+            if z.id != id { continue }
+            if offset(z, wall) is .Some(o) { return .Some(.Zoned { at: seconds(wall) - o, wall, zone: id.clone() }) }
+            break
+        }
+    }
+    time.clone()
+}
+
+/// A `VTIMEZONE`.
+struct Zone { id: str = "", changes: Vec<Change> = [] }
+
+/// A `STANDARD` or `DAYLIGHT` block of a `VTIMEZONE`.
+struct Change {
+    /// The first change to this offset, in the time before the change.
+    start: Option<std.time.DateTime> = .None
+    /// The offsets before and after the change, in seconds.
+    from: Option<i64> = .None
+    to: Option<i64> = .None
+    /// The text of `RRULE`. Without it, the offset changes once, at `start`.
+    rule: Option<str> = .None
+}
+
+/// The seconds of a date and time, as if it were in UTC.
+fn seconds(t: std.time.DateTime) -> i64 {
+    std.time.days_from_civil(t.date) * DAY + t.time.hour.to_i64() * 3600 + t.time.minute.to_i64() * 60 + t.time.second.to_i64()
+}
+
+/// The remainder that is never negative.
+fn modulo(a: i64, n: i64) -> i64 { (a % n + n) % n }
+
+/// The UTC date and time of an instant.
+pub fn utc(at: i64) -> std.time.DateTime {
+    let s = modulo(at, DAY)
+    clock(std.time.civil_from_days((at - s) / DAY), (s / 3600).to_u8(), (s / 60 % 60).to_u8(), (s % 60).to_u8())
+}
+
+fn clock(date: std.time.Date, h: u8, m: u8, s: u8) -> std.time.DateTime {
+    std.time.DateTime { date, time: std.time.TimeOfDay { hour: std.time.Hour(h), minute: std.time.Minute(m), second: std.time.Second(s), nano: std.time.Nano(0) } }
+}
+
+/// The UTC offset in seconds of the time `wall` in the zone: the `TZOFFSETTO` of the last change at
+/// or before `wall`. Before the first change, it is the `TZOFFSETFROM` of the first change.
+/// `.None` when a block has no `DTSTART` or `TZOFFSETTO`, or a rule that Fax does not read.
+fn offset(zone: Zone, wall: std.time.DateTime) -> Option<i64> {
+    let now = seconds(wall)
+    let last: Option<(i64, i64)> = .None
+    let first: Option<(i64, i64)> = .None
+    for c in zone.changes {
+        let start = c.start?
+        let to = c.to?
+        let from_start = seconds(start)
+        let changes: Vec<i64> = []
+        if c.rule is .Some(text) {
+            let rule = yearly(text)?
+            for year in [wall.date.year - 1, wall.date.year] {
+                let .Some(date) = nth_weekday(year, rule) else { continue }
+                let at = seconds(std.time.DateTime { date, time: start.time })
+                if at >= from_start && (rule.until is .None || rule.until is .Some(u) && at <= u) { changes.push(at) }
+            }
+        } else { changes.push(from_start) }
+        for at in changes { if at <= now && (last is .None || last is .Some(l) && at > l.0) { last = .Some((at, to)) } }
+        if first is .None || first is .Some(f) && from_start < f.0 { first = .Some((from_start, c.from ?? to)) }
+    }
+    if last is .Some(l) { return .Some(l.1) }
+    .Some((first?).1)
+}
+
+/// A yearly change of the offset: the day number `nth` of the weekday `day` (0 is Monday) of
+/// `month`, until `until`.
+@derive(Copy)
+struct Yearly { month: std.time.Month, nth: i64, day: i64, until: Option<i64> }
+
+const DAYS: [str; 7] = ["mo", "tu", "we", "th", "fr", "sa", "su"]
+
+/// A number with an optional sign.
+fn number(value: str) -> Option<i64> {
+    let parsed: Option<i64> = try std.num.parse_i64(fax.text.strip_prefix(value, "+") ?? value)
+    parsed
+}
+
+/// An `RRULE` such as `FREQ=YEARLY;BYMONTH=3;BYDAY=-1SU`, with one month and one day with a number.
+/// `.None` for each other rule.
+fn yearly(rule: str) -> Option<Yearly> {
+    let every_year = false
+    let month: Option<i64> = .None
+    let by_day: Option<str> = .None
+    let until: Option<i64> = .None
+    for part in rule.trim().split(";") {
+        let (key, raw) = fax.text.split_once(part, "=")?
+        let value = fax.text.lower(raw.trim())
+        match fax.text.lower(key.trim()) {
+            "freq" => every_year = value == "yearly",
+            "interval" => if value != "1" { return .None },
+            "bymonth" => month = number(value),
+            "byday" => by_day = .Some(value),
+            "until" => until = .Some(seconds(date_time(raw)?)),
+            "wkst" => (),
+            _ => return .None,
+        }
+    }
+    let day_text = by_day?
+    let m = month?
+    if !every_year || m < 1 || m > 12 { return .None }
+    for i in 0..7 {
+        let .Some(count) = fax.text.strip_suffix(day_text, DAYS[i]) else { continue }
+        let nth = number(count)?
+        if nth == 0 || nth > 5 || nth < -5 { return .None }
+        return .Some(Yearly { month: std.time.Month(m.to_u8()), nth, day: i.to_i64(), until })
+    }
+    .None
+}
+
+/// The date of the rule in the year, such as the second Sunday (2) or the last Sunday (-1) of the
+/// month. `.None` when the month does not have it.
+fn nth_weekday(year: i32, rule: Yearly) -> Option<std.time.Date> {
+    let length = std.time.days_in_month(year, rule.month).to_i64()
+    let first = std.time.days_from_civil(std.time.Date { year, month: rule.month, day: std.time.Day(1) })
+    // 1970-01-01 was a Thursday.
+    let day = if rule.nth > 0 {
+        1 + modulo(rule.day - (first + 3), 7) + 7 * (rule.nth - 1)
+    } else {
+        length - modulo(first + length - 1 + 3 - rule.day, 7) - 7 * (-rule.nth - 1)
+    }
+    if day < 1 || day > length { .None } else { .Some(std.time.civil_from_days(first + day - 1)) }
+}
+
+/// The digits as a number. `.None` for another character.
+fn digits(value: str) -> Option<u32> {
+    let out: u32 = 0
+    for i in 0..value.len() {
+        if !fax.text.is_digit(value.byte(i)) { return .None }
+        out = out * 10 + (value.byte(i) - '0').to_u32()
+    }
+    .Some(out)
+}
+
+/// A date such as `20261210`.
+fn date_of(value: str) -> Option<std.time.Date> {
+    if value.len() != 8 { return .None }
+    let n = digits(value)?
+    let month = n / 100 % 100
+    let day = n % 100
+    if month < 1 || month > 12 || day < 1 || day > 31 { return .None }
+    let date: Option<std.time.Date> = try std.time.date((n / 10_000).to_i32(), std.time.Month(month.to_u8()), std.time.Day(day.to_u8()))
+    date
+}
+
+/// A time such as `20261210T083000`. A leap second is the second before it.
+fn time_of(value: str) -> Option<std.time.DateTime> {
+    let (day, time) = fax.text.split_once(value, "T")?
+    if time.len() != 6 { return .None }
+    let n = digits(time)?
+    let s = n % 100
+    if n / 10_000 > 23 || n / 100 % 100 > 59 || s > 60 { return .None }
+    .Some(clock(date_of(day)?, (n / 10_000).to_u8(), (n / 100 % 100).to_u8(), std.num.min(s, 59).to_u8()))
+}
+
+/// A local time such as `20261210T083000`, or a date such as `20261210` (its end). A `Z` at the end
+/// is ignored.
+fn date_time(raw: str) -> Option<std.time.DateTime> {
+    let trimmed: str = raw.trim().clone()
+    let value = fax.text.strip_suffix(trimmed, "Z") ?? trimmed
+    let time = time_of(value)
+    if time is .Some(_) { return time }
+    .Some(clock(date_of(value)?, 23, 59, 59))
+}
+
+/// An offset such as `+0100`, `-0500` or `+053000`, in seconds.
+fn utc_offset(raw: str) -> Option<i64> {
+    let value: str = raw.trim().clone()
+    let sign: i64 = if value.starts_with("+") { 1 } else if value.starts_with("-") { -1 } else { return .None }
+    if value.len() != 5 && value.len() != 7 { return .None }
+    let n = digits(value[1..value.len()].clone())?.to_i64()
+    let n6 = if value.len() == 5 { n * 100 } else { n }
+    if n6 / 10_000 > 23 || n6 / 100 % 100 > 59 || n6 % 100 > 59 { return .None }
+    .Some(sign * (n6 / 10_000 * 3600 + n6 / 100 % 100 * 60 + n6 % 100))
+}
+
+/// The content lines, with folded lines joined (RFC 5545 3.1). A line longer than `MAX_LINE` is
+/// empty.
+fn unfold(content: str) -> Vec<str> fails { Refused } {
+    let lines: Vec<str> = []
+    // The last line is too long.
+    let long = false
+    for piece in content.split("\n") {
+        let raw = fax.text.strip_suffix(piece, "\r") ?? piece.clone()
+        if !lines.is_empty() && (raw.starts_with(" ") || raw.starts_with("\t")) {
+            let last = lines.len() - 1
+            if long { continue }
+            if lines[last].len() + raw.len() - 1 > MAX_LINE {
+                long = true
+                lines[last] = ""
+            } else { lines[last].push(raw[1..raw.len()]) }
+            continue
+        }
+        if raw.is_empty() { continue }
+        if lines.len() == MAX_LINES { fail .TooManyLines }
+        long = raw.len() > MAX_LINE
+        lines.push(if long { "" } else { raw })
+    }
+    lines
+}
+
+/// A content line: the name in upper case, the parameters with names in upper case, and the value.
+struct Property { name: str, params: Vec<(str, str)>, value: str }
+
+fn upper(value: str) -> str { std.text.upper(value.trim()) }
+
+fn split(line: str) -> Option<Property> {
+    // The first `:` outside quotes ends the name and the parameters.
+    let parts: Vec<str> = []
+    let quoted = false
+    let part: str = ""
+    let from: u64 = 0
+    let colon: Option<u64> = .None
+    for i in 0..line.len() {
+        let b = line.byte(i)
+        let ends = !quoted && (b == ':' || b == ';')
+        if b != '"' && !ends { continue }
+        part.push(line[from..i])
+        from = i + 1
+        if b == '"' { quoted = !quoted; continue }
+        parts.push(part.clone())
+        part = ""
+        if b == ':' {
+            colon = .Some(i)
+            break
+        }
+    }
+    let at = colon?
+    let params: Vec<(str, str)> = []
+    for i in 1..parts.len() {
+        if fax.text.split_once(parts[i], "=") is .Some((key, value)) { params.push((upper(key), value.clone())) }
+    }
+    .Some(Property { name: upper(parts[0]), params, value: line[at + 1..line.len()].clone() })
+}
+
+fn Property.param(p: Property, name: str) -> Option<str> {
+    for item in p.params { if item.0 == name { return .Some(item.1.clone()) } }
+    .None
+}
+
+/// A `TEXT` value without its escapes, on one line.
+fn text(value: str) -> str {
+    let out: str = ""
+    let escaped = false
+    for c in value.chars() {
+        if escaped {
+            out.push_scalar(if c == 'n' || c == 'N' { 32 } else { c })
+            escaped = false
+        } else if c == '\\' { escaped = true } else { out.push_scalar(c) }
+    }
+    clean(out)
+}
+
+fn is_control(c: u32) -> bool { c < 0x20 || (c >= 0x7f && c < 0xa0) }
+
+/// Text without control characters and direction marks, with one space between words, at most
+/// `MAX_TEXT` characters.
+pub fn clean(value: str) -> str {
+    let kept: Vec<std.text.Char> = []
+    let space = false
+    let begun = false
+    for c in value.chars() {
+        if std.text.is_whitespace(std.text.Char(c)) {
+            space = begun
+            continue
+        }
+        begun = true
+        if space { kept.push(std.text.Char(32)) }
+        space = false
+        if !is_control(c) && !fax.attachments.direction_mark(c) { kept.push(c) }
+    }
+    let out: str = ""
+    let long = kept.len() > MAX_TEXT
+    for i in 0..(if long { MAX_TEXT - 1 } else { kept.len() }) { out.push_char(kept[i]) }
+    if long { out.push("…") }
+    out
+}
+
+fn person(p: Property) -> Person {
+    let value: str = p.value.trim().clone()
+    let email: str = if fax.text.lower(value).starts_with("mailto:") { value[7..value.len()].clone() } else { "" }
+    // An address has one `@` and no space, quote or angle bracket.
+    let ats: u64 = 0
+    let valid = true
+    for c in email.chars() {
+        if c == '@' { ats += 1 }
+        if std.text.is_whitespace(std.text.Char(c)) || is_control(c) { valid = false }
+        if c < 128 && fax.text.has_byte("<>\"'(),;:\\", c.to_u8()) { valid = false }
+    }
+    Person {
+        name: clean(p.param("CN") ?? ""),
+        email: if valid && ats == 1 { clean(email) } else { "" },
+        answer: answer_of(fax.text.lower(p.param("PARTSTAT") ?? "")),
+    }
+}
+
+fn when(p: Property) -> Option<When> {
+    let value: str = p.value.trim().clone()
+    if fax.text.lower(p.param("VALUE") ?? "") == "date" || value.len() == 8 { return .Some(.Date(date_of(value)?)) }
+    if fax.text.strip_suffix(value, "Z") is .Some(bare) { return .Some(.Utc(seconds(time_of(bare)?))) }
+    let wall = time_of(value)?
+    let zone = clean(p.param("TZID") ?? "")
+    .Some(.Local { wall, zone: if zone.is_empty() { .None } else { .Some(zone) } })
+}
+
+/// The time of the card, such as `Thu 12 Mar 2026, 09:00 – 17:00`, in the local time zone. A time of
+/// another zone ends with the time in that zone, such as `(08:30 – 09:00 Eastern Standard Time)`. A
+/// time of a zone without an offset ends with the name of the zone.
+pub fn time_text(start: Option<When>, end: Option<When>) -> str needs { std.sys.Clock } {
+    time_text_in(start, end, local_offset(start), local_offset(end))
+}
+
+/// The UTC offset of the local zone at the time, in seconds.
+fn local_offset(time: Option<When>) -> i64 needs { std.sys.Clock } {
+    if time is .Some(.Utc(at) | .Zoned { at, .. }) { zone_offset(at) } else { 0 }
+}
+
+/// The UTC offset of the local zone at an instant, in seconds. An instant that `Timestamp` cannot
+/// have gets the offset of the nearest one.
+pub fn zone_offset(at: i64) -> i64 needs { std.sys.Clock } {
+    let ns = std.num.clamp(at, -9_000_000_000, 9_000_000_000) * 1_000_000_000
+    let found: Option<i64> = try std.sys.Clock.zone_offset(std.time.Timestamp { ns })
+    found ?? 0
+}
+
+/// A time on the card.
+struct Shown {
+    time: std.time.DateTime
+    /// The time in the zone of the event, when it has a known offset.
+    wall: Option<std.time.DateTime> = .None
+    /// The name of the zone of the event.
+    zone: Option<str> = .None
+}
+
+fn shown(time: When, offset_s: i64) -> Option<Shown> {
+    match time {
+        .Utc(at) => .Some(Shown { time: utc(at + offset_s) }),
+        .Zoned { at, wall, zone } => .Some(Shown { time: utc(at + offset_s), wall: .Some(wall), zone: .Some(zone.clone()) }),
+        .Local { wall, zone } => .Some(Shown { time: wall, zone: zone.clone() }),
+        .Date(_) => .None,
+    }
+}
+
+/// `time_text` with the UTC offsets of the local zone at the start and at the end.
+fn time_text_in(start: Option<When>, end: Option<When>, start_offset: i64, end_offset: i64) -> str {
+    let .Some(first) = start else { return "" }
+    if first is .Date(from) {
+        // The end date of a day event is the day after the event.
+        let last = if end is .Some(.Date(after)) && after > from { std.time.add_days(after, -1) } else { from }
+        return if last == from { day(from) } else { "${day(from)} – ${day(last)}" }
+    }
+    let .Some(from) = shown(first, start_offset) else { return "" }
+    let to: Option<Shown> = if end is .Some(e) { shown(e, end_offset) } else { .None }
+    let out = span(from.time, if to is .Some(t) { .Some(t.time) } else { .None }, true)
+    let .Some(name) = from.zone else { return out }
+    let .Some(wall) = from.wall else { return "$out ($name)" }
+    if wall == from.time { return out }
+    let wall_end: Option<std.time.DateTime> = if to is .Some(t) { t.wall } else { .None }
+    "$out (${span(wall, wall_end, wall.date != from.time.date)} $name)"
+}
+
+/// `Thu 12 Mar 2026`.
+fn day(d: std.time.Date) -> str {
+    "${std.time.weekday_short(std.time.weekday(d))} ${d.day.to_u64()} ${std.time.month_short(d.month)} ${std.time.format_civil(clock(d, 0, 0, 0), "%Y")}"
+}
+
+fn minutes(t: std.time.DateTime) -> str { std.time.format_civil(t, "%H:%M") }
+
+/// `Thu 12 Mar 2026, 09:00 – 17:00`, or without the first day `09:00 – 17:00`. An end on another day
+/// has its day.
+fn span(from: std.time.DateTime, to: Option<std.time.DateTime>, with_day: bool) -> str {
+    let start = if with_day { "${day(from.date)}, ${minutes(from)}" } else { minutes(from) }
+    let .Some(end) = to else { return start }
+    if end.date == from.date { return "$start – ${minutes(end)}" }
+    if end > from { "$start – ${day(end.date)}, ${minutes(end)}" } else { start }
+}

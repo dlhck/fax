@@ -1,0 +1,37 @@
+/// The dates of the list and of the messages, in the time zone of the Mac.
+namespace fax.dates
+
+const DAY: i64 = 86400
+
+/// The seconds east of UTC at `at`, in seconds since 1970. A time of `std.sys.Clock` ends in 2262.
+fn offset(at: i64) -> i64 needs { std.sys.Clock } {
+    let found: Option<i64> = try std.sys.Clock.zone_offset(std.time.Timestamp { ns: std.num.min(at, 9_000_000_000) * 1_000_000_000 })
+    found ?? 0
+}
+
+pub fn now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// The date of a list or of a message: the time today, and the day before the month, as the
+/// scheduled messages and the invites write it. `millis` is since 1970, `now` in seconds.
+pub fn short(millis: i64, now: i64) -> str needs { std.sys.Clock } {
+    let at = std.i64.div_floor(millis, 1000)
+    let (local, today) = (at + offset(at), now + offset(now))
+    let (day, this) = (std.i64.div_floor(local, DAY), std.i64.div_floor(today, DAY))
+    if day == this {
+        let minutes = std.i64.rem_floor(local, DAY) / 60
+        return "${two(minutes / 60)}:${two(minutes % 60)}"
+    }
+    let (date, now_date) = (std.time.civil_from_days(day), std.time.civil_from_days(this))
+    let month = std.time.month_short(date.month)
+    let day_number: u8 = date.day
+    if date.year == now_date.year { "$day_number $month" } else { "$day_number $month ${date.year}" }
+}
+
+/// Milliseconds since 1970 for `days` before today, at `hour:minute` local time.
+pub fn before(days: i64, hour: i64, minute: i64, now: i64) -> i64 needs { std.sys.Clock } {
+    let midnight = std.i64.div_floor(now + offset(now), DAY) - days
+    let local = midnight * DAY + hour * 3600 + minute * 60
+    (local - offset(local - offset(now))) * 1000
+}

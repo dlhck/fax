@@ -1,0 +1,82 @@
+/// The open thread, without its mail: a web view shows that.
+namespace fax.draw
+
+/// The space at the sides of the mail, and its width.
+pub fn column(s: fax.app.State) -> (f32, f32) {
+    let all = s.panel_w() - fax.app.LIST - 1.0 - fax.mail_html.SCROLLBAR_WIDTH.to_f32()
+    let w = std.num.min(all, fax.mail_html.COLUMN_WIDTH.to_f32() + 2.0 * fax.mail_html.COLUMN_PADDING.to_f32())
+    ((all - w) / 2.0 + fax.mail_html.COLUMN_PADDING.to_f32(), w - 2.0 * fax.mail_html.COLUMN_PADDING.to_f32())
+}
+
+/// The subject wraps. The place of the web view needs its lines before the drawing.
+pub fn wrap_subject(mut s: fax.app.State) needs { fax.os.Desktop } {
+    s.subject = if s.thread() is .Some(t) { fax.invite_ui.lines(t.last().subject, column(s).1, fax.theme.TEXT_TITLE, ui.FACE_SEMIBOLD) } else { [] }
+}
+
+/// The height of the pane above the web view: the header, the subject, the pills and the invite.
+pub fn above(s: fax.app.State, t: fax.gmail.Thread) -> f32 {
+    let h = fax.app.HEADER + 19.5 + SUBJECT * std.num.max(s.subject.len(), 1).to_f32() + 9.75 + (if has_pills(s, t) { 16.25 } else { 0.0 }) + fax.invite_ui.height(s) + 13.0
+    // A page has a whole height. A part of a point is an open line at its end.
+    (h + 0.5).to_i64().to_f32()
+}
+
+const SUBJECT: f32 = 31.4
+
+fn has_pills(s: fax.app.State, t: fax.gmail.Thread) -> bool { s.triage.contains(t.id) || s.labels.any({ l => t.has_label(l.id) }) }
+
+fn detail(s: fax.app.State, t: fax.gmail.Thread, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    let one: Option<str> = .None
+    v.col("detail", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.row("bar", ui.Box { w: .Fill, h: .Fixed(fax.app.HEADER - 1.0), gap: 3.25, align: .Center, pad: ui.Insets { left: 9.75, right: 6.5 } }) { mut v =>
+            let ink = Ink { color: p.text_tertiary }
+            icon_button(mut v, p, "x", "Close", "Esc", p.text_tertiary, .Close)
+            v.row("view", ui.Box { w: .Fill, h: .Hug }) { mut v => text(mut v, "text", fit(mut v, fax.smart_ui.title(s, s.view), ink, 160.0), ink) }
+            let trash = t.has_label(fax.gmail.TRASH)
+            // Spam is in the More menu. "Not spam" stays here.
+            if t.has_label(fax.gmail.SPAM) { icon_button(mut v, p, "shield-check", "Not spam", "!", p.text_tertiary, act(.NotSpam, one)) }
+            else if t.has_label(fax.gmail.INBOX) { icon_button(mut v, p, "archive", "Archive", "E", p.text_tertiary, act(.Archive, one)) }
+            else if !trash { icon_button(mut v, p, "inbox", "Move to inbox", "⇧E", p.text_tertiary, act(.MoveToInbox, one)) }
+            if trash { icon_button(mut v, p, "inbox", "Move to inbox", "#", p.text_tertiary, act(.Restore, one)) }
+            else { icon_button(mut v, p, "trash", "Delete", "#", p.text_tertiary, act(.Delete, one)) }
+            separator(mut v, p, "line")
+            icon_button(mut v, p, "tag", "Labels", "L", p.text_tertiary, .Labels(.Open))
+            let starred = t.has_label(fax.gmail.STARRED)
+            icon_button(mut v, p, if starred { "star-fill" } else { "star" }, if starred { "Remove star" } else { "Star" }, "S", if starred { p.yellow } else { p.text_tertiary }, act(.Star, one))
+            separator(mut v, p, "line 2")
+            if s.view is .Smart(_) { icon_button(mut v, p, "thumbs-down", "Not this", "N", p.text_tertiary, .Smart(.NotThis)) }
+            if fax.files_ui.has_files(t) { icon_button(mut v, p, "paperclip", "Attachments", "V", p.text_tertiary, .Files(.Open)) }
+            icon_button(mut v, p, "reply", "Reply", "R", p.text_tertiary, .Reply(.Click))
+            icon_button(mut v, p, "ellipsis", "More", "", p.text_tertiary, .Context(.Open), 28.0, fax.context_ui.covers(s))
+        }
+        hline(mut v, p)
+        let (side, _) = column(s)
+        v.col("head", ui.Box { w: .Fill, h: .Fixed(above(s, t) - fax.app.HEADER), gap: 9.75, pad: ui.Insets { left: side, right: side + fax.mail_html.SCROLLBAR_WIDTH.to_f32(), top: 19.5, bottom: 13.0 } }) { mut v =>
+            let big = Ink { color: p.text, pt: fax.theme.TEXT_TITLE, face: ui.FACE_SEMIBOLD }
+            v.col("subject", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                for i in 0..s.subject.len() { v.row("$i", ui.Box { w: .Fill, h: .Fixed(SUBJECT), align: .Center }) { mut v => text(mut v, "text", s.subject[i], big) } }
+            }
+            // The card keeps the gap of this row also without a pill.
+            if !has_pills(s, t) && fax.invite_ui.height(s) > 0.0 { v.row("pills", ui.Box { w: .Fill, h: .Fixed(0.0) }) { mut _v => () } }
+            if has_pills(s, t) {
+                v.row("pills", ui.Box { w: .Fill, h: .Fixed(16.25), gap: 3.25 }) { mut v =>
+                    if s.triage.get_view(t.id) is .Some(found) {
+                        if found.needs_action() { pill(mut v, p, "triage", "Action required", p.yellow) }
+                        else { pill(mut v, p, "triage", found.category.name(), category_color(p, found.category)) }
+                    }
+                    for l in s.labels { if t.has_label(l.id) { pill(mut v, p, "label ${l.id}", l.name, label_color(p, l)) } }
+                }
+            }
+            fax.invite_ui.card(s, p, mut v)
+        }
+        let below = fax.reply_ui.height(s, mut v)
+        let (_, _, _, mail_h) = s.mail_frame(above(s, t), below)
+        v.col("mail", ui.Box { w: .Fill, h: .Fixed(mail_h) }) { mut v =>
+            if fax.reply_ui.popup_open(s) { v.on_click(.Reply(.ToText)); v.describe_click_label("Mail") }
+            if s.still is .Some(image) {
+                let (_, _, w, h) = s.mail_frame(above(s, t), below)
+                v.image("still", ui.Size { w, h }, image)
+            }
+        }
+        fax.reply_ui.box(s, p, mut v)
+    }
+}

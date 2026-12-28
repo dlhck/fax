@@ -1,0 +1,235 @@
+/// The steps of a scene: they press real keys, set fixture data and check the pages of the web
+/// views. `scripts/check-editor` runs the scenes with checks.
+namespace fax.check
+
+pub enum Step {
+    /// Open the thread with this id, as a click on its row does.
+    Open(str)
+    /// A real key event with its modifiers, such as `cmd-shift-a`.
+    Press(str)
+    /// A key event for each character.
+    Type(str)
+    /// `insertText:` with this character, without a key event, as AppKit does with a key that it
+    /// cannot interpret.
+    Insert(u32)
+    /// Send this action of the Edit menu, such as `undo:`, as the menu does.
+    Action(str)
+    /// Put this HTML and this text on the pasteboard of the capture.
+    Board(str, str)
+    /// The pasteboard of the capture has this text.
+    Copied(str)
+    /// The page of the mail gets the keys, as with a click into it.
+    MailKeys
+    /// Markdown for the open editor: the composer, or else the reply box.
+    Body(str)
+    /// Scroll the open editor to this part of its range, from 0 to 1.
+    Scroll(f32)
+    /// Run a script in the open editor.
+    Script(str)
+    /// The script gives true in the open editor within 5 seconds.
+    Expect(str)
+    /// The script gives true in the page of the mail within 5 seconds. `R` is the shadow root of
+    /// the first mail.
+    Page(str)
+    /// The next parts of the open editor are those of this Markdown and of this signature.
+    Sends(str, Sig)
+    /// The next message that demo mode sends has each text. A text after `!` must not be there.
+    Mail(Vec<str>)
+    /// A click on this control of the page, such as `reply/contract-0`.
+    Link(str)
+    /// macOS gives this link to the app.
+    Url(str)
+    /// The link filled the composer without an edit.
+    Unedited
+    /// Gmail accepted the reply that demo mode did not send.
+    Accepted
+    /// The app gets the other look.
+    OtherLook
+    /// The send-as addresses. The thread `invoice` went to billing@example.com.
+    Aliases
+    Templates
+    HostileTemplate
+    /// The Fax signatures: see `fax.demo.signatures`.
+    Signatures(str)
+    /// The signature of the account arrives.
+    Signature(Option<str>)
+    /// Attach a file with this name and size.
+    File(str, u64)
+    /// The file with this name loads.
+    Busy(str)
+    /// The file with this name did not load.
+    Fails(str)
+    /// Scroll the settings page to the signatures, or to their defaults.
+    Settings(bool)
+    EditSignature(str)
+    /// Messages of another feature.
+    Do(Vec<fax.app.Msg>)
+}
+
+/// The signature that `Sends` expects.
+pub enum Sig {
+    /// That of demo mode, as the app gave it.
+    Default
+    Removed
+    /// The user edited it. It has this text.
+    Edited(str)
+}
+
+pub extern service Checks {
+    fn press(key: [u8]) = "fax_check_press"
+    fn type_text(text: [u8]) = "fax_check_type"
+    fn insert(code: u32) = "fax_check_insert"
+    fn action(name: [u8]) = "fax_check_action"
+    fn board(html: [u8], text: [u8]) = "fax_check_board"
+    fn copied(text: [u8]) = "fax_check_copied"
+    fn mail_keys() = "fax_check_mail_keys"
+    fn expect(slot: u32, script: [u8]) = "fax_check_expect"
+    /// The number of expectations that did not end, and of pages that load.
+    fn waits() -> u32 = "fax_check_waits"
+    fn fail(text: [u8]) = "fax_check_fail"
+    fn end() = "fax_check_end"
+}
+
+pub struct Part {
+    /// The steps for the window loop.
+    pub steps: Vec<Step> = []
+    /// A step waits for a page. The scene waits too.
+    pub waits: bool = false
+    /// The scene played all steps.
+    pub ended: bool = false
+    failures: Vec<str> = []
+    sends: Vec<(str, Sig)> = []
+    /// The parts that the editors gave for a send.
+    outputs: Vec<fax.editor.Parts> = []
+    /// The number of a message in the outbox, and its texts.
+    mails: Vec<(u64, Vec<str>)> = []
+}
+
+const MAIL_PAGE: u32 = 1000000
+
+/// The editor that the steps mean.
+fn active(s: fax.app.State) -> fax.editor.Kind { if s.composer.composer is .Some(_) { .Compose } else { .Reply } }
+
+/// Play a step. The window loop does those that need the window: see `run`.
+pub fn play(mut s: fax.app.State, step: Step, mut cmds: ui.Cmds<fax.app.Msg>) needs { fax.app.World } {
+    match step {
+        .Open(id) => fax.app.update(mut s, .Open(id.clone()), mut cmds)
+        .Link(target) => { let token = s.token.clone(); fax.app.update(mut s, .Link("fax:$token/$target"), mut cmds) }
+        .Url(url) => fax.app.update(mut s, .Link("app:open/$url"), mut cmds)
+        .Sends(body, sig) => s.check.sends.push((body.clone(), sig.clone()))
+        .Mail(texts) => s.check.mails.push((s.composer.outbox.len(), texts.clone()))
+        .Aliases => aliases(mut s)
+        .Templates => s.templates.store = fax.templates.with(fax.demo.templates())
+        .HostileTemplate => s.templates.store = fax.templates.with([fax.templates.Template { name: "Hostile", body: fax.demo.HOSTILE_TEMPLATE.clone() }])
+        .Signatures(kind) => s.signatures.store = fax.demo.signatures(kind)
+        .Signature(html) => {
+            s.signatures.account = if html is .Some(h) { .Some(fax.signature.Signature.new(h)) } else { .None }
+            fax.signature_ui.changed(mut s)
+        }
+        .File(name, size) => {
+            let file = fax.attach.in_memory(name, fax.mime.type_of(name), fax.demo.file_bytes(size))
+            if active(s) == .Compose { fax.composer_ui.with(mut s) { mut c => c.add_files([file.clone()]) } } else { s.reply.files.push(file) }
+        }
+        .Busy(name) => source(mut s, name, .Loading { message: "demo", part: name.clone() })
+        .Fails(name) => source(mut s, name, .Failed("demo"))
+        .Settings(defaults) => fax.app.update(mut s, .Settings(.Offset(if defaults { 826.0 } else { 396.0 })), mut cmds)
+        .Do(messages) => for m in messages { fax.app.update(mut s, m, mut cmds) }
+        .Accepted => fax.draft_ui.went(mut s)
+        .EditSignature(id) => fax.app.update(mut s, .Signatures(.Edit(id.clone())), mut cmds)
+        _ => s.check.steps.push(step.clone())
+    }
+}
+
+fn aliases(mut s: fax.app.State) {
+    let billing: str = "Fernhill Billing <billing@example.com>"
+    if s.fixture.take() is .Some(all) {
+        let threads = all.clone()
+        for i in 0..threads.len() { if threads[i].id == "invoice" { threads[i].messages[0].to = billing.clone() } }
+        s.fixture = .Some(threads)
+    }
+    if s.mail.data.get_view("invoice") is .Some(old) {
+        let thread = old.thread.clone()
+        thread.messages[0].to = billing
+        s.mail.data.insert("invoice", fax.mailbox.Stored { thread, history_id: "", bodies: true })
+    }
+    fax.composer_ui.take_aliases(mut s, fax.demo.aliases())
+}
+
+fn source(mut s: fax.app.State, name: str, source: fax.attach.Source) {
+    for i in 0..s.reply.files.len() { if s.reply.files[i].name == name { s.reply.files[i].source = source.clone() } }
+    fax.composer_ui.with(mut s) { mut c => for i in 0..c.files.len() { if c.files[i].name == name { c.files[i].source = source.clone() } } }
+}
+
+/// An editor gave its parts for a send.
+pub fn output(mut s: fax.app.State, parts: fax.editor.Parts) { if s.is_demo() { s.check.outputs.push(parts.clone()) } }
+
+/// The window loop calls it after each turn.
+pub fn run(mut s: fax.app.State) needs { Checks, fax.web.Web } {
+    let kind = active(s)
+    for step in move std.mem.take(mut s.check.steps) {
+        match step {
+            .Press(key) => Checks.press(std.bytes.of_str(key))
+            .Type(text) => Checks.type_text(std.bytes.of_str(text))
+            .Insert(code) => Checks.insert(code)
+            .Action(name) => Checks.action(std.bytes.of_str(name))
+            .Board(html, text) => Checks.board(std.bytes.of_str(html), std.bytes.of_str(text))
+            .Copied(text) => Checks.copied(std.bytes.of_str(text))
+            .MailKeys => Checks.mail_keys()
+            .Body(markdown) => script(mut s, kind, "fax.setBody(${fax.editor.js_string(fax.markdown.to_html(markdown))})")
+            .Scroll(part) => script(mut s, kind, "fax.scroll($part)")
+            .Script(source) => script(mut s, kind, source)
+            .Expect(source) => Checks.expect(fax.editor_view.slot(s, kind), std.bytes.of_str(source))
+            .Page(source) => Checks.expect(MAIL_PAGE, std.bytes.of_str("(() => { const R = document.querySelector('.html > div')?.shadowRoot; return ($source); })()"))
+            .Unedited => if !s.composer.unmodified_link { Checks.fail(std.bytes.of_str("the link edited the message")) }
+            .OtherLook => fax.web.Web.force_look(if s.dark { 0 } else { 1 })
+            _ => ()
+        }
+    }
+    s.check.waits = Checks.waits() > 0
+    if !s.check.ended { return }
+    for error in s.check.errors(s.composer.outbox) { Checks.fail(std.bytes.of_str(error)) }
+    s.check.failures = []
+    s.check.sends = []
+    s.check.mails = []
+    Checks.end()
+}
+
+fn script(mut s: fax.app.State, kind: fax.editor.Kind, source: str) { fax.editor_view.with(mut s, kind) { mut e => e.run(source) } }
+
+/// A step of a scene found this error.
+pub fn Part.failed(mut c: Part, error: str) { c.failures.push(error.clone()) }
+
+/// What is wrong with the scene.
+fn Part.errors(c: Part, outbox: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = c.failures.clone()
+    for m in c.mails {
+        if m.0 >= outbox.len() { out.push("no message ${m.0 + 1} was sent"); continue }
+        let sent = outbox[m.0]
+        for text in m.1 {
+            let ok = if fax.text.strip_prefix(text, "!") is .Some(not) { !sent.contains(not) } else { sent.contains(text) }
+            if !ok { out.push("message ${m.0 + 1}: \"$text\" fails in $sent") }
+        }
+    }
+    for i in 0..c.sends.len() {
+        if i >= c.outputs.len() { out.push("no send for ${c.sends[i].0}"); continue }
+        if differs(c.outputs[i], c.sends[i].0, c.sends[i].1) is .Some(error) { out.push(error.clone()) }
+    }
+    out
+}
+
+/// The difference of the parts from the ones of this Markdown and this signature.
+fn differs(got: fax.editor.Parts, body: str, sig: Sig) -> Option<str> {
+    let want = fax.editor.Parts { text: fax.markdown.to_text(body), html: fax.markdown.to_html(body), empty: body.trim().is_empty() }
+    if sig is .Default { fax.signature.append(mut want, fax.signature.to_text(fax.demo.SIGNATURE), fax.demo.SIGNATURE) }
+    let plain = got.clone()
+    plain.quote = .None
+    if sig is .Edited(edit) {
+        let .Some(own) = got.signature.clone() else { return .Some("no signature in ${got.html}") }
+        if !own.0.contains(edit) || !own.1.contains(edit) { return .Some("no $edit in the signature: ${own.1}") }
+        plain.signature = .None
+    }
+    let (text, html) = plain.mail()
+    let (want_text, want_html) = want.mail()
+    if text == want_text && html == want_html && got.empty == want.empty { return .None }
+    .Some("the parts differ.\n  text: $text\n  want: $want_text\n  html: $html\n  want: $want_html")
+}

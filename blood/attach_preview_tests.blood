@@ -1,0 +1,90 @@
+namespace fax.attach_preview
+
+fn on_disk(name: str) -> (str, fax.attach.Attached) needs { std.sys.Fs, std.sys.Env } {
+    let _ = try std.sys.Fs.create_dir("/files")
+    let path = "/files/$name"
+    let _ = try std.sys.Fs.write(path, std.bytes.of_str("data"))
+    match try fax.attach.file(path) { .Ok(f) => (path, f), .Err(e) => (e.text.clone(), forwarded(name, .Failed(e.text.clone()))) }
+}
+
+fn forwarded(name: str, move source: fax.attach.Source) -> fax.attach.Attached { fax.attach.Attached { name: name.clone(), mime_type: "application/pdf", size: 4, source } }
+
+/// A new message with these files.
+fn composer(files: Vec<fax.attach.Attached>) -> fax.app.State needs { fax.app.World } {
+    let s = fax.app.State.demo()
+    fax.app.play(mut s, [.Composer(.Open)])
+    fax.composer_ui.with(mut s) { mut c => c.files = files.clone() }
+    s
+}
+
+fn shown(s: fax.app.State) -> str { if s.files.chip is .Some(c) { "${c.index} ${c.path} ${c.temp}" } else { "none" } }
+
+fn note(s: fax.app.State) -> str { if s.composer.composer is .Some(c) { c.note.clone() ?? "" } else { "no composer" } }
+
+test "a chip shows a disk file from its own path, and a loaded file from a copy" {
+    provide { fax.app.Fake } {
+        let (path, file) = on_disk("plan.pdf")
+        assert plan(file) == .Ok(.Path(path.clone()))
+        assert plan(forwarded("plan.pdf", .Bytes(std.bytes.of_str("%PDF")))) == .Ok(.Bytes(std.bytes.of_str("%PDF")))
+        assert plan(forwarded("plan.pdf", .Loading { message: "m", part: "1" })) == .Ok(.Wait) && plan(forwarded("plan.pdf", .Failed("no"))) == .Ok(.Wait)
+        // A file that the user removed or replaced after the attach gives no panel.
+        std.sys.Fs.remove(path)?
+        assert plan(file) == .Err("plan.pdf is gone. Remove it or attach it again")
+        std.sys.Fs.create_dir(path)?
+        assert plan(file) == .Err("plan.pdf is not a file now")
+    }
+}
+
+test "a second click on a chip closes the panel, and the file of the user stays" {
+    provide { fax.app.Fake } {
+        let (path, file) = on_disk("plan.pdf")
+        let s = composer([file])
+        fax.app.play(mut s, [.Composer(.PreviewFile(0))])
+        assert shown(s) == "0 $path false" && note(s) == ""
+        fax.app.play(mut s, [.Composer(.PreviewFile(0))])
+        assert shown(s) == "none" && std.sys.Fs.lstat(path)?.kind == .File
+    }
+}
+
+test "demo mode shows no copy, and a file that did not load shows no panel" {
+    provide { fax.app.Fake } {
+        let s = composer([forwarded("a.pdf", .Bytes(std.bytes.of_str("%PDF"))), forwarded("b.pdf", .Loading { message: "m", part: "1" }), forwarded("c.pdf", .Failed("no"))])
+        fax.app.play(mut s, [.Composer(.PreviewFile(1)), .Composer(.PreviewFile(2))])
+        assert shown(s) == "none" && note(s) == ""
+        fax.app.play(mut s, [.Composer(.PreviewFile(0))])
+        assert shown(s) == "none" && note(s) == "Not shown: Demo mode shows no previews"
+    }
+}
+
+test "a session writes a copy, and the copy goes away with the panel" {
+    provide { fax.app.Fake } {
+        std.sys.Env.Test.set("TMPDIR", "/tmp")
+        std.sys.Fs.create_dir("/tmp")?
+        let s = composer([forwarded("a.pdf", .Bytes(std.bytes.of_str("%PDF")))])
+        s.fixture = .None
+        s.session.on = true
+        show(mut s, .Composer, 0)
+        let path = if s.files.chip is .Some(c) { c.path.clone() } else { "" }
+        assert path.ends_with("/a.pdf") && std.sys.Fs.read(path)? == std.bytes.of_str("%PDF")
+        // The composer closes after the save of its draft.
+        fax.composer_ui.finish(mut s)
+        fax.app.play(mut s, [.Nothing])
+        assert shown(s) == "none" && (try std.sys.Fs.read(path)) is .Err(_)
+    }
+}
+
+test "the reply box shows its files, and Escape ends the preview" {
+    provide { fax.app.Fake } {
+        let s = fax.reply_ui.conversation()
+        fax.app.play(mut s, [.Reply(.Open)])
+        let (_, one) = on_disk("one.pdf")
+        let (second, two) = on_disk("two.pdf")
+        s.reply.files = [one, two]
+        fax.app.play(mut s, [.Reply(.PreviewFiles)])
+        assert shown(s) == "0 /files/one.pdf false"
+        fax.app.play(mut s, [.Reply(.Tab { back: false }), .Reply(.PreviewFiles)])
+        assert shown(s) == "1 $second false"
+        fax.app.play(mut s, [.Reply(.ToText), .Reply(.Close)])
+        assert !s.reply.open && shown(s) == "none"
+    }
+}

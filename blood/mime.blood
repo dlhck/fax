@@ -1,0 +1,233 @@
+/// The MIME body of an outgoing message: the text and the HTML part, the inline images and
+/// the attached files. It is a plain function from parts to text, for `messages.send` and for
+/// Gmail drafts. The structure is that of Gmail web:
+///
+///     multipart/mixed                 (only with files)
+///       multipart/related             (only with inline images)
+///         multipart/alternative
+///           text/plain
+///           text/html
+///         image/png  Content-ID      (each inline image)
+///       application/pdf  attachment  (each file)
+namespace fax.mime
+
+/// A file or an inline image of an outgoing message.
+@derive(Eq)
+pub struct File {
+    /// The file name only. It is never a path.
+    pub name: str
+    pub mime_type: str
+    /// The Content-ID of an inline image, without `<` and `>`.
+    pub content_id: Option<str> = .None
+    pub data: Vec<u8>
+}
+
+// All content is base64, and base64 has no `_`. So no boundary can occur in a part. Each
+// boundary differs from the others before its end.
+pub const ALTERNATIVE: str = "=_fax_alternative_-"
+pub const RELATED: str = "=_fax_related_-"
+pub const MIXED: str = "=_fax_mixed_-"
+
+/// A parameter value of at most this many characters stays on one line.
+const PARAMETER_LINE: u64 = 60
+/// One piece of an encoded value. With its key and the charset, the line stays below 78 characters.
+const PIECE: u64 = 54
+
+/// Writes the body of a message, from `MIME-Version` on, after its headers. Inline images
+/// need `html`. Without it, they are not in the message.
+pub fn write_body(mut out: str, plain: str, html: Option<str>, inline: Vec<File>, files: Vec<File>) {
+    out.push("MIME-Version: 1.0\r\n")
+    if files.is_empty() {
+        content(mut out, plain, html, inline)
+        return
+    }
+    multipart(mut out, "mixed", MIXED, "")
+    out.push("--$MIXED\r\n")
+    content(mut out, plain, html, inline)
+    for file in files {
+        out.push("--$MIXED\r\n")
+        file_part(mut out, file, false)
+    }
+    out.push("--$MIXED--\r\n")
+}
+
+/// The text, the HTML and the inline images.
+priv fn content(mut out: str, plain: str, html: Option<str>, inline: Vec<File>) {
+    if html is .Some(page) {
+        if inline.is_empty() {
+            alternative(mut out, plain, page)
+            return
+        }
+        multipart(mut out, "related", RELATED, "; type=\"multipart/alternative\"")
+        out.push("--$RELATED\r\n")
+        alternative(mut out, plain, page)
+        for image in inline {
+            out.push("--$RELATED\r\n")
+            file_part(mut out, image, true)
+        }
+        out.push("--$RELATED--\r\n")
+    } else {
+        text_part(mut out, "text/plain", plain)
+    }
+}
+
+priv fn multipart(mut out: str, subtype: str, boundary: str, extra: str) {
+    out.push("Content-Type: multipart/$subtype$extra; boundary=\"$boundary\"\r\n\r\n")
+}
+
+priv fn alternative(mut out: str, plain: str, html: str) {
+    multipart(mut out, "alternative", ALTERNATIVE, "")
+    out.push("--$ALTERNATIVE\r\n")
+    text_part(mut out, "text/plain", plain)
+    out.push("--$ALTERNATIVE\r\n")
+    text_part(mut out, "text/html", html)
+    out.push("--$ALTERNATIVE--\r\n")
+}
+
+priv fn text_part(mut out: str, content_type: str, body: str) {
+    out.push("Content-Type: $content_type; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n")
+    let bytes = std.bytes.of_str(body)
+    base64_lines(mut out, bytes)
+}
+
+priv fn file_part(mut out: str, file: File, inline: bool) {
+    let mime_type = safe_type(file.mime_type)
+    let disposition = if inline { "inline" } else { "attachment" }
+    out.push("Content-Type: $mime_type${parameter("name", file.name)}\r\n")
+    out.push("Content-Disposition: $disposition${parameter("filename", file.name)}\r\n")
+    out.push("Content-Transfer-Encoding: base64\r\n")
+    if inline {
+        if file.content_id is .Some(id) { out.push("Content-ID: <${content_id(id)}>\r\n") }
+    }
+    out.push("\r\n")
+    base64_lines(mut out, file.data)
+}
+
+/// Base64 in lines of 76 characters, as RFC 2045 asks.
+priv fn base64_lines(mut out: str, bytes: [u8]) {
+    // 57 bytes give 76 characters.
+    let at: u64 = 0
+    while at < bytes.len() {
+        let end = std.num.min(at + 57, bytes.len())
+        out.push(std.enc.base64_str(bytes[at..end], .Standard))
+        out.push("\r\n")
+        at = end
+    }
+}
+
+priv fn token(part: str) -> bool {
+    for i in 0..part.len() {
+        let b = part.byte(i)
+        if !fax.text.is_alnum(b) && !fax.text.has_byte("!#$&^_.+-", b) { return false }
+    }
+    !part.is_empty()
+}
+
+/// A MIME type that is safe in a header. A `message/*` or `multipart/*` type cannot have
+/// base64 (RFC 2046), so such a file goes as bytes.
+pub fn safe_type(mime_type: str) -> str {
+    let lower = fax.text.lower(mime_type.trim())
+    if fax.text.split_once(lower, "/") is .Some(pair) {
+        if token(pair.0) && token(pair.1) && pair.0 != "message" && pair.0 != "multipart" { return lower }
+    }
+    "application/octet-stream"
+}
+
+/// `; name="report.pdf"`. A name with other characters than printable ASCII, or a long name,
+/// gets the RFC 2231 form with UTF-8, in pieces of one line each:
+/// `; name*0*=UTF-8''%C3%9C...; name*1*=...`.
+priv fn parameter(key: str, value: str) -> str {
+    let plain = value.len() <= PARAMETER_LINE
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b < ' ' || b > '~' || b == '"' || b == '\\' { plain = false }
+    }
+    if plain { return "; $key=\"$value\"" }
+    // RFC 5987 `attr-char`: the other bytes are percent-encoded.
+    let pieces: Vec<str> = []
+    let piece: str = ""
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        let keep = fax.text.is_alnum(b) || fax.text.has_byte("!#$&+-.^_`|~", b)
+        let size: u64 = if keep { 1 } else { 3 }
+        if piece.len() + size > PIECE {
+            pieces.push(piece)
+            piece = ""
+        }
+        if keep { piece.push(value[i..i + 1]) } else { fax.text.push_percent(mut piece, b) }
+    }
+    if pieces.is_empty() { return ";\r\n $key*=UTF-8''$piece" }
+    pieces.push(piece)
+    let out: str = ""
+    for i in 0..pieces.len() {
+        let charset = if i == 0 { "UTF-8''" } else { "" }
+        out.push(";\r\n $key*$i*=$charset${pieces[i]}")
+    }
+    out
+}
+
+/// A Content-ID without characters that could end the header or the angle brackets.
+pub fn content_id(id: str) -> str {
+    let out: str = ""
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if b > ' ' && b <= '~' && !fax.text.has_byte("<>\"\\", b) { out.push(id[i..i + 1]) }
+    }
+    out
+}
+
+/// The `cid:` URL of an inline image for the HTML part. It refers to the Content-ID that
+/// `write_body` writes for `id`.
+pub fn cid_url(id: str) -> str {
+    let url: str = "cid:"
+    let clean = content_id(id)
+    for i in 0..clean.len() {
+        let b = clean.byte(i)
+        if fax.text.is_alnum(b) || fax.text.has_byte("-._~@!$*+=:/", b) { url.push(clean[i..i + 1]) } else { fax.text.push_percent(mut url, b) }
+    }
+    url
+}
+
+/// The MIME type of a file from the extension of its name.
+pub fn type_of(name: str) -> str {
+    match fax.attachments.extension(name) {
+        "pdf" => "application/pdf"
+        "png" => "image/png"
+        "jpg" | "jpeg" => "image/jpeg"
+        "gif" => "image/gif"
+        "webp" => "image/webp"
+        "heic" => "image/heic"
+        "tif" | "tiff" => "image/tiff"
+        "svg" => "image/svg+xml"
+        "txt" | "log" => "text/plain"
+        "md" => "text/markdown"
+        "csv" => "text/csv"
+        "html" | "htm" => "text/html"
+        "ics" => "text/calendar"
+        "vcf" => "text/vcard"
+        "json" => "application/json"
+        "xml" => "application/xml"
+        "rtf" => "application/rtf"
+        "zip" => "application/zip"
+        "gz" | "tgz" => "application/gzip"
+        "doc" => "application/msword"
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        "xls" => "application/vnd.ms-excel"
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        "ppt" => "application/vnd.ms-powerpoint"
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+        "odt" => "application/vnd.oasis.opendocument.text"
+        "ods" => "application/vnd.oasis.opendocument.spreadsheet"
+        "odp" => "application/vnd.oasis.opendocument.presentation"
+        "key" => "application/vnd.apple.keynote"
+        "numbers" => "application/vnd.apple.numbers"
+        "pages" => "application/vnd.apple.pages"
+        "mp3" => "audio/mpeg"
+        "m4a" => "audio/mp4"
+        "wav" => "audio/wav"
+        "mp4" => "video/mp4"
+        "mov" => "video/quicktime"
+        "webm" => "video/webm"
+        _ => "application/octet-stream"
+    }
+}

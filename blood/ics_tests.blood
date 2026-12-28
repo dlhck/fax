@@ -1,0 +1,296 @@
+namespace fax.ics
+
+const INVITE_LINES: [str; 28] = [
+    "BEGIN:VCALENDAR\r\n",
+    "PRODID:-//Example//Calendar//EN\r\n",
+    "VERSION:2.0\r\n",
+    "METHOD:REQUEST\r\n",
+    "BEGIN:VTIMEZONE\r\n",
+    "TZID:Europe/Berlin\r\n",
+    "BEGIN:STANDARD\r\n",
+    "TZOFFSETTO:+0100\r\n",
+    "END:STANDARD\r\n",
+    "END:VTIMEZONE\r\n",
+    "BEGIN:VEVENT\r\n",
+    "DTSTART;TZID=Europe/Berlin:20270312T090000\r\n",
+    "DTEND;TZID=Europe/Berlin:20270312T103000\r\n",
+    "UID:abc123@example.com\r\n",
+    "ORGANIZER;CN=Theo Brandt:mailto:theo.brandt@example.com\r\n",
+    "ATTENDEE;CUTYPE=INDIVIDUAL;ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=\r\n",
+    " TRUE;CN=Alex Morgan;X-NUM-GUESTS=0:mailto:alex.morgan@example.com\r\n",
+    "ATTENDEE;PARTSTAT=ACCEPTED;CN=\"Brandt, Theo\":mailto:theo.brandt@example.com\r\n",
+    "SUMMARY:Spring workshop\\, planning\r\n",
+    "LOCATION:Old library\\, room 2\r\n",
+    "DESCRIPTION:<script>alert(1)</script><a href=\"javascript:alert(1)\">Join</a>\r\n",
+    "URL:https://example.com/track\r\n",
+    "BEGIN:VALARM\r\n",
+    "ACTION:DISPLAY\r\n",
+    "SUMMARY:Alarm text\r\n",
+    "END:VALARM\r\n",
+    "END:VEVENT\r\n",
+    "END:VCALENDAR\r\n",
+]
+
+const EASTERN_LINES: [str; 15] = [
+    "BEGIN:VTIMEZONE\r\n",
+    "TZID:Eastern Standard Time\r\n",
+    "BEGIN:STANDARD\r\n",
+    "DTSTART:16010101T020000\r\n",
+    "TZOFFSETFROM:-0400\r\n",
+    "TZOFFSETTO:-0500\r\n",
+    "RRULE:FREQ=YEARLY;INTERVAL=1;BYDAY=1SU;BYMONTH=11\r\n",
+    "END:STANDARD\r\n",
+    "BEGIN:DAYLIGHT\r\n",
+    "DTSTART:16010101T020000\r\n",
+    "TZOFFSETFROM:-0500\r\n",
+    "TZOFFSETTO:-0400\r\n",
+    "RRULE:FREQ=YEARLY;INTERVAL=1;BYDAY=2SU;BYMONTH=3\r\n",
+    "END:DAYLIGHT\r\n",
+    "END:VTIMEZONE\r\n",
+]
+
+const CENTRAL_LINES: [str; 15] = [
+    "BEGIN:VTIMEZONE\r\n",
+    "TZID:W. Europe Standard Time\r\n",
+    "BEGIN:DAYLIGHT\r\n",
+    "DTSTART:19810329T020000\r\n",
+    "TZOFFSETFROM:+0100\r\n",
+    "TZOFFSETTO:+0200\r\n",
+    "RRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=-1SU\r\n",
+    "END:DAYLIGHT\r\n",
+    "BEGIN:STANDARD\r\n",
+    "DTSTART:19961027T030000\r\n",
+    "TZOFFSETFROM:+0200\r\n",
+    "TZOFFSETTO:+0100\r\n",
+    "RRULE:FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU\r\n",
+    "END:STANDARD\r\n",
+    "END:VTIMEZONE\r\n",
+]
+
+fn joined(lines: [str]) -> str {
+    let out: str = ""
+    for line in lines { out.push(line) }
+    out
+}
+
+fn invite_text() -> str { joined(INVITE_LINES) }
+/// The `VTIMEZONE` that Outlook and Zoom send for New York, with a Windows name and rules from the
+/// year 1601.
+fn eastern() -> str { joined(EASTERN_LINES) }
+/// Central Europe, with a negative `BYDAY` and the `VTIMEZONE` after the event.
+fn central() -> str { joined(CENTRAL_LINES) }
+
+fn read(content: str) -> Invite fails { Refused } { parse(content)? }
+
+fn with(method: str) -> str { invite_text().replace("METHOD:REQUEST", method) }
+
+/// The instant of a UTC time such as `20261210T133000`.
+fn at(value: str) -> i64 { if time_of(value) is .Some(t) { seconds(t) } else { 0 } }
+
+const SUMMARY: str = "SUMMARY:Spring workshop\\, planning"
+const START: str = "DTSTART;TZID=Europe/Berlin:20270312T090000"
+const END: str = "DTEND;TZID=Europe/Berlin:20270312T103000"
+
+test "a valid invite gives the fields of the card" {
+    let invite = read(invite_text())?
+    assert invite.method == .Request
+    assert invite.uid == "abc123@example.com"
+    assert invite.summary == "Spring workshop, planning"
+    assert invite.location == "Old library, room 2"
+    assert invite.start == .Some(.Local { wall: utc(at("20270312T090000")), zone: .Some("Europe/Berlin") })
+    assert invite.organizer == .Some(Person { name: "Theo Brandt", email: "theo.brandt@example.com", answer: .NeedsAction })
+    assert invite.attendees.len() == 2
+    assert !invite.instance
+    provide { std.sys.Clock.Fixed } {
+        assert time_text(invite.start, invite.end) == "Fri 12 Mar 2027, 09:00 – 10:30 (Europe/Berlin)"
+    }
+}
+
+test "folded lines are joined and quoted parameters keep their separators" {
+    let invite = read(invite_text())?
+    // The parameter `RSVP=TRUE` was folded into two lines.
+    assert invite.attendees[0] == Person { name: "Alex Morgan", email: "alex.morgan@example.com", answer: .NeedsAction }
+    assert invite.attendees[1] == Person { name: "Brandt, Theo", email: "theo.brandt@example.com", answer: .Accepted }
+    assert invite.attendees[0].label() == "Alex Morgan"
+    // A tab also folds, and LF without CR also ends a line.
+    let tab = invite_text().replace("\r\n", "\n").replace(SUMMARY, "SUMMARY:Spring\n\t workshop")
+    assert (read(tab)?).summary == "Spring workshop"
+}
+
+test "the summary of an alarm and the description are not read" {
+    let invite = read(invite_text())?
+    assert invite.summary != "Alarm text"
+    let all = "$invite"
+    for part in ["script", "javascript:", "https://example.com/track"] { assert fax.text.find(all, part, 0) is .None }
+}
+
+test "each method is read and a missing method is missing" {
+    assert (read(with("METHOD:CANCEL"))?).method == .Cancel
+    assert (read(with("METHOD:REPLY"))?).method == .Reply
+    assert (read(with("METHOD:PUBLISH"))?).method == .Other
+    assert (read(with("X-NOTHING:1"))?).method == .Missing
+    // A `METHOD` in the event is not the method of the calendar.
+    assert (read(with("X-NOTHING:1").replace("UID:abc", "METHOD:REQUEST\r\nUID:abc"))?).method == .Missing
+}
+
+test "a part above the size limit is refused" {
+    assert (try read("${invite_text()}${std.text.repeat("X", MAX_BYTES)}")) == .Err(.TooLarge)
+}
+
+test "a huge line is not read and the rest is" {
+    let invite = read(invite_text().replace(SUMMARY, "SUMMARY:${std.text.repeat("A", MAX_LINE)}"))?
+    assert invite.summary == ""
+    assert invite.uid == "abc123@example.com"
+    // A long line in folded pieces is not read either.
+    let piece = std.text.repeat("B", 70)
+    let folded = "SUMMARY:$piece${std.text.repeat("\r\n $piece", 199)}"
+    assert (read(invite_text().replace(SUMMARY, folded))?).summary == ""
+    // A text below the line limit is cut on the card.
+    let long = read(invite_text().replace(SUMMARY, "SUMMARY:${std.text.repeat("C", 1_000)}"))?
+    assert fax.text.char_count(long.summary) == MAX_TEXT
+}
+
+test "too many lines are refused" {
+    let content = invite_text().replace("URL:", "${std.text.repeat("X-A:1\r\n", MAX_LINES)}URL:")
+    assert (try read(content)) == .Err(.TooManyLines)
+}
+
+test "many attendees are counted above the limit" {
+    let many: str = ""
+    for n in 0..MAX_ATTENDEES + 25 { many.push("ATTENDEE;CN=Guest $n:mailto:guest$n@example.com\r\n") }
+    let invite = read(invite_text().replace(SUMMARY, "$many$SUMMARY"))?
+    assert invite.attendees.len() == MAX_ATTENDEES
+    assert invite.more == 27
+}
+
+test "missing fields give empty values and no event is refused" {
+    let bare = read("BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n")?
+    assert bare == Invite { method: .Request }
+    assert time_text_in(.None, .None, 0, 0) == ""
+    assert (try read("BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nEND:VCALENDAR\r\n")) == .Err(.NoEvent)
+    // A `VEVENT` outside the calendar is not read.
+    assert (try read("BEGIN:VEVENT\r\nUID:x\r\nEND:VEVENT\r\n")) == .Err(.NoEvent)
+    assert (try read("")) == .Err(.NoEvent)
+    let odd: [u8; 4] = [0xff, 0xfe, 0x00, 0x01]
+    assert (try parse(odd)) == .Err(.NoEvent)
+}
+
+test "hostile values stay text and bad addresses are dropped" {
+    let invite = read(invite_text()
+        .replace(SUMMARY, "SUMMARY:<img src=x onerror=alert(1)>\u{202e}gnp.exe\u{7}")
+        .replace("CN=Theo Brandt:mailto:theo.brandt@example.com", "CN=Theo Brandt:javascript:alert(1)")
+        .replace("LOCATION:Old library\\, room 2", "LOCATION:https://evil.example.com/meet"))?
+    // The text stays as it is, as text. The card never renders HTML.
+    assert invite.summary == "<img src=x onerror=alert(1)>gnp.exe"
+    assert invite.organizer is .Some(organizer) && organizer.email == ""
+    // A URL is text on the card. Fax does not make it a link.
+    assert invite.location == "https://evil.example.com/meet"
+    let bad = read(invite_text().replace("mailto:alex.morgan@example.com", "mailto:a@b@c\"<x>"))?
+    assert bad.attendees[0].email == ""
+}
+
+test "bad dates are missing and each date form is read" {
+    assert (read(invite_text().replace(START, "DTSTART:20271345T990000"))?).start == .None
+    assert (read(invite_text().replace(START, "DTSTART;VALUE=DATE:20270230"))?).start == .None
+    let zulu = read(invite_text().replace(START, "DTSTART:20270312T080000Z"))?
+    assert zulu.start == .Some(.Utc(at("20270312T080000")))
+    // A time in UTC shows in the local zone.
+    assert time_text_in(zulu.start, .None, 7200, 0) == "Fri 12 Mar 2027, 10:00"
+    let floating = read(invite_text().replace("DTSTART;TZID=Europe/Berlin:", "DTSTART:"))?
+    assert floating.start is .Some(.Local { zone: .None, .. })
+    let days = invite_text().replace(START, "DTSTART;VALUE=DATE:20270312").replace(END, "DTEND;VALUE=DATE:20270314")
+    let two = read(days)?
+    assert time_text_in(two.start, two.end, 0, 0) == "Fri 12 Mar 2027 – Sat 13 Mar 2027"
+    let one = read(days.replace("20270314", "20270313"))?
+    assert time_text_in(one.start, one.end, 0, 0) == "Fri 12 Mar 2027"
+}
+
+test "a time in the first or the last year does not stop Fax" {
+    for value in ["00000101T000000Z", "99991231T235960Z"] {
+        let invite = read(invite_text().replace(START, "DTSTART:$value").replace(END, "DTEND:$value"))?
+        provide { std.sys.Clock.Fixed } { assert !time_text(invite.start, invite.end).is_empty() }
+        assert !time_text_in(invite.start, invite.end, 50_400, -43_200).is_empty()
+    }
+    let zoned_text = invite_text().replace("BEGIN:VTIMEZONE\r\nTZID:Europe/Berlin\r\nBEGIN:STANDARD\r\nTZOFFSETTO:+0100\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\n",
+        eastern()).replace("Europe/Berlin", "Eastern Standard Time").replace("20270312T090000", "00000101T000000")
+    assert (read(zoned_text)?).start is .Some(.Zoned { .. })
+}
+
+test "a changed instance of a repeating event is marked" {
+    assert (read(invite_text().replace("UID:abc", "RECURRENCE-ID;TZID=Europe/Berlin:20270312T090000\r\nUID:abc"))?).instance
+}
+
+test "the answers map to the calendar API" {
+    let answers: [Answer; 4] = [.NeedsAction, .Accepted, .Tentative, .Declined]
+    for a in answers { assert answer_of(a.api()) == a }
+    assert answer_of("delegated") == .NeedsAction
+}
+
+/// An invite at `start` and `end` in `zone`, with the `VTIMEZONE` blocks `before` and `after` the
+/// event.
+fn zoned(before: str, after: str, zone: str, start: str, end: str) -> Invite fails { Refused } {
+    read("BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\n${before}BEGIN:VEVENT\r\nUID:z@example.com\r\nDTSTART;TZID=\"$zone\":$start\r\nDTEND;TZID=$zone:$end\r\nEND:VEVENT\r\n${after}END:VCALENDAR\r\n")?
+}
+
+/// The instant of a start with a known offset, or 0.
+fn instant(invite: Invite) -> i64 { if invite.start is .Some(.Zoned { at: a, .. }) { a } else { 0 } }
+
+const EST: str = "Eastern Standard Time"
+
+test "a Windows zone with standard and daylight time gives the instant" {
+    for (start, want) in [
+        // Standard time, -05:00.
+        ("20261210T083000", "20261210T133000"),
+        ("20270115T083000", "20270115T133000"),
+        // Daylight time, -04:00.
+        ("20270715T083000", "20270715T123000"),
+        // Both sides of the change on Sunday 14 March 2027 (the second Sunday).
+        ("20270313T100000", "20270313T150000"),
+        ("20270315T100000", "20270315T140000"),
+        // Both sides of the change on Sunday 7 November 2027 (the first Sunday).
+        ("20271106T100000", "20271106T140000"),
+        ("20271108T100000", "20271108T150000"),
+    ] { std.test.assert_eq(start, instant(zoned(eastern(), "", EST, start, start)?), at(want)) }
+}
+
+test "a negative BYDAY counts from the end of the month" {
+    // The last Sunday of March 2027 is the 28th, of October 2027 the 31st.
+    for (start, want) in [
+        ("20270327T120000", "20270327T110000"),
+        ("20270329T120000", "20270329T100000"),
+        ("20271030T120000", "20271030T100000"),
+        ("20271101T120000", "20271101T110000"),
+        ("20270115T120000", "20270115T110000"),
+    ] { std.test.assert_eq(start, instant(zoned("", central(), "W. Europe Standard Time", start, start)?), at(want)) }
+}
+
+test "the card shows the local time first and the time of the event zone after" {
+    let invite = zoned(eastern(), "", EST, "20261210T083000", "20261210T090000")?
+    assert time_text_in(invite.start, invite.end, 3600, 3600) == "Thu 10 Dec 2026, 14:30 – 15:00 (08:30 – 09:00 Eastern Standard Time)"
+    // Another day in the local zone: the time of the event zone has its day.
+    assert time_text_in(invite.start, invite.end, 46_800, 46_800)
+        == "Fri 11 Dec 2026, 02:30 – 03:00 (Thu 10 Dec 2026, 08:30 – 09:00 Eastern Standard Time)"
+    // The same time in the local zone: no second time.
+    assert time_text_in(invite.start, invite.end, -18_000, -18_000) == "Thu 10 Dec 2026, 08:30 – 09:00"
+}
+
+test "a zone without rules, a floating time and a day stay as they are" {
+    let from = "20261210T083000"
+    let to = "20261210T090000"
+    // No `VTIMEZONE`: the text of the zone.
+    let bare = zoned("", "", EST, from, to)?
+    assert bare.start == .Some(.Local { wall: utc(at(from)), zone: .Some(EST) })
+    assert time_text_in(bare.start, bare.end, 0, 0) == "Thu 10 Dec 2026, 08:30 – 09:00 (Eastern Standard Time)"
+    // A rule that Fax does not read, and a block without `DTSTART`.
+    let odd = eastern().replace("BYDAY=2SU;BYMONTH=3", "BYMONTHDAY=8,9,10,11,12,13,14;BYDAY=SU;BYMONTH=3")
+    assert (zoned(odd, "", EST, from, to)?).start is .Some(.Local { .. })
+    assert (read(invite_text())?).start is .Some(.Local { .. })
+    // Another `TZID` than the one of the `VTIMEZONE`.
+    assert (zoned(eastern(), "", "Pacific Standard Time", from, to)?).start is .Some(.Local { .. })
+    // A floating time and a day do not change.
+    let floating = read(invite_text().replace("DTSTART;TZID=Europe/Berlin:", "DTSTART:").replace("DTEND;TZID=Europe/Berlin:", "DTEND:"))?
+    assert time_text_in(floating.start, floating.end, 0, 0) == "Fri 12 Mar 2027, 09:00 – 10:30"
+    let day_event = read("BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\n${eastern()}BEGIN:VEVENT\r\nUID:d@example.com\r\nDTSTART;VALUE=DATE:20261210\r\nDTEND;VALUE=DATE:20261211\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n")?
+    assert day_event.start is .Some(.Date(_))
+    assert time_text_in(day_event.start, day_event.end, 0, 0) == "Thu 10 Dec 2026"
+}

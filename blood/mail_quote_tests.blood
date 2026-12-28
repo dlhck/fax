@@ -1,0 +1,94 @@
+/// The tests of `mail_quote`, from `src/mail_quote.rs`.
+namespace fax.mail_quote
+
+priv fn hidden(html: str) -> Option<str> {
+    match html_start(html, "Re: Plan") { .Some(at) => .Some(html[at..].clone()), .None => .None }
+}
+
+priv fn starts(html: str, with: str) -> bool { (hidden(html) ?? "").starts_with(with) }
+
+test "finds the gmail quote" {
+    let html = "<div dir=\"ltr\">Yes, Friday works.</div><br><div class=\"gmail_quote gmail_quote_container\"><div dir=\"ltr\" class=\"gmail_attr\">On Mon, 1 Dec 2026 at 09:00, Ann Lee &lt;ann@example.com&gt; wrote:<br></div><blockquote class=\"gmail_quote\" style=\"margin:0px 0px 0px 0.8ex\">Can we meet?</blockquote></div>\n"
+    assert hidden(html) == .Some(html[html.find("<br><div class=\"gmail_quote")?..].clone())
+}
+
+test "finds a gmail blockquote with its attribution before it" {
+    let html = "<p>Yes.</p><p>On Mon, <a href=\"mailto:ann@example.com\">Ann</a> wrote:</p><blockquote class=\"gmail_quote\">Can we meet?</blockquote>"
+    assert hidden(html) == .Some("<p>On Mon, <a href=\"mailto:ann@example.com\">Ann</a> wrote:</p><blockquote class=\"gmail_quote\">Can we meet?</blockquote>")
+}
+
+test "finds the apple mail quote" {
+    let html = "<html><body><div>Sounds good.</div><div><br><blockquote type=\"cite\"><div>On 1 Dec 2026, at 09:00, Ann Lee &lt;ann@example.com&gt; wrote:</div><br><div>Can we meet?</div></blockquote></div></body></html>"
+    assert starts(html, "<div><br><blockquote type=\"cite\">")
+    // The older form: the attribution before the blockquote.
+    let html = "<div>Sounds good.</div><div><br></div><div>On 1 Dec 2026, Ann Lee wrote:</div><br><blockquote type=cite><div>Can we meet?</div></blockquote>"
+    assert starts(html, "<div>On 1 Dec 2026, Ann Lee wrote:</div>")
+}
+
+test "finds the outlook quotes" {
+    let html = "<div>Fine for me.</div><div id=\"appendonsend\"></div><hr style=\"display:inline-block;width:98%\"><div id=\"divRplyFwdMsg\"><b>From:</b> Ann<br><b>Sent:</b> Monday</div><div>Can we meet?</div>"
+    assert starts(html, "<div id=\"appendonsend\">")
+    let html = "<div>Fine.</div><hr><div id=\"divRplyFwdMsg\"><b>From:</b> Ann</div><div>Can we meet?</div>"
+    assert starts(html, "<hr><div id=\"divRplyFwdMsg\">")
+    let html = "<p class=MsoNormal>Fine.</p><div style='border:none;border-top:solid #E1E1E1 1.0pt;padding:3.0pt 0cm 0cm 0cm'><p class=MsoNormal><b>From:</b> Ann Lee<br><b>Sent:</b> Monday<br><b>Subject:</b> Plan</p></div><p>Can we meet?</p>"
+    assert starts(html, "<div style='border:none;border-top")
+    // A top border without the header lines is design, not a quote.
+    assert hidden("<p>Hi</p><div style=\"border:none;border-top:1px solid\">Footer</div>") == .None
+}
+
+test "finds the yahoo and thunderbird quotes" {
+    let html = "<div>Yes.</div><div class=\"yahoo_quoted\"><div>On Monday, Ann wrote:</div><div>Can we meet?</div></div>"
+    assert starts(html, "<div class=\"yahoo_quoted\">")
+    let html = "<p>Yes.</p><div class=\"moz-cite-prefix\">On 01.12.26 09:00, Ann wrote:<br></div><blockquote type=\"cite\" cite=\"mid:x@example.com\">Can we meet?</blockquote><br>"
+    assert starts(html, "<div class=\"moz-cite-prefix\">")
+}
+
+test "keeps an inline answer" {
+    let html = "<div>On Monday, Ann wrote:</div><blockquote type=\"cite\">Can we meet?</blockquote><div>Yes, at ten.</div><blockquote type=\"cite\">Who comes?</blockquote>"
+    assert hidden(html) == .None
+    // Text after the quote.
+    let html = "<div>Yes.</div><div class=\"gmail_quote\">On Mon, Ann wrote:<blockquote>Hi</blockquote></div><p>PS: more</p>"
+    assert hidden(html) == .None
+    let text = "On Monday, Ann wrote:\n> Can we meet?\n\nYes, at ten.\n\n> Who comes?\n"
+    assert text_start(text, "Re: Plan") == .None
+}
+
+test "keeps a forward" {
+    let html = "<div>See below.</div><div class=\"gmail_quote\"><div class=\"gmail_attr\">---------- Forwarded message ---------<br>From: Ann</div><div>The plan</div></div>"
+    assert hidden(html) == .None
+    let quoted = "<div>See below.</div><div class=\"gmail_quote\">On Mon, Ann wrote:<blockquote>The plan</blockquote></div>"
+    assert html_start(quoted, "Re: Plan").is_some()
+    assert html_start(quoted, "Fwd: Plan") == .None
+    assert html_start(quoted, "FW: Plan") == .None
+    let text = "See below.\n\nBegin forwarded message:\n\nOn Mon, Ann wrote:\n> The plan\n"
+    assert text_start(text, "Plan") == .None
+}
+
+test "shows a body that is only a quote" {
+    let html = "<div><br></div><div class=\"gmail_quote\">On Mon, Ann wrote:<blockquote>Hi</blockquote></div>"
+    assert hidden(html) == .None
+    assert text_start("On Mon, Ann wrote:\n> Hi\n", "") == .None
+}
+
+test "finds the plain text quote" {
+    let text = "Yes, Friday works.\n\nAlex\n\nOn Mon, 1 Dec 2026 at 09:00, Ann Lee <ann@example.com>\nwrote:\n\n> Can we meet?\n>\n> Ann\n\n"
+    let start = text_start(text, "Re: Plan") ?? 0
+    assert text[start..].starts_with("On Mon, 1 Dec")
+    assert text[..start].trim_end() == "Yes, Friday works.\n\nAlex"
+    // Quoted lines without an attribution stay.
+    assert text_start("Good catch.\n\nMaya\n\n> Section 7 says 60 days.", "") == .None
+}
+
+test "markers in comments and styles are not markup" {
+    assert hidden("<p>Hi</p><!-- <div class=\"gmail_quote\">x</div> -->") == .None
+    assert hidden("<style>.a{}</style><p>Hi</p><textarea><div class=\"gmail_quote\">x</div></textarea>") == .None
+    assert hidden("<p>Hi</p><plaintext><div class=\"gmail_quote\">x</div>") == .None
+    // A quoted `>` in an attribute does not end the tag.
+    let html = "<p title=\"a > b\">Hi</p><div class='gmail_quote'>On Mon, Ann wrote:<blockquote>x</blockquote></div>"
+    assert starts(html, "<div class='gmail_quote'>")
+}
+
+test "keeps the styles of the mail" {
+    let html = "<style>p{color:red}</style><p>Hi</p><STYLE type=\"text/css\">.q{}</STYLE ><div>x</div>"
+    assert styles(html) == "<style>p{color:red}</style><STYLE type=\"text/css\">.q{}</STYLE >"
+}

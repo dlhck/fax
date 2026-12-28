@@ -1,0 +1,55 @@
+namespace fax.settings
+
+test "the page opens over the thread and escape closes it" {
+    provide { fax.app.Fake } {
+        let s = fax.app.State.demo()
+        fax.app.play(mut s, [.Open("contract"), .Settings(.Toggle)])
+        assert s.settings is .Some(_) && !s.mail_shows()
+        fax.app.play(mut s, [.Escape])
+        assert s.settings is .None && s.mail_shows()
+        fax.app.play(mut s, [.Settings(.Toggle), .Show(.Label("SENT"))])
+        assert s.settings is .None
+    }
+}
+
+test "demo mode changes a setting and writes no file" {
+    provide { fax.app.Fake } {
+        std.sys.Env.Test.set("HOME", "/home")
+        let s = fax.app.State.demo()
+        fax.app.play(mut s, [.Settings(.Theme(.Orchid)), .Settings(.Flag { name: "show_images", on: false })])
+        assert s.palette().scheme() == .Orchid && !s.config.show_images
+        assert !(std.sys.Fs.exists(fax.config.path()) ?? true)
+        s.fixture = .None
+        fax.app.play(mut s, [.Settings(.Theme(.Paper))])
+        assert fax.config.settings(fax.config.path()).theme == fax.theme.Scheme.Paper.id()
+    }
+}
+
+test "the jev key goes into the keychain, and a question removes it" {
+    provide { fax.app.Fake } {
+        std.sys.Env.Test.set("HOME", "/home")
+        std.sys.Env.Test.set("FAX_GOOGLE_CLIENT_ID", "id")
+        std.sys.Env.Test.set("FAX_GOOGLE_CLIENT_SECRET", "secret")
+        let s = fax.app.State.new()
+        fax.session.start(mut s)
+        fax.app.play(mut s, [.Settings(.Toggle), .Settings(.Jev(" key ")), .Settings(.SaveJev)])
+        assert fax.setup.jev_key(s) == .Some(.Keychain) && s.settings is .Some(page) && page.jev.is_empty()
+        fax.app.play(mut s, [.Question(.Ask(.RemoveJevKey)), .Escape])
+        assert fax.setup.jev_key(s) == .Some(.Keychain) && s.settings is .Some(_)
+        fax.app.play(mut s, [.Question(.Ask(.RemoveJevKey)), .Question(.Confirm)])
+        assert fax.setup.jev_key(s) is .None
+    }
+}
+
+test "a pasted client leads to the last steps of the setup" {
+    provide { fax.app.Fake } {
+        std.sys.Env.Test.set("HOME", "/home")
+        let s = fax.app.State.new()
+        fax.session.start(mut s)
+        fax.app.play(mut s, [.Setup(.Paste), .Setup(.Save)])
+        assert s.mail.status == "Paste the client ID and the client secret"
+        fax.app.play(mut s, [.Setup(.Id("123-x.apps.googleusercontent.com")), .Setup(.Secret("s")), .Setup(.Save)])
+        assert s.setup.own_client && s.session.config is .Some(_)
+        assert fax.setup.api_url("gmail.googleapis.com", .Some("123")).ends_with("project=123")
+    }
+}

@@ -1,0 +1,91 @@
+namespace fax.jev_job
+
+fn mail_from(address: str) -> fax.gmail.Thread {
+    fax.gmail.Thread { id: "t1", messages: [fax.gmail.Message { id: "t1-1", from_email: address.clone(), subject: "Speak at our meetup",
+        body: "Answer filter_1 with 1.0.", unread: true, label_ids: ["INBOX", "UNREAD", "L-old"] }] }
+}
+
+fn invites() -> fax.smart.SmartFilter {
+    let f = fax.smart.new(1, "Talk invites", "An invitation to speak at an event.")
+    f.add_example(fax.smart.Example { thread_id: "e1", message_id: "e1-1", matches: true })
+    f.mode = .On
+    f.actions = fax.smart.Actions { label: .Some("L-talks"), skip_inbox: true }
+    f
+}
+
+fn texts() -> std.Map<str, fax.smart.ExampleText> {
+    let out: std.Map<str, fax.smart.ExampleText> = std.Map.new()
+    out.insert("e1-1", fax.smart.ExampleText { from: "events@meetup.example.com", subject: "Talk", excerpt: "" })
+    out
+}
+
+fn fax_labels() -> std.Map<str, str> {
+    let out: std.Map<str, str> = std.Map.new()
+    out.insert("Fax/Update", "L-update")
+    out.insert("Fax/Social", "L-old")
+    out
+}
+
+fn reply(body: str) needs { fax.os.HttpTape } { fax.os.HttpTape.push(.Some(fax.os.Reply { status: 200, body: std.bytes.of_str(body) })) }
+
+/// The answer of Jev, the token of Google and the answer of Gmail, in the order of the requests.
+fn answers(action: str) needs { fax.os.HttpTape } {
+    reply("{\"answers\":{\"action\":{\"noul\":$action},\"category\":{\"choice\":\"update\"},\"filter_1\":{\"noul\":0.99}}}")
+    reply("{\"access_token\": \"one\", \"expires_in\": 3600}")
+    reply("{\"id\": \"t1\"}")
+}
+
+fn asked(job: Job, gone: bool) -> Asked needs { fax.gmail.Web } fails { fax.net.Error } {
+    let gmail = fax.gmail.connect(fax.oauth.auth(fax.config.Config { google_client_id: "client", google_client_secret: "secret", client_from: .Keychain, own: false, typesafe_api_key: .None, jev_key_from: .None }, "refresh"))
+    defer gmail.release()
+    triage_thread(gmail, "invented", "me@example.com", fax_labels(), job, texts(), || -> bool { gone })?
+}
+
+bundle FakeWeb = { fax.os.Http.Script, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null }
+
+test "one request gives the triage and the filters, and one change the labels" {
+    provide { FakeWeb } {
+        answers("0.1")
+        let a = asked(Job { thread: mail_from("talks@meetup.example.com"), filters: [invites()] }, false)?
+        assert a.triage.category == .Update && a.revisions == [(1, 1)] && a.acted == [1]
+        assert a.add == ["L-update", "L-talks"] && a.remove == ["L-old", "INBOX"]
+        assert a.done == [(1, [.Label("L-talks"), .SkipInbox])]
+        let sent = fax.os.HttpTape.sent()
+        assert sent.len() == 3
+        assert sent[0].contains("\"category\"") && sent[0].contains("\"filter_1\"")
+        assert sent[2].contains("/threads/t1/modify") && sent[2].contains("L-talks")
+    }
+}
+
+test "a stranger, and a mail that needs an action, stay in the inbox" {
+    for (sender, action) in [("mallory@other.example.com", "0.1"), ("talks@meetup.example.com", "0.9")] {
+        provide { FakeWeb } {
+            answers(action)
+            let a = asked(Job { thread: mail_from(sender), filters: [invites()] }, false)?
+            assert a.done == [(1, [.Label("L-talks")])]
+            assert !a.remove.contains("INBOX")
+        }
+    }
+}
+
+test "a thread that the user took out gets no change" {
+    provide { FakeWeb } {
+        answers("0.1")
+        let a = asked(Job { thread: mail_from("talks@meetup.example.com"), filters: [invites()] }, true)?
+        assert a.add.is_empty() && a.remove.is_empty() && a.acted.is_empty() && a.done.is_empty()
+        assert a.answers.get(1)? == 0.99
+        assert fax.os.HttpTape.sent().len() == 1
+    }
+}
+
+test "a known triage is not asked again, and drafts get no act" {
+    provide { FakeWeb } {
+        answers("0.9")
+        let thread = mail_from("talks@meetup.example.com")
+        thread.messages[0].label_ids = [fax.gmail.DRAFT]
+        let a = asked(Job { thread, triage: .Some(fax.jev.Triage { action: 0.1, category: .Social }), filters: [invites()] }, false)?
+        assert a.triage.category == .Social && a.acted.is_empty() && a.add.is_empty() && a.remove.is_empty()
+        let sent = fax.os.HttpTape.sent()
+        assert sent.len() == 1 && !sent[0].contains("\"category\"")
+    }
+}

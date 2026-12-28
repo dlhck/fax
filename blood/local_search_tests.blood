@@ -1,0 +1,272 @@
+namespace fax.local_search
+
+const MAYA: (str, str) = ("Maya Okafor", "maya.okafor@example.com")
+const ANDRES: (str, str) = ("Andrés Molina", "andres.molina@example.com")
+const THEO: (str, str) = ("Theo Brandt", "theo.brandt@example.com")
+
+fn message(from: (str, str), subject: str, snippet: str, labels: Vec<str>, date: i64) -> fax.gmail.Message {
+    fax.gmail.Message {
+        id: "$subject-$date", from_name: from.0.clone(), from_email: from.1.clone(), to: "Alex Morgan <alex.morgan@example.com>"
+        subject: subject.clone(), date, snippet: snippet.clone(), label_ids: labels.clone()
+    }
+}
+
+fn single(id: str, m: fax.gmail.Message) -> fax.gmail.Thread { fax.gmail.Thread { id: id.clone(), messages: [m.clone()] } }
+
+fn mails() -> Vec<fax.gmail.Thread> {
+    let unread = message(MAYA, "Contract review", "Section 7 has the new payment terms", ["INBOX", "L1"], 30)
+    unread.unread = true
+    unread.has_attachment = true
+    [
+        single("contract", unread)
+        single("launch", message(ANDRES, "Three questions about the shop launch", "Can Maya check the copy?", ["INBOX"], 20))
+        single("maya-subject", message(THEO, "Notes for Maya", "The notes are ready", ["INBOX", "STARRED"], 10))
+        single("junk", message(MAYA, "Maya wins a prize", "Click here", ["SPAM"], 40))
+        single("old", message(THEO, "Budget", "Maya asked about the budget", ["SENT"], 5))
+    ]
+}
+
+fn names() -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    out.put("L1", "Clients/Acme Corp")
+    out
+}
+
+fn ids(hits: Vec<Hit>) -> Vec<str> {
+    let out: Vec<str> = []
+    for hit in hits { out.push(hit.id.clone()) }
+    out
+}
+
+fn found(text: str) -> Vec<str> needs { std.sys.Clock } { ids(Index.new(mails(), names()).search(Query.parse(text))) }
+
+/// A clock in UTC.
+bundle Utc = { std.sys.Clock.Test }
+
+test "folds case and diacritics" {
+    assert fold("Andrés Øster STRAßE Łódź") == "andres oster strasse lodz"
+    // A decomposed `é`: the letter and a combining mark.
+    assert fold("Ande\u{301}s") == "andes"
+    assert fold("ÀÇĐĘĞĦĴĶŇŘȘȚŮŴŸŽÆŒÞ \u{416}") == "acdeghjknrstuwyzaeoeth \u{436}"
+    assert fold("\u{130}stanbul") == "istanbul"
+    assert words("maya.okafor@example.com, Re: Q4!") == ["maya", "okafor", "example", "com", "re", "q4"]
+    assert words("\u{416}\u{416}, \u{4e2d}") == ["\u{436}\u{436}", "\u{4e2d}"]
+}
+
+test "each word must start a word" {
+    provide { Utc } {
+        assert found("andres") == ["launch"]
+        assert found("ANDRÉS shop") == ["launch"]
+        assert found("paym") == ["contract"]
+        // Inside a word is no match.
+        assert found("ayment").is_empty()
+        // Each word must match.
+        assert found("maya zebra").is_empty()
+    }
+}
+
+test "ranks sender then subject then text then date" {
+    // Sender: contract. Subject: maya-subject. Text: launch and old, newest first. Spam is left
+    // out.
+    provide { Utc } { assert found("maya") == ["contract", "maya-subject", "launch", "old"] }
+}
+
+test "operators filter the local threads" {
+    provide { Utc } {
+        assert found("from:maya") == ["contract"]
+        assert found("from:theo maya") == ["maya-subject", "old"]
+        assert found("to:alex.morgan@example.com notes") == ["maya-subject"]
+        assert found("subject:notes") == ["maya-subject"]
+        assert found("is:unread") == ["contract"]
+        assert found("is:starred") == ["maya-subject"]
+        assert found("has:attachment") == ["contract"]
+        assert found("label:clients-acme-corp") == ["contract"]
+        assert found("label:Clients/Acme-Corp maya") == ["contract"]
+        assert found("in:sent") == ["old"]
+        assert found("in:inbox budget").is_empty()
+        // Spam counts when the query names it.
+        assert found("in:spam") == ["junk"]
+        assert found("in:anywhere prize") == ["junk"]
+        assert found("prize").is_empty()
+        // An operator without a value is still being typed.
+        assert found("andres from:") == ["launch"]
+    }
+}
+
+test "other operators are for gmail only" {
+    provide { Utc } {
+        for text in ["maya before:yesterday", "newer_than:2d", "-maya", "\"payment terms\"", "from:(maya)", "maya OR theo", "from:me",
+            "in:chats", "is:important", "has:drive"] {
+            assert Query.parse(text).gmail_only
+            assert found(text).is_empty()
+        }
+        assert !Query.parse("10:30 maya").gmail_only
+        assert Query.parse("  ").is_empty()
+        assert Query.parse("in:anywhere").is_empty()
+    }
+}
+
+fn day(date: str) -> i64 needs { std.sys.Clock } { day_start(date) ?? -1 }
+
+test "after and before compare the dates of the messages" {
+    provide { Utc } {
+        let threads = mails()
+        // The contract has an old and a new message. The launch starts at midnight.
+        let old = threads[0].messages[0].clone()
+        old.date = day("2026/01/05")
+        threads[0].messages[0].date = day("2026/03/10") + 3_600_000
+        threads[0].messages.insert(0, old)?
+        threads[1].messages[0].date = day("2026-02-01")
+        let index = Index.new(threads, Map.new())
+        assert ids(index.search(Query.parse("after:2026/02/01"))) == ["contract", "launch"]
+        assert ids(index.search(Query.parse("before:2026/02/01"))) == ["contract", "maya-subject", "old"]
+        assert ids(index.search(Query.parse("after:2026/02/01 before:2026/03/01"))) == ["launch"]
+        assert index.search(Query.parse("after:2026/01/06 before:2026/01/31")).is_empty()
+        assert Query.parse("after:2026/02/01").tokens == [("after", "2026/02/01")]
+    }
+}
+
+/// A zone like Berlin around 2026-03-29: one hour ahead of UTC, and two hours from 01:00 UTC on.
+/// On 2026-06-10 it has no midnight: the clock goes from 00:00 to 01:00.
+layer Zone: std.sys.Clock {
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn sleep(_d: std.time.Duration) {}
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } {
+        let s = t.ns / 1_000_000_000
+        if s < 1_774_746_000 { 3600 } else if s < 1_781_042_400 { 7200 } else { 10_800 }
+    }
+}
+
+test "a day starts at midnight of its own zone offset" {
+    provide { Utc } {
+        assert day_start("1970/01/02") == .Some(86_400_000)
+        assert day_start("2026-1-5") == day_start("2026/01/05")
+        for bad in ["2026/02/30", "2026/13/01", "2026/00/01", "2026/01", "2026/01/01/01", "x/01/01", "20260/01/01", "2026-01/01"] {
+            assert day_start(bad) is .None
+        }
+    }
+    provide { Zone } {
+        // The day of the change starts with the old offset, and the day after with the new one.
+        assert day_start("2026/03/29") == .Some((1_774_742_400 - 3600) * 1000)
+        assert day_start("2026/03/30") == .Some((1_774_828_800 - 7200) * 1000)
+        assert day_start("2026/06/10") is .None
+    }
+}
+
+test "tokens are the operators that apply" {
+    provide { Utc } {
+        assert Query.parse("From:Maya has:attachment halden label:clients").tokens == [("from", "Maya"), ("has", "attachment"), ("label", "clients")]
+        // An unknown or invalid operator is no token, and an empty value is none yet.
+        for text in ["is:important", "before:soon", "from:", "10:30"] { assert Query.parse(text).tokens.is_empty() }
+    }
+}
+
+fn inserts(value: str) -> Vec<str> {
+    let labels = names()
+    labels.put("L2", "Travel")
+    let out: Vec<str> = []
+    for c in complete(value, Index.new(mails(), labels)) { out.push(c.insert.clone()) }
+    out
+}
+
+test "completes operators and their values" {
+    // An empty field shows each operator.
+    assert inserts("").len() == OPERATORS.len
+    assert inserts("maya fr") == ["from:"]
+    assert inserts("IS") == ["is:unread", "is:starred"]
+    assert inserts("ha") == ["has:attachment"]
+    // One letter, a word after a space and a complete operator give no completion.
+    for value in ["f", "fr ", "has:attachment", "frog", "before:2"] { assert inserts(value).is_empty() }
+    // Values from local data: senders once each, labels, places.
+    assert inserts("from:may") == ["from:maya.okafor@example.com "]
+    assert inserts("to:okafor") == ["to:maya.okafor@example.com "]
+    assert inserts("from:").len() == 3
+    assert inserts("label:cl") == ["label:clients-acme-corp "]
+    assert inserts("in:s") == ["in:sent ", "in:starred ", "in:spam "]
+    assert inserts("is:u") == ["is:unread "]
+}
+
+test "a completion replaces the last word" {
+    assert apply("halden fr", "from:") == "halden from:"
+    assert apply("", "is:unread") == "is:unread"
+    assert apply("from:may", "from:maya.okafor@example.com ") == "from:maya.okafor@example.com "
+}
+
+test "marks the words that the query starts" {
+    let text = "Máya Okafor: payment, Mayan repays"
+    let marked: Vec<str> = []
+    for m in marks(text, ["maya", "pay"]) { marked.push(text[m.start..m.end].clone()) }
+    assert marked == ["Máya", "payment", "Mayan"]
+    assert marks(text, []).is_empty()
+}
+
+fn hit(id: str, tier: u8, date: i64) -> Hit { Hit { id: id.clone(), tier, date } }
+
+test "a merge adds new rows after the local rows and moves none" {
+    let rows = [hit("a", 0, 5), hit("b", 2, 9)].to_vec()
+    merge(mut rows, [hit("c", GMAIL, 1), hit("b", GMAIL, 9), hit("d", GMAIL, 7), hit("d", GMAIL, 7)])
+    // No duplicate. The new rows are newest first, after the local rows. The row under the cursor
+    // is the same thread.
+    assert ids(rows) == ["a", "b", "d", "c"]
+    assert rows[1].tier == 2
+}
+
+test "the excerpt shows the line with the match" {
+    provide { Utc } {
+        let t = mails()[0].clone()
+        t.messages[0].body = "Hi Alex,\n\nThe draft for Halden is in the folder.\nThanks"
+        assert excerpt(t, Query.parse("halden")) == "The draft for Halden is in the folder."
+        assert excerpt(t, Query.parse("paym")) == "Section 7 has the new payment terms"
+        assert excerpt(t, Query.parse("from:maya")) == "Section 7 has the new payment terms"
+    }
+}
+
+/// The speed target: a key press gives the new local list in less than 16 ms with 5,000 threads
+/// in memory, each with a body. A test cannot check a wall-clock limit on a loaded machine, so it
+/// compares the key press with a scan of all bodies in the same run: the load slows both. A search
+/// that scans the bodies at each key press fails it.
+test "a key press searches 5000 threads much faster than a scan of the bodies" {
+    provide { std.sys.Clock.Live } {
+        let vocabulary: Vec<str> = [
+            "budget", "contract", "review", "meeting", "launch", "design", "invoice", "travel", "report", "draft", "plan", "team"
+            "client", "project", "update", "notes", "agenda", "schedule", "offer", "payment", "folder", "summary", "question", "deadline"
+        ]
+        let threads: Vec<fax.gmail.Thread> = []
+        for n in 0..5_000 {
+            let body: str = ""
+            for k in 0..120 {
+                if k > 0 { body.push(" ") }
+                body.push(vocabulary[(n * 7 + k * 13) % vocabulary.len()])
+            }
+            let subject = "${vocabulary[(n * 7 + 13) % vocabulary.len()]} ${vocabulary[(n * 7 + 26) % vocabulary.len()]} $n"
+            let m = message(("Person $n", "person$n@example.com"), subject, body[0..80].clone(), ["INBOX"], n.to_i64())
+            m.body = body.clone()
+            threads.push(single("t$n", m))
+        }
+        let index = Index.new(threads, Map.new())
+        // The queries of a user who types this text, one key at a time. The other tests run at the
+        // same time, so each key press counts its best of 5 runs.
+        let typed = "person 42 budget re"
+        let slowest: u64 = 0
+        for end in 1..typed.len() + 1 {
+            let best = std.u64.MAX
+            for _ in 0..5 {
+                let timer = std.time.Timer.start()
+                let hits = index.search(Query.parse(typed[0..end]))
+                best = std.num.min(best, timer.elapsed_ns())
+                assert hits.len() <= threads.len()
+            }
+            slowest = std.num.max(slowest, best)
+        }
+        let scan = std.u64.MAX
+        for _ in 0..5 {
+            let timer = std.time.Timer.start()
+            let found: u64 = 0
+            for t in threads { if fold(t.messages[0].body).contains("budget") { found += 1 } }
+            scan = std.num.min(scan, timer.elapsed_ns())
+            assert found == threads.len()
+        }
+        assert slowest * 10 < scan
+    }
+}

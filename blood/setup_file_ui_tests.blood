@@ -1,0 +1,197 @@
+namespace fax.setup_file_ui
+
+const DROP: str = "/home/setup.faxsetup"
+
+/// The form of a real client. The source has no whole client ID.
+fn id(name: str) -> str { "123456789012-$name.${std.text.join(["apps", "googleusercontent", "com"], ".")}" }
+
+fn both(name: str, key: Option<str>) -> fax.setup_file.SetupFile {
+    fax.setup_file.SetupFile { client: .Some(fax.setup_file.Client { id: id(name), secret: "secret-$name" }), jev_key: key.clone() }
+}
+
+fn part(client: bool, jev: bool) -> fax.setup_file.SetupFile {
+    let file = demo_file()
+    if !client { file.client = .None }
+    if !jev { file.jev_key = .None }
+    file
+}
+
+/// The setup screen of a first start.
+fn first() -> fax.app.State needs { fax.app.World, std.sys.Env.TestControl } {
+    std.sys.Env.Test.set("HOME", "/home")
+    let s = fax.app.State.new()
+    fax.session.start(mut s)
+    s
+}
+
+fn put(path: str, text: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.make_dir_all("/home")
+    let _ = try std.sys.Fs.write(path, std.bytes.of_str(text))
+}
+
+fn error(s: fax.app.State) -> str { if s.setup_file.dialog is .Some(.Error(text)) { text.clone() } else { "" } }
+
+fn client_id(s: fax.app.State) -> str { if s.session.config is .Some(c) { c.google_client_id.clone() } else { "" } }
+
+test "the import says what it replaces" {
+    let demo: Option<(str, fax.config.KeySource)> = .Some((DEMO_ID.clone(), .Keychain))
+    let other: Option<(str, fax.config.KeySource)> = .Some(("old", .File))
+    assert effects(part(true, true), .None, false, .None, false) == ["Adds the Google client. You can then sign in.", "Adds the Jev key to the keychain."]
+    assert effects(part(true, false), demo, false, .None, true) == ["Replaces the secret of the same Google client."]
+    assert effects(part(true, false), other, false, .None, true) == ["Replaces the Google client old. Fax signs you out."]
+    assert effects(part(true, false), other, false, .None, false) == ["Replaces the Google client old."]
+    assert effects(part(true, false), other, true, .None, true) == ["Only this account uses the new Google client. Fax signs it out. The other accounts stay signed in."]
+    assert effects(part(true, false), other, true, .None, false) == ["Only this account uses the new Google client. The other accounts keep theirs."]
+    assert effects(part(true, true), .Some(("old", .Env)), false, .Some(.Env), true) == ["Not imported: the Google client comes from FAX_GOOGLE_CLIENT_ID.", "Not imported: the Jev key comes from TYPESAFE_API_KEY."]
+    assert effects(part(false, true), other, false, .Some(.Keychain), true) == ["Replaces the Jev key in the keychain."]
+    assert effects(part(false, true), other, false, .Some(.File), true) == ["Not imported: the Jev key comes from config.json."]
+}
+
+test "demo mode shows its own file and saves nothing" {
+    assert !fax.setup_file.is_client_id(DEMO_ID)
+    provide { fax.app.Fake } {
+        std.sys.Env.Test.set("HOME", "/home")
+        let s = fax.app.State.demo()
+        fax.account_ui.press(mut s, .Char { ch: ',' }, ui.Mods { cmd: true })
+        fax.account_ui.press(mut s, .Char { ch: 'o' }, ui.Mods { cmd: true })
+        assert s.setup_file.dialog is .Some(.Confirm(_)) && s.dialog_open() && s.setup_file.ask is .None
+        fax.account_ui.press(mut s, .Enter, ui.Mods {})
+        assert !covers(s) && s.mail.status == "Demo mode saves nothing" && s.is_demo()
+        // A drop also shows the file of demo mode: it reads no file.
+        fax.app.play(mut s, [.SetupFile(.Read("/home/none.faxsetup"))])
+        assert s.setup_file.dialog is .Some(.Confirm(file)) && file == demo_file()
+        assert !(std.sys.Fs.exists(fax.config.path()) ?? true)
+    }
+}
+
+test "the keys choose the parts of an export" {
+    provide { fax.app.Fake } {
+        let s = fax.app.State.demo()
+        let none = ui.Mods {}
+        // Without the settings page, the key does nothing.
+        fax.account_ui.press(mut s, .Char { ch: 's' }, ui.Mods { cmd: true })
+        assert !covers(s)
+        fax.app.play(mut s, [.Settings(.Toggle)])
+        fax.account_ui.press(mut s, .Char { ch: 's' }, ui.Mods { cmd: true })
+        assert s.setup_file.dialog is .Some(.Export { client: true, jev: true })
+        fax.account_ui.press(mut s, .Char { ch: 'c' }, none)
+        assert s.setup_file.dialog is .Some(.Export { client: false, jev: true })
+        fax.account_ui.press(mut s, .Char { ch: 'j' }, none)
+        assert s.setup_file.dialog is .Some(.Export { client: false, jev: false })
+        // An export without a part stays open.
+        fax.account_ui.press(mut s, .Enter, none)
+        assert covers(s)
+        fax.account_ui.press(mut s, .Escape, none)
+        assert !covers(s) && s.settings is .Some(_)
+    }
+}
+
+test "a bad file gives an error without its values and changes nothing" {
+    provide { fax.app.Fake } {
+        let s = first()
+        put(DROP, "{ \"version\": 1, \"jev_key\": \"ts_hostile_0000\", \"refresh_token\": \"token-0000\" }")
+        fax.app.play(mut s, [.SetupFile(.Read(DROP))])
+        assert error(s) == "The file has a field that Fax does not know."
+        fax.account_ui.press(mut s, .Enter, ui.Mods {})
+        assert !covers(s)
+        put("/home/client.json", "{ \"a\": 1 }")
+        fax.app.play(mut s, [.SetupFile(.Read("/home/client.json"))])
+        assert error(s) == "The file is not the client file of Google Cloud."
+        fax.app.play(mut s, [.SetupFile(.Read("/home/client.txt"))])
+        assert error(s) == "Choose the JSON file of Google Cloud or a .faxsetup file."
+        assert s.session.config is .None && fax.os.Keychain.get("typesafe-api-key") is .None
+    }
+}
+
+test "an import adds the client and the key after the user confirms" {
+    provide { fax.app.Fake } {
+        let s = first()
+        assert takes_drop(s)
+        put(DROP, fax.setup_file.to_json(both("one", .Some("ts_demo_0000000000"))))
+        fax.account_ui.press(mut s, .Char { ch: 'o' }, ui.Mods { cmd: true })
+        assert s.setup_file.ask == .Some(.Open) && !covers(s)
+        fax.app.play(mut s, [.SetupFile(.Read(DROP))])
+        assert s.session.config is .None
+        fax.app.play(mut s, [.SetupFile(.Confirm)])
+        assert client_id(s) == id("one") && fax.setup.jev_key(s) == .Some(.Keychain)
+        assert s.mail.status == "File imported" && !s.setup.own_client && !takes_drop(s)
+    }
+}
+
+test "the client file of Google leads to the last two steps" {
+    provide { fax.app.Fake } {
+        let s = first()
+        put("/home/client.json", "{ \"installed\": { \"client_id\": \"${id("own")}\", \"client_secret\": \"secret-own\" } }")
+        fax.app.play(mut s, [.SetupFile(.Read("/home/client.json")), .SetupFile(.Confirm)])
+        assert client_id(s) == id("own") && s.setup.own_client && takes_drop(s)
+    }
+}
+
+test "a new client signs out, and the same one does not" {
+    provide { fax.app.Fake } {
+        let s = first()
+        put(DROP, fax.setup_file.to_json(both("one", .None)))
+        fax.app.play(mut s, [.SetupFile(.Read(DROP)), .SetupFile(.Confirm)])
+        s.session.on = true
+        s.me = fax.demo.ME.clone()
+        fax.app.play(mut s, [.SetupFile(.Read(DROP)), .SetupFile(.Confirm)])
+        assert s.session.on
+        put(DROP, fax.setup_file.to_json(both("two", .None)))
+        fax.app.play(mut s, [.SetupFile(.Read(DROP)), .SetupFile(.Confirm)])
+        assert !s.session.on && s.me.is_empty() && client_id(s) == id("two")
+    }
+}
+
+test "the keychain refuses the key" {
+    provide { fax.app.Fake } {
+        let s = first()
+        put(DROP, "{ \"version\": 1, \"jev_key\": \"ts_demo_0000000000\" }")
+        fax.os.KeychainControl.refuse(true)
+        fax.app.play(mut s, [.SetupFile(.Read(DROP)), .SetupFile(.Confirm)])
+        assert error(s).starts_with("Fax did not import the Jev key: ")
+    }
+}
+
+test "an export writes the parts that the user chose" {
+    provide { fax.app.Fake } {
+        let s = first()
+        put(DROP, fax.setup_file.to_json(both("one", .Some("ts_demo_0000000000"))))
+        fax.app.play(mut s, [.SetupFile(.Read(DROP)), .SetupFile(.Confirm), .Settings(.Toggle), .SetupFile(.Export), .SetupFile(.Jev), .SetupFile(.Confirm)])
+        assert s.setup_file.ask == .Some(.Save)
+        fax.app.play(mut s, [.SetupFile(.Save("/home/Fax.faxsetup"))])
+        assert s.mail.status == "Setup file saved. Share it with a password manager"
+        assert fax.setup_file.read("/home/Fax.faxsetup")? == both("one", .None)
+    }
+}
+
+test "nothing to export" {
+    provide { fax.app.Fake } {
+        let s = first()
+        fax.app.play(mut s, [.SetupFile(.Export)])
+        assert !covers(s) && s.mail.status == "Fax has no Google client and no Jev key to export"
+    }
+}
+
+test "the demo mail shows over the setup screen and leaves nothing" {
+    provide { fax.app.Fake } {
+        let s = first()
+        s.config.theme = fax.theme.Scheme.Paper.id()
+        fax.app.play(mut s, [.Accounts(.Demo)])
+        assert fax.account_ui.is_demo_mail(s) && s.palette().scheme() == .Paper
+        assert s.accounts.hub.directory.entries.is_empty() && fax.account_ui.entries(s).len() == 1
+        let count = s.mail.listed.len()
+        fax.account_ui.press(mut s, .Char { ch: 'j' }, ui.Mods {})
+        fax.account_ui.press(mut s, .Char { ch: 'e' }, ui.Mods {})
+        fax.app.play(mut s, [.Settings(.Theme(.Orchid)), .Accounts(.EndDemo)])
+        assert !s.is_demo() && !s.signed_in() && takes_drop(s)
+        assert s.palette().scheme() == .Paper && s.accounts.hub.others.is_empty()
+        // The next demo has all mail again.
+        fax.app.play(mut s, [.Accounts(.Demo)])
+        assert s.mail.listed.len() == count
+        fax.app.play(mut s, [.Question(.Ask(.SignOut)), .Question(.Confirm)])
+        assert !s.is_demo() && takes_drop(s)
+        // "Add account" is the row after the only account.
+        fax.app.play(mut s, [.Accounts(.Demo), .Accounts(.Choose(1))])
+        assert !s.is_demo() && takes_drop(s) && s.accounts.hub.others.is_empty()
+    }
+}

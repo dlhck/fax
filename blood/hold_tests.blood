@@ -1,0 +1,106 @@
+namespace fax.hold
+
+const SECOND: u64 = 1_000_000_000
+
+test "the hold time is one of the choices" {
+    assert seconds(.None) == 10
+    for value in CHOICES { assert seconds(.Some(value)) == value }
+    assert seconds(.Some(7)) == 10
+    assert seconds(.Some(3600)) == 10
+}
+
+test "a hold sends at its end and undo stops it" {
+    let now: u64 = 5 * SECOND
+    let state = State.start(now, 10)
+    assert state == State.Holding(now + 10 * SECOND)
+    assert state != State.start(now + SECOND, 10)
+    assert state.release()
+    assert state == State.Sending
+    // A send that runs cannot be undone, and does not start again.
+    assert !state.undo()
+    assert !state.release()
+
+    let undone = State.start(now, 10)
+    assert undone.undo()
+    assert undone == State.Undone
+    // The timer of an undone hold sends nothing.
+    assert !undone.release()
+    assert !undone.undo()
+}
+
+test "a failed send comes back to the user" {
+    let state = State.start(0, 5)
+    // Before the send, a failure changes nothing.
+    state.fail_send()
+    assert state is .Holding(_)
+    assert state.release()
+    state.fail_send()
+    assert state == State.Failed
+    assert state.undo()
+    assert state == State.Undone
+}
+
+test "a record without a path has no file" {
+    provide { std.sys.MemFs } {
+        let records = Records {}
+        records.add("r-1", 1)
+        assert std.sys.Fs.list("/")?.is_empty()
+        let taken = records.take()
+        assert taken.len() == 1
+        assert taken[0] == Entry { draft: "r-1", at: 1 }
+    }
+}
+
+test "saves ids and times only with mode 0600" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("fax-held")?
+        defer dir.close_quiet()
+        let file = std.path.join(dir.path(), "data/held.json")
+        let records = load_from(file)
+        assert records.entries.is_empty()
+        records.add("r-123_A", 1_700_000_000)
+        records.add("r-123_A", 1_700_000_001)
+        records.add("r-9", 1_700_000_002)
+        assert std.sys.Fs.read_text(file)? == r#"[{"draft":"r-123_A","at":1700000000},{"draft":"r-9","at":1700000002}]"#
+        assert (std.sys.Fs.stat(file)?.mode & 0o777) == 0o600
+        assert !std.sys.Fs.exists("$file.new")?
+
+        let loaded = load_from(file)
+        assert loaded.entries == records.entries
+        loaded.remove("r-9")
+        assert load_from(file).entries.len() == 1
+        assert loaded.take().len() == 1
+        assert !std.sys.Fs.exists(file)?
+    }
+}
+
+test "a bad file gives no entries" {
+    provide { std.sys.MemFs } {
+        let bad: Vec<str> = [
+            r#"[{"draft": "r-1""#,
+            r#"[{"draft": "r-1", "at": 1, "subject": "Hi"}]"#,
+            r#"[{"draft": "../x", "at": 1}]"#,
+            r#"[{"draft": "", "at": 1}]"#,
+            r#"{"draft": "r-1", "at": 1}"#,
+        ]
+        for text in bad {
+            std.sys.Fs.write("/held.json", std.bytes.of_str(text))?
+            assert load_from("/held.json").entries.is_empty()
+        }
+        let many: Vec<Entry> = []
+        for n in 0..MAX_ENTRIES + 1 { many.push(Entry { draft: "r-$n", at: n }) }
+        std.sys.Fs.write("/held.json", std.bytes.of_str(std.json.encode(many)))?
+        assert load_from("/held.json").entries.is_empty()
+    }
+}
+
+test "the record keeps the newest entries" {
+    provide { std.sys.MemFs } {
+        let records = Records {}
+        for n in 0..MAX_ENTRIES + 5 { records.add("r-$n", n) }
+        assert records.entries.len() == MAX_ENTRIES
+        assert records.entries[0].draft == "r-5"
+        records.add("bad id", 1)
+        for e in records.entries { assert e.draft != "bad id" }
+    }
+}

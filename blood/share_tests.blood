@@ -1,0 +1,95 @@
+namespace fax.share
+
+const ID: str = "0B7C6C4E-63D5-4F0B-9A55-2C6B9E1D0F3A"
+
+fn put(root: str, path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let full = std.path.join(std.path.join(root, ID), path)
+    std.sys.Fs.make_dir_all(std.path.parent(full) ?? "/")?
+    std.sys.Fs.write(full, std.bytes.of_str(text))?
+}
+
+test "takes a share once and leaves no copy" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        put("/s", "files/10/a.txt", "last")?
+        put("/s", "files/2/a.txt", "second")?
+        put("/s", "files/0/a.txt", "first")?
+        put("/s", "links", "https://example.com/a?b=c")?
+        let .Some(share) = take("/s", ID) else { assert false; return }
+        assert share.links == "https://example.com/a?b=c"
+        assert share.error is .None
+        let got: Vec<str> = []
+        for f in share.files { if f.source is .Bytes(data) { got.push("${f.name} ${std.text.from_utf8_lossy(data)}") } }
+        assert got == ["a.txt first", "a.txt second", "a.txt last"]
+        assert entries("/s").is_empty()
+        assert take("/s", ID) is .None
+    }
+}
+
+test "an id is no path" {
+    assert is_id(ID)
+    assert is_id(fax.text.lower(ID))
+    let bad: Vec<str> = ["", ".", "..", "/", "0B7C6C4E", ID.replace("-", "/"), "$ID/", ID.replace("0B", "..")]
+    for id in bad { assert !is_id(id) }
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("/s/$ID")?
+        assert take("/s/$ID", "..") is .None
+        assert std.sys.Fs.exists("/s/$ID")?
+    }
+}
+
+test "keeps only web links" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        put("/s", "links", "file:///etc/hosts\nHTTPS://example.com\njavascript:x\nhttps://a b\nhttp://example.com/2")?
+        let .Some(share) = take("/s", ID) else { assert false; return }
+        assert share.links == "HTTPS://example.com\nhttp://example.com/2"
+    }
+}
+
+test "refuses links, folders and files above the limit without a path" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("fax-share")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        std.sys.Fs.make_dir_all("$root/$ID/files/0/Photos")?
+        std.sys.Fs.make_dir_all("$root/$ID/files/1")?
+        // The target is in the temporary folder too. It must stay.
+        std.sys.Fs.write("$root/target", std.bytes.of_str("stays"))?
+        std.sys.Fs.symlink("$root/target", "$root/$ID/files/1/hosts")?
+        put(root, "files/2/big.bin", "")?
+        let fd = std.sys.Fs.open("$root/$ID/files/2/big.bin", .WriteOnly)?
+        let grown = try std.sys.Fs.truncate(fd, fax.attach.MAX_FILES + 1)
+        std.sys.Fs.close(move fd)?
+        assert grown is .Ok(_)
+        put(root, "files/3/ok.txt", "ok")?
+        let .Some(share) = take(root, ID) else { assert false; return }
+        assert share.files.len() == 1 && share.files[0].name == "ok.txt"
+        assert share.error == .Some("Photos is a folder. Fax attaches files only")
+        assert !std.sys.Fs.exists("$root/$ID")?
+        assert std.sys.Fs.read_text("$root/target")? == "stays"
+    }
+}
+
+test "the files together stay below the limit" {
+    provide { std.sys.MemFs } {
+        put("/s", "files/0/a.txt", "12345")?
+        let file = "/s/$ID/files/0/a.txt"
+        assert (try fax.attach.file_in_memory(file, 5)) is .Ok(_)
+        match try fax.attach.file_in_memory(file, 4) {
+            .Ok(_) => assert false,
+            .Err(e) => { assert e.text.starts_with("a.txt is not attached: "); assert !e.text.contains("/") },
+        }
+    }
+}
+
+test "removes expired shares only" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("fax-share")?
+        defer dir.close_quiet()
+        let share = "${dir.path()}/$ID"
+        std.sys.Fs.make_dir_all(share)?
+        remove_expired(dir.path())
+        assert std.sys.Fs.exists(share)?
+        remove_older(dir.path(), 0)
+        assert !std.sys.Fs.exists(share)?
+    }
+}

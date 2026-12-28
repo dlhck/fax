@@ -1,0 +1,425 @@
+/// The attachments of the open thread: the rows in the page of the mail, the file list (`V`), "Open",
+/// "Save", the Quick Look preview and the inline `cid:` images. The bytes load on a worker and go to
+/// a file at once.
+namespace fax.files_ui
+
+const W: f32 = 480.0
+const TOP: f32 = 96.0
+const ROW: f32 = 36.0
+/// The rows that show without a scroll.
+const ROWS: u64 = 8
+
+/// An attachment: its message id and its part id. An inline image has its Content-ID as the part.
+@derive(Eq, Hash, Show)
+pub struct Key { pub message: str, pub part: str }
+
+pub struct Preview {
+    pub thread: str
+    pub key: Key
+    /// The file that the panel shows. `.None` while the bytes load.
+    pub path: Option<str> = .None
+}
+
+pub struct Part {
+    pub open: bool = false
+    pub filter: str = ""
+    pub highlight: u64 = 0
+    /// The attachments whose bytes load.
+    pub busy: std.Map<Key, fax.mail_html.FileAction> = []
+    pub preview: Option<Preview> = .None
+    /// The file of an outgoing message that the panel shows.
+    pub chip: Option<fax.attach_preview.Chip> = .None
+    /// The `data:` URLs of the inline images of `thread`, by message id and Content-ID.
+    pub inline: Map<(str, str), str> = []
+    pub thread: str = ""
+    /// The images of `thread` that loaded or load now. An image whose load failed is not in it, so
+    /// it loads again.
+    pub asked: std.Set<Key> = []
+    /// The page that `follow` saw last.
+    page: u64 = 0
+}
+
+pub enum Msg {
+    Open, Close,
+    Filter(str),
+    Move(i64),
+    /// An arrow in the Quick Look panel.
+    PanelMove(i64),
+    /// A click on this row: a preview, or with the Command key the default app.
+    Row(u64),
+    Preview(u64), InApp(u64), Save(u64),
+    /// Show the file of the notice in Finder.
+    Reveal,
+    /// Scenes only: this file saves, or its preview loads.
+    Busy(str), Loading(str),
+}
+
+/// The work of the background.
+pub enum Work {
+    Write { key: Key, file: fax.gmail.Attachment, action: fax.mail_html.FileAction, dir: str },
+    Preview { key: Key, file: fax.gmail.Attachment, dir: str },
+    Images { thread: str, images: Vec<(Key, fax.gmail.Attachment)> },
+}
+
+pub enum Event {
+    Written { key: Key, action: fax.mail_html.FileAction, path: str },
+    NotWritten { key: Key, action: fax.mail_html.FileAction, error: str },
+    Previewed { key: Key, path: str },
+    NotPreviewed { key: Key, error: str },
+    /// `missing` are the images that did not load.
+    Images { thread: str, found: Vec<(Key, str)>, missing: Vec<Key>, error: Option<str> },
+}
+
+pub bundle World = { fax.gmail.Web, std.sys.Fs, fax.native.Native }
+
+pub fn perform(g: fax.gmail.Gmail, work: Work) -> Event needs { World } {
+    match work {
+        .Write { key, file, action, dir } => match write(g, key.message, file, dir, action == .Open) {
+            .Ok(path) => .Written { key: key.clone(), action, path: path.clone() }
+            .Err(error) => .NotWritten { key: key.clone(), action, error: error.clone() }
+        }
+        .Preview { key, file, dir } => match write(g, key.message, file, dir, true) {
+            .Ok(path) => .Previewed { key: key.clone(), path: path.clone() }
+            .Err(error) => .NotPreviewed { key: key.clone(), error: error.clone() }
+        }
+        .Images { thread, images } => {
+            let found: Vec<(Key, str)> = []
+            for i in 0..images.len() {
+                let (key, file) = (images[i].0.clone(), images[i].1.clone())
+                match try g.attachment(key.message, file) {
+                    .Ok(bytes) => if bytes.len() <= fax.attachments.MAX_IMAGE {
+                        if fax.attachments.data_url(bytes) is .Some(url) { found.push((key, url)) }
+                    }
+                    .Err(e) => {
+                        let missing: Vec<Key> = []
+                        for j in i..images.len() { missing.push(images[j].0.clone()) }
+                        return .Images { thread: thread.clone(), found, missing, error: .Some(e.text()) }
+                    }
+                }
+            }
+            .Images { thread: thread.clone(), found, missing: [], error: .None }
+        }
+    }
+}
+
+/// Load the bytes and write the file. `own` says that the folder is one of the app, so that it makes it.
+fn write(g: fax.gmail.Gmail, message: str, file: fax.gmail.Attachment, dir: str, own: bool) -> Result<str, str> needs { World } {
+    let bytes: Vec<u8> = []
+    match try g.attachment(message, file) { .Ok(b) => bytes = b.clone(), .Err(e) => return .Err(e.text()) }
+    if own {
+        let made = try std.sys.Fs.create_dir_mode(dir, 0o700)
+        if made is .Err(e) { if e.kind != .Exists { return .Err(e.kind.message()) } }
+    }
+    let path = fax.attachments.write_new(dir, file.name, bytes) catch {
+        std.sys.IoError { kind, .. } => return .Err(kind.message())
+        fax.attachments.TooMany {} => return .Err("too many files with this name")
+    }
+    .Ok(path)
+}
+
+/// A file that the thread shows, with its message.
+fn thread_files(s: fax.app.State) -> Vec<(Key, fax.gmail.Attachment)> {
+    let out: Vec<(Key, fax.gmail.Attachment)> = []
+    let .Some(t) = s.thread() else { return out }
+    for m in t.messages { for a in fax.attachments.listed(m) { out.push((Key { message: m.id.clone(), part: a.part_id.clone() }, a.clone())) } }
+    out
+}
+
+/// The files of the list.
+fn shown(s: fax.app.State) -> Vec<(Key, fax.gmail.Attachment)> {
+    let filter = fax.text.lower(s.files.filter).trim().clone()
+    let out: Vec<(Key, fax.gmail.Attachment)> = []
+    for f in thread_files(s) { if fax.text.lower(f.1.name).contains(filter) { out.push(f.clone()) } }
+    out
+}
+
+fn file(s: fax.app.State, key: Key) -> Option<fax.gmail.Attachment> {
+    let t = s.thread()?
+    for m in t.messages { if m.id == key.message { for a in m.attachments { if a.part_id == key.part { return .Some(a.clone()) } } } }
+    .None
+}
+
+fn key_at(s: fax.app.State, index: u64) -> Option<Key> {
+    let files = shown(s)
+    if index < files.len() { .Some(files[index].0.clone()) } else { .None }
+}
+
+fn filter_field() -> ui.Id { ui.key("root").child("files").child("box").child("head").child("filter") }
+
+pub fn update(mut s: fax.app.State, m: Msg, mut cmds: ui.Cmds<fax.app.Msg>) needs { fax.app.World } {
+    match m {
+        .Open => {
+            if thread_files(s).is_empty() { s.mail.status = "No attachments"; return }
+            s.files.open = true
+            s.files.filter = ""
+            s.files.highlight = 0
+        }
+        .Close => { end_preview(mut s); s.files.open = false }
+        .Filter(text) => { s.files.filter = text.clone(); s.files.highlight = 0 }
+        .Move(delta) => move_to(mut s, delta)
+        .PanelMove(delta) => if s.files.preview is .Some(_) { move_to(mut s, delta) }
+        .Row(index) => update(mut s, if fax.native.Native.command_down() { .InApp(index) } else { .Preview(index) }, mut cmds)
+        .Preview(index) => {
+            let .Some(key) = key_at(s, index) else { return }
+            s.files.highlight = index
+            if s.files.preview is .Some(p) { if p.key == key { end_preview(mut s); return } }
+            preview(mut s, key)
+        }
+        .InApp(index) => {
+            let .Some(key) = key_at(s, index) else { return }
+            s.files.highlight = index
+            end_preview(mut s)
+            act(mut s, key, .Open)
+        }
+        .Save(index) => if key_at(s, index) is .Some(key) { act(mut s, key, .Save) }
+        .Reveal => {
+            let .Some(notice) = s.notice else { return }
+            let .Some(path) = notice.reveal.clone() else { return }
+            if s.is_demo() { s.mail.status = "Demo mode saves no files"; return }
+            if !fax.native.Native.open_file(path, true) { s.mail.status = "Not shown: macOS did not open Finder" }
+        }
+        .Busy(name) => for f in thread_files(s) {
+            if f.1.name == name { s.files.busy.insert(f.0.clone(), .Save); s.mail.status = "Saving $name…" }
+        }
+        .Loading(name) => {
+            let files = shown(s)
+            for i in 0..files.len() {
+                if files[i].1.name != name { continue }
+                s.files.highlight = i
+                s.files.preview = .Some(Preview { thread: s.mail.selected.clone() ?? "", key: files[i].0.clone() })
+            }
+        }
+    }
+    // A click on a row takes the focus from the filter.
+    if s.files.open { cmds.focus(filter_field()) }
+}
+
+/// Move the highlight. A preview goes along.
+fn move_to(mut s: fax.app.State, delta: i64) needs { fax.app.World } {
+    let count = shown(s).len()
+    if !s.files.open || count == 0 { return }
+    s.files.highlight = std.num.clamp(s.files.highlight.to_i64() + delta, 0, count.to_i64() - 1).to_u64()
+    if s.files.preview is .None { return }
+    if key_at(s, s.files.highlight) is .Some(key) { preview(mut s, key) }
+}
+
+/// A click on a row of the page. It shows the file in Quick Look, and with the Command key the
+/// default app opens it. A link of the mail itself has another token and does nothing.
+pub fn link(mut s: fax.app.State, url: str) needs { fax.app.World } {
+    let .Some((action, message, part)) = fax.mail_html.parse_link(url, s.token) else { return }
+    let key = Key { message, part }
+    if action == .Open && !fax.native.Native.command_down() { preview(mut s, key) } else { act(mut s, key, action) }
+}
+
+/// Open the attachment with the default app of macOS, or save it in Downloads. Only document types
+/// open.
+fn act(mut s: fax.app.State, key: Key, action: fax.mail_html.FileAction) needs { fax.app.World } {
+    let .Some(a) = file(s, key) else { return }
+    let name = fax.attachments.safe_name(a.name)
+    if action == .Open && !fax.attachments.safe_to_open(name) {
+        let ext = fax.attachments.extension(name)
+        let kind = if ext.is_empty() { "files without a type" } else { ".$ext files" }
+        s.mail.status = "Fax does not open $kind. Save it with ⌘↵ in the file list (V)"
+        return
+    }
+    if s.files.busy.contains(key) { return }
+    if s.is_demo() {
+        // Demo mode writes no file.
+        if action == .Open { s.mail.status = "Not opened: Demo mode opens no files" } else { saved(mut s, std.path.join(downloads(), name)) }
+        return
+    }
+    s.files.busy.insert(key.clone(), action)
+    s.mail.status = "${if action == .Open { "Opening" } else { "Saving" }} $name…"
+    s.work.push(.Files(.Write { key: key.clone(), file: a, action, dir: if action == .Open { fax.attachments.open_dir() } else { downloads() } }))
+}
+
+fn downloads() -> str needs { std.sys.Env } { fax.os.home("Downloads") }
+
+/// The notice after a save: the name and "Show in Finder". The status line has the path, because
+/// the notice has the width of the list only.
+fn saved(mut s: fax.app.State, path: str) needs { std.sys.Env } {
+    s.mail.status = "Saved to ${if fax.text.strip_prefix(path, fax.os.home("")) is .Some(rest) { "~/${fax.text.trim_start_set(rest, "/")}" } else { path.clone() }}"
+    s.notices += 1
+    s.notice = .Some(fax.app.Notice { text: "Saved ${fax.attachments.short_name((std.path.file_name(path) ?? path), 24)}", number: s.notices, reveal: .Some(path.clone()) })
+}
+
+/// Show the attachment in the Quick Look panel, which opens when the file is there. The file of the
+/// last preview goes away.
+fn preview(mut s: fax.app.State, key: Key) needs { fax.app.World } {
+    let .Some(a) = file(s, key) else { return }
+    if s.files.preview is .Some(p) { if p.key == key { return } }
+    if s.is_demo() { end_preview(mut s); s.mail.status = "Not shown: Demo mode shows no previews"; return }
+    let old = std.mem.replace(mut s.files.preview, .Some(Preview { thread: s.mail.selected.clone() ?? "", key: key.clone() }))
+    if old is .Some(p) { if p.path is .Some(path) { remove(path) } }
+    s.work.push(.Files(.Preview { key: key.clone(), file: a, dir: fax.attachments.preview_dir() }))
+}
+
+fn remove(path: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove(path) }
+
+/// Close the panel and remove its file.
+pub fn end_preview(mut s: fax.app.State) needs { fax.app.World } {
+    let old = std.mem.replace(mut s.files.preview, .None)
+    let .Some(p) = old else { return }
+    fax.native.Native.end_preview()
+    if p.path is .Some(path) { remove(path) }
+}
+
+/// Remove what the previews wrote. The app calls it when it quits.
+pub fn remove_previews() needs { std.sys.Fs, std.sys.Env } { let _ = try std.sys.Fs.remove_tree(fax.attachments.preview_dir()) }
+
+/// An answer for a session that ended.
+pub fn drop(e: Event) needs { std.sys.Fs } { if e is .Previewed { path, .. } { remove(path) } }
+
+/// The preview of this file waits for its bytes.
+fn waits(s: fax.app.State, key: Key) -> bool { if s.files.preview is .Some(p) { p.key == key && p.path is .None } else { false } }
+
+pub fn take(mut s: fax.app.State, e: Event) needs { fax.app.World } {
+    match e {
+        .Written { key, action, path } => {
+            s.files.busy.remove(key)
+            if action == .Save { saved(mut s, path); return }
+            s.mail.status = if fax.native.Native.open_file(path, false) { "Opened ${(std.path.file_name(path) ?? path)}" } else { "Not opened: No app opens this file" }
+        }
+        .NotWritten { key, action, error } => {
+            s.files.busy.remove(key)
+            s.mail.status = "${if action == .Open { "Not opened" } else { "Not saved" }}: $error"
+        }
+        .Previewed { key, path } => {
+            // Another file or the end of the preview can come before the answer.
+            if !waits(s, key) { remove(path); return }
+            fax.native.Native.preview(path)
+            s.files.preview = .Some(Preview { thread: s.mail.selected.clone() ?? "", key: key.clone(), path: .Some(path.clone()) })
+        }
+        .NotPreviewed { key, error } => if waits(s, key) { end_preview(mut s); s.mail.status = "Not shown: $error" }
+        .Images { thread, found, missing, error } => {
+            if s.files.thread != thread || s.mail.selected != .Some(thread.clone()) { return }
+            if error is .Some(x) { s.mail.status = "Images not loaded: $x" }
+            for key in missing { s.files.asked.remove(key) }
+            for f in found { s.files.inline.insert((f.0.message.clone(), f.0.part.clone()), f.1.clone()) }
+            if !found.is_empty() { s.page += 1; s.files.page = s.page }
+        }
+    }
+}
+
+/// After each message: a preview ends with its thread, and a new page loads its images.
+pub fn follow(mut s: fax.app.State) needs { fax.app.World } {
+    let gone = if s.files.preview is .Some(p) { s.mail.selected != .Some(p.thread.clone()) } else { false }
+    if gone { end_preview(mut s) }
+    if s.files.page == s.page { return }
+    let .Some(t) = s.thread() else { return }
+    if s.mail.partial(t.id) { return }
+    s.files.page = s.page
+    load_images(mut s, t)
+}
+
+/// Load the inline images of the open thread that did not load yet. Those with their bytes in the
+/// message go in at once. The others load in one job, and then the page draws again.
+fn load_images(mut s: fax.app.State, t: fax.gmail.Thread) {
+    if s.files.thread != t.id {
+        s.files.thread = t.id.clone()
+        s.files.inline = []
+        s.files.asked = []
+    }
+    let total: u64 = 0
+    let remote: Vec<(Key, fax.gmail.Attachment)> = []
+    for m in t.messages {
+        for a in fax.attachments.images(m) {
+            total += a.size
+            if total > fax.attachments.MAX_IMAGES { break }
+            let .Some(id) = a.content_id else { continue }
+            let key = Key { message: m.id.clone(), part: id.clone() }
+            if s.files.asked.contains(key) { continue }
+            s.files.asked.insert(key.clone())
+            match a.body {
+                .Data(bytes) => if fax.attachments.data_url(bytes) is .Some(url) { s.files.inline.insert((m.id.clone(), id.clone()), url) }
+                .Id(_) => remote.push((key, a.clone()))
+            }
+        }
+    }
+    if !remote.is_empty() && !s.is_demo() { s.work.push(.Files(.Images { thread: t.id.clone(), images: remote })) }
+}
+
+/// Escape ends the preview first, then it closes the list. The result is true when something closed.
+pub fn close(mut s: fax.app.State) -> bool needs { fax.app.World } {
+    if s.files.preview is .Some(_) { end_preview(mut s); return true }
+    let was = s.files.open
+    s.files.open = false
+    was
+}
+
+/// The keys while no dialog is open and a list shows.
+pub fn keys(s: fax.app.State, mut v: ui.View<fax.app.Msg>) {
+    if s.mail.selected is .Some(_) { v.key(.Char { ch: 'v' }, ui.Mods {}, .Files(.Open)) }
+    v.key(.Char { ch: 'r' }, ui.Mods { cmd: true, opt: true }, .Files(.Reveal))
+}
+
+pub fn covers(s: fax.app.State) -> bool { s.files.open }
+
+/// The thread has a file that the list shows.
+pub fn has_files(t: fax.gmail.Thread) -> bool { t.messages.any({ m => fax.attachments.any_listed(m.attachments, m.html) }) }
+
+pub fn draw(s: fax.app.State, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    if !s.files.open { return }
+    let cmd = ui.Mods { cmd: true }
+    let at = s.files.highlight
+    fax.control.dialog(mut v, p, "files", "Attachments", fax.control.Frame { w: W, top: TOP, radius: 16.0, subtle: true }, .Files(.Close), { mut v, p =>
+        v.key(.Char { ch: 'o' }, cmd, .Files(.InApp(at)))
+        v.row("head", ui.Box { w: .Fill, h: .Fixed(43.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+            fax.draw.icon(mut v, "icon", "paperclip", fax.draw.ICON, p.text_tertiary)
+            fax.control.bare_field(mut v, p, "filter", "Filter attachments…", s.files.filter, { move text => .Files(.Filter(move text)) })
+            v.on_key(.Escape, ui.Mods {}, .Escape)
+            v.on_key(.Down, ui.Mods {}, .Files(.Move(1)))
+            v.on_key(.Up, ui.Mods {}, .Files(.Move(-1)))
+            v.on_key(.Enter, ui.Mods {}, .Files(.Preview(at)))
+            v.on_key(.Enter, cmd, .Files(.Save(at)))
+            // An empty filter takes no space.
+            if s.files.filter.is_empty() { v.on_key(.Space, ui.Mods {}, .Files(.Preview(at))) }
+        }
+        fax.draw.hline(mut v, p)
+        let files = shown(s)
+        let rows = std.num.clamp(files.len(), 1, ROWS)
+        v.scroll("list", ui.Box { w: .Fill, h: .Fixed(rows.to_f32() * ROW + 8.0), pad: ui.Insets.all(4.0) }) { mut v =>
+            for i in 0..files.len() { row(s, files[i], i, p, mut v) }
+            if files.is_empty() {
+                v.row("none", ui.Box { w: .Fill, h: .Fixed(ROW), align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+                    fax.draw.text(mut v, "text", "No attachments", fax.draw.Ink { color: p.text_tertiary })
+                }
+            }
+        }
+        fax.draw.hline(mut v, p)
+        v.row("hints", ui.Box { w: .Fill, h: .Fixed(35.0), gap: 12.0, align: .Center, justify: .End, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+            let hints: [(str, str); 3] = [("Preview", "↵"), ("Open in app", "⌘O"), ("Save to Downloads", "⌘↵")]
+            for h in hints {
+                v.row(h.0, ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                    fax.draw.text(mut v, "text", h.0, fax.draw.Ink { color: p.text_tertiary, pt: 12.0 })
+                    fax.draw.kbd(mut v, p, h.1)
+                }
+            }
+        }
+    })
+}
+
+fn row(s: fax.app.State, f: (Key, fax.gmail.Attachment), i: u64, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    let busy: Option<fax.mail_html.FileAction> = s.files.busy.get_cloned(f.0)
+    let loads = if s.files.preview is .Some(x) { x.key == f.0 && x.path is .None } else { false }
+    let size = match busy {
+        .Some(.Open) => "Opening…"
+        .Some(.Save) => "Saving…"
+        .None => if loads { "Loading…" } else { fax.attachments.size(f.1.size) }
+    }
+    let small = fax.draw.Ink { color: p.text_tertiary, pt: 12.0 }
+    let style = v.style(ui.Style { bg: if i == s.files.highlight { .Some(p.selected) } else { .None }, hover_bg: .Some(p.hover), radius: fax.theme.RADIUS_6 })
+    v.row("file ${f.0.message} ${f.0.part}", ui.Box { w: .Fill, h: .Fixed(ROW), gap: 10.0, align: .Center, style, pad: ui.Insets { left: 12.0, right: 4.0 } }) { mut v =>
+        v.on_click(.Files(.Row(i)))
+        v.describe_click_label(f.1.name)
+        fax.draw.icon(mut v, "icon", fax.attachments.icon_for(f.1.mime_type, f.1.name), fax.draw.ICON, p.text_tertiary)
+        let ink = fax.draw.Ink { color: p.text }
+        v.row("name", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+            let room = W - 2.0 - 8.0 - 16.0 - fax.draw.ICON - 2.0 * 28.0 - 4.0 * 10.0 - v.measure_text(size, fax.draw.font(small))
+            fax.draw.text(mut v, "text", fax.draw.fit(mut v, fax.attachments.short_name(f.1.name, 48), ink, room), ink)
+        }
+        fax.draw.text(mut v, "size", size, small)
+        fax.draw.icon_button(mut v, p, if busy == .Some(.Open) { "loader-circle" } else { "external-link" }, "Open in app", "⌘O", p.text_tertiary, .Files(.InApp(i)))
+        fax.draw.icon_button(mut v, p, if busy == .Some(.Save) { "loader-circle" } else { "download" }, "Save to Downloads", "⌘↵", p.text_tertiary, .Files(.Save(i)))
+    }
+}

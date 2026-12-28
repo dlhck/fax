@@ -1,0 +1,308 @@
+/// Fax signatures and the default signature of each send-as address.
+///
+/// A Gmail signature is the signature of a send-as address from `settings.sendAs.list`. Fax
+/// cannot change it. A Fax signature is a signature that the user makes in Fax. The Gmail API
+/// has no place for it, so it is on this Mac only, in `signatures.json` in the folder of the
+/// account. The file also keeps the default signature of each address for new messages and for
+/// answers, and the place of the signature in an answer.
+///
+/// A signature is HTML. It goes into the editor through the clean step of a paste, so a
+/// signature runs no script.
+namespace fax.signatures
+
+/// The longest name, in characters.
+const MAX_NAME: u64 = 100
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct FaxSignature {
+    /// A random id. The defaults use it, so a rename keeps them.
+    id: str
+    name: str
+    /// The HTML part of the mail form of the editor.
+    html: str
+}
+
+/// A signature of the menu and of the defaults.
+@derive(Eq, Show)
+pub enum Choice {
+    None
+    /// The Gmail signature of this address. An empty address is the signature of the account
+    /// while Fax has no send-as addresses.
+    Gmail(str)
+    /// The Fax signature with this id.
+    Fax(str)
+}
+
+/// The key in the file and in the editor: `none`, `gmail:<address>` or `fax:<id>`.
+pub fn Choice.key(choice: Choice) -> str {
+    match choice {
+        .None => "none"
+        .Gmail(email) => "gmail:$email"
+        .Fax(id) => "fax:$id"
+    }
+}
+
+pub fn parse_choice(key: str) -> Option<Choice> {
+    if key == "none" { return .Some(.None) }
+    let (kind, value) = fax.text.split_once(key, ":")?
+    if kind == "gmail" { return .Some(.Gmail(value)) }
+    if kind == "fax" && !value.is_empty() { return .Some(.Fax(value)) }
+    .None
+}
+
+impl std.Json for Choice {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.json.put_str(mut out, mut at, x.key()) }
+    fn from_json(bytes: [u8], mut at: u64) -> Choice fails { std.json.Bad } {
+        let start = at
+        let key = std.json.get_str(bytes, mut at)?
+        let .Some(choice) = parse_choice(key) else {
+            let after = start
+            fail std.json.Bad { at: start, field: .None, expected: "a signature", found: std.json.lex(bytes, mut after) }
+        }
+        choice
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Choice fails { std.json.Bad } {
+        std.Json.from_json<Choice>(bytes, mut at)?
+    }
+    fn absent() -> Choice fails { std.json.Bad } { Choice.None }
+}
+
+/// The kind of message that a default is for. `Reply` is a reply, a reply all and a forward.
+@derive(Eq, Show, Copy)
+pub enum Use { New, Reply }
+
+/// The defaults of one address. A missing value is the Gmail signature of the address.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+struct Defaults {
+    @std.Json(rename: "new", omit_empty) new_mail: Option<Choice> = .None
+    @std.Json(omit_empty) reply: Option<Choice> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct Data {
+    signatures: Vec<FaxSignature> = Vec.new<FaxSignature>()
+    /// The defaults of each address, in lower case.
+    @std.Json(omit_empty) defaults: Map<str, Defaults> = Map.new<str, Defaults>()
+    /// The signature goes below the quote of an answer.
+    below_quote: bool = false
+}
+
+/// Why a change was refused or not saved.
+@derive(Eq, Show)
+pub struct Problem { text: str }
+
+/// The Fax signatures in the order of their names, the defaults and the place of the
+/// signature. Without a path, as in demo mode and in tests, nothing goes to disk.
+pub struct Signatures {
+    data: Data = Data {}
+    path: Option<str> = .None
+    /// The file did not parse. Fax does not write over it.
+    broken: bool = false
+}
+
+/// The file of the signatures of `account`.
+pub fn path(account: fax.accounts.Account) -> str needs { std.sys.Env } {
+    std.path.join(account.dir(), "signatures.json")
+}
+
+/// The signatures in the file at `path`.
+pub fn load(path: str) -> Signatures needs { std.sys.Fs, std.sys.Stdio } {
+    let store = Signatures { path: .Some(path.clone()) }
+    match try std.sys.Fs.read(path) {
+        .Ok(bytes) => {
+            let data: Option<Data> = try std.json.decode_bytes<Data>(bytes)
+            if data is .Some(data) {
+                store.data = data.clone()
+            } else {
+                std.sys.Stdio.eprintln("fax: signatures.json does not parse. Fax does not change it.")
+                store.broken = true
+            }
+        }
+        .Err(error) => store.broken = error.kind != .NotFound
+    }
+    store.sort()
+    store
+}
+
+/// A store in memory with these signatures, for demo mode and scenes.
+pub fn with(signatures: Vec<FaxSignature>) -> Signatures {
+    let store = Signatures {}
+    store.data.signatures = signatures.clone()
+    store.sort()
+    store
+}
+
+pub fn Signatures.list(store: Signatures) -> Vec<FaxSignature> { store.data.signatures.clone() }
+
+pub fn Signatures.get(store: Signatures, id: str) -> Option<FaxSignature> {
+    for item in store.data.signatures { if item.id == id { return .Some(item.clone()) } }
+    .None
+}
+
+/// Add a signature. It gives its id.
+pub fn Signatures.add(mut store: Signatures, name: str, html: str) -> str
+    needs { std.sys.Fs, std.sys.Random } fails { Problem } {
+    let checked = store.check(name, html, .None)?
+    let random: Option<Vec<u8>> = try std.sys.Random.bytes(8)
+    let .Some(bytes) = random else { fail Problem { text: "macOS gave no random id" } }
+    let id = std.text.to_hex(bytes)
+    store.data.signatures.push(FaxSignature { id: id.clone(), name: checked, html: html.clone() })
+    store.sort()
+    store.save()?
+    id
+}
+
+pub fn Signatures.update(mut store: Signatures, id: str, name: str, html: str) needs { std.sys.Fs } fails { Problem } {
+    let checked = store.check(name, html, .Some(id.clone()))?
+    for i in 0..store.data.signatures.len() {
+        if store.data.signatures[i].id == id {
+            store.data.signatures[i].name = checked.clone()
+            store.data.signatures[i].html = html.clone()
+            store.sort()
+            store.save()?
+            return
+        }
+    }
+}
+
+/// Delete a signature. A default that used it is the Gmail signature again.
+pub fn Signatures.remove(mut store: Signatures, id: str) needs { std.sys.Fs } fails { Problem } {
+    store.data.signatures.retain(|item: FaxSignature| -> bool { item.id != id })
+    let gone: Option<Choice> = .Some(.Fax(id.clone()))
+    let kept: Map<str, Defaults> = Map.new<str, Defaults>()
+    for email in store.data.defaults.keys() {
+        let defaults = store.data.defaults.lookup_str(email) ?? Defaults {}
+        if defaults.new_mail == gone { defaults.new_mail = .None }
+        if defaults.reply == gone { defaults.reply = .None }
+        if defaults != (Defaults {}) { kept.insert(email.clone(), defaults) }
+    }
+    store.data.defaults = kept
+    store.save()?
+}
+
+/// The default of `email` for `kind`: the choice of the user, or else the Gmail signature of
+/// the address. A deleted Fax signature counts as no choice.
+pub fn Signatures.default_choice(store: Signatures, email: str, kind: Use) -> Choice {
+    let gmail: Choice = .Gmail(email.clone())
+    let defaults = store.data.defaults.lookup_str(fax.text.lower_all(email)) ?? Defaults {}
+    let chosen = match kind { .New => defaults.new_mail, .Reply => defaults.reply }
+    let .Some(choice) = chosen else { return gmail }
+    if choice is .Fax(id) && store.get(id) is .None { return gmail }
+    choice.clone()
+}
+
+pub fn Signatures.set_default(mut store: Signatures, email: str, kind: Use, choice: Choice)
+    needs { std.sys.Fs } fails { Problem } {
+    let key = fax.text.lower_all(email)
+    // The Gmail signature of the address is the default, so the file does not keep it.
+    let value: Option<Choice> = if choice == .Gmail(key.clone()) { .None } else { .Some(choice.clone()) }
+    let defaults = store.data.defaults.lookup_str(key) ?? Defaults {}
+    match kind {
+        .New => defaults.new_mail = value
+        .Reply => defaults.reply = value
+    }
+    if defaults == (Defaults {}) { store.data.defaults.remove(key) } else { store.data.defaults.insert(key.clone(), defaults) }
+    store.save()?
+}
+
+pub fn Signatures.below_quote(store: Signatures) -> bool { store.data.below_quote }
+
+pub fn Signatures.set_below_quote(mut store: Signatures, on: bool) needs { std.sys.Fs } fails { Problem } {
+    store.data.below_quote = on
+    store.save()?
+}
+
+/// The signature of `choice`, with its key.
+fn Signatures.signature(store: Signatures, choice: Choice, aliases: Vec<fax.gmail.Alias>
+    account: Option<fax.signature.Signature>) -> Option<fax.signature.Signature> {
+    let html = match choice {
+        .None => return .None
+        .Gmail(email) => gmail_html(aliases, account, email)?
+        .Fax(id) => (store.get(id)?).html.clone()
+    }
+    .Some(fax.signature.Signature.new(html).keyed(choice.key()))
+}
+
+/// The trimmed name, when no other signature has it, and a body that can go into a mail.
+fn Signatures.check(store: Signatures, name: str, html: str, except: Option<str>) -> str fails { Problem } {
+    let trimmed = name.trim()
+    if trimmed.is_empty() { fail Problem { text: "Type a name" } }
+    if fax.text.char_count(trimmed) > MAX_NAME {
+        fail Problem { text: "The name is longer than $MAX_NAME characters" }
+    }
+    for item in store.data.signatures {
+        if except != .Some(item.id.clone()) && item.name.eq_ignore_ascii_case(trimmed) {
+            fail Problem { text: "A signature has this name" }
+        }
+    }
+    if html.trim().is_empty() { fail Problem { text: "The signature has no text" } }
+    // Fax does not upload images. An image of a signature is a link that each mail client loads.
+    if fax.text.lower(html).contains("src=\"data:") {
+        fail Problem { text: "An image in a signature must be an https: link" }
+    }
+    trimmed
+}
+
+fn Signatures.sort(mut store: Signatures) {
+    store.data.signatures.sort_by { a, b => fax.text.lower_all(a.name).cmp(fax.text.lower_all(b.name)) }
+}
+
+fn Signatures.save(store: Signatures) needs { std.sys.Fs } fails { Problem } {
+    let .Some(path) = store.path else { return }
+    if store.broken {
+        fail Problem { text: "signatures.json is not readable, so Fax keeps the change in memory only" }
+    }
+    let raw = std.json.encode(store.data)
+    let pretty: Option<str> = try std.json.format_pretty(raw)
+    let written = try fax.os.write_private(path, std.bytes.of_str(pretty ?? raw))
+    if written is .Err(error) { fail Problem { text: "The signatures were not saved: ${error.kind}" } }
+}
+
+/// The Gmail signature of `email`: the signature of its send-as address. Without send-as
+/// addresses, `account` is the signature of each address.
+pub fn gmail_html(aliases: Vec<fax.gmail.Alias>, account: Option<fax.signature.Signature>, email: str) -> Option<str> {
+    if aliases.is_empty() { return .Some((account?).html.clone()) }
+    (fax.from.find(aliases, email)?).signature.clone()
+}
+
+/// The default signature of a message from `email` (`.None` while Fax has no send-as
+/// addresses), with its key.
+pub fn default_for(store: Signatures, aliases: Vec<fax.gmail.Alias>, account: Option<fax.signature.Signature>
+    email: Option<str>, kind: Use) -> Option<fax.signature.Signature> {
+    let address = if aliases.is_empty() { "" } else { (email ?? "").clone() }
+    store.signature(store.default_choice(address, kind), aliases, account)
+}
+
+/// A row of the signature menu.
+@derive(Eq, Show)
+pub struct Item {
+    key: str
+    name: str
+    /// "Gmail" with the address, or "Fax".
+    detail: str = ""
+    signature: Option<fax.signature.Signature> = .None
+}
+
+/// The rows of the menu: "No signature", the Gmail signatures and the Fax signatures.
+pub fn items(store: Signatures, aliases: Vec<fax.gmail.Alias>, account: Option<fax.signature.Signature>) -> Vec<Item> {
+    let out: Vec<Item> = [Item { key: Choice.None.key(), name: "No signature" }]
+    if aliases.is_empty() && account is .Some(own) {
+        out.push(item(.Gmail(""), "Gmail signature", "Gmail", own.html))
+    }
+    for alias in aliases {
+        let name = if alias.name.is_empty() { alias.email } else { alias.name }
+        if gmail_html(aliases, account, alias.email) is .Some(html) {
+            out.push(item(.Gmail(alias.email.clone()), name, "Gmail · ${alias.email}", html))
+        }
+    }
+    for entry in store.data.signatures { out.push(item(.Fax(entry.id.clone()), entry.name, "Fax", entry.html)) }
+    out
+}
+
+fn item(choice: Choice, name: str, detail: str, html: str) -> Item {
+    let key = choice.key()
+    Item { signature: .Some(fax.signature.Signature.new(html).keyed(key)), key, name: name.clone(), detail: detail.clone() }
+}

@@ -1,0 +1,26 @@
+/// The files of the Rust app: both apps use the same folder, so the JSON must be the same.
+namespace fax.rust_format
+
+test "writes and reads an attachment as the Rust app does" {
+    for (body, text) in [
+        (fax.gmail.AttachmentBody.Id("x\"y"), "{\"Id\":\"x\\\"y\"}")
+        (fax.gmail.AttachmentBody.Data([1, 2]), "{\"Data\":[1,2]}")
+        (fax.gmail.AttachmentBody.Data([]), "{\"Data\":[]}")
+    ] {
+        assert std.json.encode(body) == text
+        let back: Option<fax.gmail.AttachmentBody> = try std.json.decode<fax.gmail.AttachmentBody>(text)
+        assert back == .Some(body.clone())
+    }
+    let none: Option<fax.gmail.AttachmentBody> = try std.json.decode<fax.gmail.AttachmentBody>("{}")
+    assert none is .None
+}
+
+test "writes and reads the actions of the smart log as the Rust app does" {
+    let acts: Vec<fax.smart.Act> = [.Show, .Label("Clients"), .Star, .SkipInbox, .MarkRead]
+    let text = "[\"show\",{\"label\":\"Clients\"},\"star\",\"skip_inbox\",\"mark_read\"]"
+    assert std.json.encode(acts) == text
+    let back: Option<Vec<fax.smart.Act>> = try std.json.decode<Vec<fax.smart.Act>>(text)
+    assert back == .Some(acts.clone())
+    let bad: Option<Vec<fax.smart.Act>> = try std.json.decode<Vec<fax.smart.Act>>("[\"other\"]")
+    assert bad is .None
+}

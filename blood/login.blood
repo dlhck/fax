@@ -1,0 +1,69 @@
+/// The sign-in with Google: the browser opens, and a listener on the loopback address takes the
+/// answer.
+namespace fax.login
+
+/// How long the listener waits for the browser.
+const TIMEOUT_NS: u64 = 300_000_000_000
+const POLL: std.time.Duration = std.time.Duration { ns: 100_000_000 }
+
+pub bundle World = { fax.gmail.Web, std.sys.Net, fax.os.Desktop }
+
+/// A new refresh token and the address of its account.
+@derive(Eq, Show)
+pub struct Token { pub token: str, pub address: str }
+
+/// Signs in. It blocks until the user answered in the browser. `current` is false after a newer
+/// sign-in began.
+pub fn run(config: fax.config.Config, current: () -> bool) -> Token needs { World } fails { fax.net.Error } {
+    let listener = match move try std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {}) {
+        .Ok(fd) => move fd,
+        .Err(_) => fail .Other("Fax cannot listen for the answer of Google"),
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let port: Option<u16> = try std.sys.Net.local_port(listener)
+    let ready: Option<()> = try std.sys.Net.set_nonblocking(listener, true)
+    let .Some(port) = port else { fail .Other("Fax cannot listen for the answer of Google") }
+    if ready is .None { fail .Other("Fax cannot listen for the answer of Google") }
+    let login = fax.oauth.begin_login(config, port)?
+    fax.os.Desktop.open(login.url)
+    let end = std.sys.Clock.now() + TIMEOUT_NS
+    let code = loop {
+        if !current() { fail .Other("A newer sign-in started") }
+        if std.sys.Clock.now() > end { fail .Other("No answer from Google. Sign in again.") }
+        match answer(listener, login) {
+            .Code(code) => break code
+            .Refused(why) => fail .Other(why)
+            .NotIt => std.sys.Clock.sleep(POLL)
+        }
+    }
+    let token = login.finish(config, code)?
+    let g = fax.gmail.connect(fax.oauth.auth(config, token))
+    let address = try g.profile_email()
+    g.release()
+    match address {
+        .Ok(address) => Token { token, address }
+        .Err(e) => fail e.clone()
+    }
+}
+
+/// Answers one waiting request of the browser. `.NotIt` when there is none.
+fn answer(listener: std.os.Fd, login: fax.oauth.Login) -> fax.oauth.Answer needs { std.sys.Net, std.sys.Clock } {
+    match move try std.sys.Net.accept_nonblocking(listener) {
+        .Err(_) => .NotIt
+        .Ok(fd) => {
+            defer std.sys.Net.close_quiet(move fd)
+            let request = std.bytes.Bytes.new()
+            // A browser can open a connection long before it sends a request.
+            for _ in 0..20 {
+                let read: Option<u64> = try std.sys.Net.recv_upto(fd, mut request, 8192)
+                if read is .Some(_) { break }
+                std.sys.Clock.sleep(std.time.Duration { ns: 25_000_000 })
+            }
+            let text = std.text.from_utf8_lossy(request)
+            let line = match fax.text.split_once(text, "\r\n") { .Some((first, _)) => first, .None => return .NotIt }
+            let a = login.read(line)
+            let _ = try std.sys.Net.send(fd, std.bytes.of_str(fax.oauth.page(a)))
+            a
+        }
+    }
+}

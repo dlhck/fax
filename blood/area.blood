@@ -1,0 +1,28 @@
+/// A text area with more than one line. Blood has none, so this is a native text view over the
+/// window (`area_mac.m`). Only one shows at a time, and a dialog of Blood keeps the place for it.
+namespace fax.area
+
+pub const LINE: f32 = 16.0
+
+/// The place and the text of the area that a dialog wants.
+pub struct Area { pub name: str, pub text: str, pub x: f32, pub y: f32, pub w: f32, pub h: f32 }
+
+pub extern service Native {
+    /// Show the area. The first call gives it the keys.
+    fn place(x: f32, y: f32, w: f32, h: f32, name: [u8], color: u32) = "fax_area_place"
+    /// Set the text. The same text changes nothing.
+    fn set(text: [u8]) = "fax_area_set"
+    fn hide() = "fax_area_hide"
+}
+
+/// The area of the open dialog.
+pub fn wanted(s: fax.app.State) -> Option<Area> { fax.feedback_ui.area(s) }
+
+/// Make the native text view show what the state wants.
+pub fn show(s: fax.app.State) needs { Native } {
+    let .Some(a) = wanted(s) else { Native.hide(); return }
+    let c = s.palette().text
+    let rgb = ui.linear_to_srgb_u8(c.r).to_u32() * 65536 + ui.linear_to_srgb_u8(c.g).to_u32() * 256 + ui.linear_to_srgb_u8(c.b).to_u32()
+    Native.place(a.x, a.y, a.w, a.h, a.name, rgb)
+    Native.set(a.text)
+}

@@ -1,0 +1,635 @@
+/// The state of the window and what each message does to it, without the drawing.
+namespace fax.app
+
+pub const SIDEBAR: f32 = 244.0
+/// The width of the list while a thread is open beside it.
+pub const LIST: f32 = 400.0
+pub const HEADER: f32 = 44.0
+/// The space around the content panel, and the width of its edge.
+pub const INSET: f32 = 6.5
+/// A row with the sender and the subject on one line, and one with two lines.
+pub const WIDE_ROW: f32 = 38.0
+pub const NARROW_ROW: f32 = 62.0
+pub const GROUP_ROW: f32 = 32.5
+/// The number of rows that show while a list loads.
+const LOADING_ROWS: u64 = 8
+const TIP_TIME: std.time.Duration = std.time.Duration { ns: 500_000_000 }
+const SCENE_TIME: std.time.Duration = std.time.Duration { ns: 350_000_000 }
+const CHECK_TIME: std.time.Duration = std.time.Duration { ns: 120_000_000 }
+const NOTICE_TIME: std.time.Duration = std.time.Duration { ns: 6_000_000_000 }
+
+pub enum Msg {
+    Show(fax.views.View),
+    Open(str), Close,
+    Step(i64),
+    Wheel(f32),
+    /// The thread `id`, or the open one.
+    Act { kind: fax.actions.Kind, id: Option<str> },
+    Undo,
+    /// The notice with this number has shown for its time.
+    NoticeEnds(u64),
+    Sync,
+    Size { w: f32, h: f32 },
+    Dark(bool),
+    /// A click on this link of the page.
+    Link(str),
+    /// Another thread or the web view has something for the window loop.
+    Woken,
+    /// The background answered.
+    Answer(fax.jobs.Event),
+    /// Escape closes the top thing that is open.
+    Escape,
+    SignIn,
+    /// A click that only a dialog must not pass on.
+    Nothing,
+    /// Open this address in the browser.
+    OpenUrl(str),
+    Settings(fax.settings.Msg),
+    Setup(fax.setup.Msg),
+    Question(fax.confirm.Msg),
+    /// The pointer came to a button with a tooltip, or it left it.
+    Tip(Option<Tip>),
+    TipShows(u64),
+    /// The next step of a scene.
+    Scene,
+    Accounts(fax.account_ui.Msg),
+    Context(fax.context_ui.Msg),
+    Command(fax.command_ui.Msg),
+    Feedback(fax.feedback_ui.Msg),
+    Later(fax.later_ui.Msg),
+    Templates(fax.template_ui.Msg),
+    Drafts(fax.draft_ui.Msg),
+    SetupFile(fax.setup_file_ui.Msg),
+    Signatures(fax.signature_ui.Msg),
+    LabelEdit(fax.label_edit_ui.Msg),
+    Filters(fax.filter_ui.Msg),
+    SmartSync(fax.sync_ui.Msg),
+    SmartLog(fax.log_ui.Msg),
+    Outbox(fax.outbox_ui.Msg),
+    Invite(fax.invite_ui.Msg),
+    Smart(fax.smart_ui.Msg),
+    Labels(fax.label_ui.Msg),
+    Files(fax.files_ui.Msg),
+    Images(fax.images_ui.Msg),
+    Search(fax.search_ui.Msg),
+    Select(fax.select_ui.Msg),
+    Updates(fax.update_ui.Msg),
+    Notify(fax.notify_ui.Msg),
+    Composer(fax.composer_ui.Msg),
+    Reply(fax.reply_ui.Msg),
+    Storage(fax.storage.Msg),
+    /// A page of an editor sent this message.
+    Editor { kind: fax.editor.Kind, text: str },
+    /// A step of a scene that checks the app.
+    Check(fax.check.Step),
+    /// Open or close all messages of the open thread.
+    Fold,
+    /// A step of a scene that no user can do.
+    Stage(fax.stage.Msg),
+}
+
+/// The name and the key of the button under the pointer. It shows after a short time.
+@derive(Eq, Show)
+pub struct Tip { pub text: str, pub key: str = "", pub x: f32 = 0.0, pub y: f32 = 0.0, pub w: f32 = 0.0, pub h: f32 = 0.0 }
+
+pub struct Notice {
+    pub text: str
+    pub number: u64
+    /// The action that "Undo" reverses.
+    pub undo: Option<u64> = .None
+    /// The button for a sent message.
+    pub reopen: Option<fax.draft_ui.Reopen> = .None
+    pub time: std.time.Duration = NOTICE_TIME
+    /// The saved file that "Show in Finder" shows.
+    pub reveal: Option<str> = .None
+}
+
+pub struct State {
+    pub view: fax.views.View = .Inbox
+    pub mail: fax.mailbox.Mailbox = fax.mailbox.Mailbox {}
+    pub triage: std.Map<str, fax.jev.Triage> = []
+    /// The labels of the user, sorted.
+    pub labels: Vec<fax.gmail.Label> = []
+    pub me: str = ""
+    pub name: str = ""
+    /// All mail of demo mode. It has no network.
+    pub fixture: Option<Vec<fax.gmail.Thread>> = .None
+    pub rows: Vec<fax.views.Row> = []
+    /// The rows that load, after `rows`.
+    pub loading: u64 = 0
+    pub list: ui.VList
+    /// The thread that the user closed. Its row keeps a mark, and `J` goes on from it.
+    pub closed: Option<str> = .None
+    /// The rows are those of the wide list. See `refresh`.
+    wide: bool = true
+    /// A scene shows the buttons of this row.
+    pub hovered: Option<str> = .None
+    /// The lines of the subject of the open thread.
+    pub subject: Vec<str> = []
+    /// Random. Only a link of a page of Fax has it.
+    pub token: str = ""
+    pub notice: Option<Notice> = .None
+    pub notices: u64 = 0
+    /// The last notice with a timer.
+    timed: u64 = 0
+    pub w: f32 = 1280.0
+    pub h: f32 = 800.0
+    pub dark: bool = true
+    /// Counts each change of the page of the open thread.
+    pub page: u64 = 0
+    /// Seconds since 1970, for the dates of the rows.
+    pub now: i64 = 0
+    pub session: fax.session.Session = fax.session.Session {}
+    /// Work that the window loop gives to the workers.
+    pub work: Vec<fax.jobs.Work> = []
+    /// The actions that run, and the one of the notice.
+    pub actions: Vec<Done> = []
+    pub last_action: u64 = 0
+    pub config: fax.config.Settings = fax.config.Settings {}
+    /// The mail of the open thread as an image, while a dialog covers it: a web view draws over all
+    /// that Blood draws.
+    pub still: Option<ui.ImageId> = .None
+    pub settings: Option<fax.settings.Page> = .None
+    pub setup: fax.setup.Setup = fax.setup.Setup {}
+    pub question: Option<fax.confirm.Question> = .None
+    /// The steps of the scene that did not play yet.
+    pub scene: Vec<Msg> = []
+    pub tip: Option<Tip> = .None
+    /// Counts the tooltips, and the one that shows.
+    pub tips: u64 = 0
+    pub tip_shows: bool = false
+    pub accounts: fax.account_ui.Part
+    pub context: fax.context_ui.Part = fax.context_ui.Part {}
+    pub command: fax.command_ui.Part = fax.command_ui.Part {}
+    pub feedback: fax.feedback_ui.Part = fax.feedback_ui.Part {}
+    pub later: fax.later_ui.Part = fax.later_ui.Part {}
+    pub templates: fax.template_ui.Part = fax.template_ui.Part {}
+    pub drafts: fax.draft_ui.Part = fax.draft_ui.Part {}
+    pub setup_file: fax.setup_file_ui.Part = fax.setup_file_ui.Part {}
+    pub signatures: fax.signature_ui.Part = fax.signature_ui.Part {}
+    pub label_edit: fax.label_edit_ui.Part = fax.label_edit_ui.Part {}
+    pub filters: fax.filter_ui.Part = fax.filter_ui.Part {}
+    pub smart_sync: fax.sync_ui.Part = fax.sync_ui.Part {}
+    pub smart_log: fax.log_ui.Part = fax.log_ui.Part {}
+    pub outbox: fax.outbox_ui.Part = fax.outbox_ui.Part {}
+    pub invite: fax.invite_ui.Part = fax.invite_ui.Part {}
+    pub smart: fax.smart_ui.Part = fax.smart_ui.Part {}
+    pub labels_of: fax.label_ui.Part = fax.label_ui.Part {}
+    pub files: fax.files_ui.Part = fax.files_ui.Part {}
+    pub fold: fax.fold.Part = fax.fold.Part {}
+    /// The last sync of the inbox ended without an error and listed no thread.
+    pub inbox_zero: bool = false
+    pub external: fax.external.Part = fax.external.Part {}
+    pub images: fax.images_ui.Part = fax.images_ui.Part {}
+    pub logos: fax.logo_ui.Part = fax.logo_ui.Part {}
+    pub search: fax.search_ui.Part = fax.search_ui.Part {}
+    pub select: fax.select_ui.Part = fax.select_ui.Part {}
+    pub updates: fax.update_ui.Part = fax.update_ui.Part {}
+    pub notify: fax.notify_ui.Part = fax.notify_ui.Part {}
+    pub composer: fax.composer_ui.Part = fax.composer_ui.Part {}
+    pub reply: fax.reply_ui.Part = fax.reply_ui.Part {}
+    pub storage: fax.storage.Part = fax.storage.Part {}
+    pub offline: fax.offline.Offline = fax.offline.Offline {}
+    pub editors: fax.editor_view.Part = fax.editor_view.Part {}
+    pub check: fax.check.Part = fax.check.Part {}
+}
+
+/// The services of the state. Demo mode uses the clock only.
+pub bundle World = { fax.session.World }
+
+pub fn State.demo() -> State needs { std.sys.Clock } {
+    let now = fax.dates.now()
+    let f = fax.demo.fixture(now)
+    let s = State { list: no_rows(), accounts: fax.account_ui.none(), mail: fax.mailbox.Mailbox { status: "Demo data" }, triage: f.triage, labels: f.labels, fixture: .Some(f.threads), me: fax.demo.ME.clone(), name: fax.demo.NAME.clone(), now, setup: fax.setup.Setup { demo_key: .Some(.Keychain) } }
+    s.composer.contacts = .Some(fax.demo.contacts())
+    s.signatures.account = .Some(fax.signature.Signature.new(fax.demo.SIGNATURE))
+    for c in fax.jev.ALL { s.session.fax_labels.insert(c.label(), "L-fax-${c.name()}") }
+    s.logos.arrived = fax.demo.logos()
+    fax.smart_ui.demo(mut s)
+    s.show(.Inbox)
+    s
+}
+
+/// The state before a sign-in.
+pub fn State.new() -> State needs { std.sys.Clock } { State { list: no_rows(), accounts: fax.account_ui.none(), now: fax.dates.now() } }
+
+pub fn State.is_demo(s: State) -> bool { s.fixture is .Some(_) }
+
+/// The mail shows, not the welcome screen.
+pub fn State.signed_in(s: State) -> bool { s.session.on || s.is_demo() }
+
+/// A dialog or the composer is open. It takes the keys, and a still image takes the place of the
+/// mail.
+pub fn State.dialog_open(s: State) -> bool { s.composer.composer is .Some(_) || s.dialog_over() }
+
+/// A dialog is open. It can be over the composer.
+/// Each dialog has a line here, in `State.escape` and in `fax.draw.dialogs`.
+pub fn State.dialog_over(s: State) -> bool {
+    s.question is .Some(_)
+        || fax.account_ui.covers(s)
+        || fax.context_ui.covers(s)
+        || fax.command_ui.covers(s)
+        || fax.feedback_ui.covers(s)
+        || fax.later_ui.covers(s)
+        || fax.template_ui.covers(s)
+        || fax.draft_ui.covers(s)
+        || fax.setup_file_ui.covers(s)
+        || fax.signature_ui.covers(s)
+        || fax.label_edit_ui.covers(s)
+        || fax.filter_ui.covers(s)
+        || fax.sync_ui.covers(s)
+        || fax.log_ui.covers(s)
+        || fax.outbox_ui.covers(s)
+        || fax.smart_ui.covers(s)
+        || fax.label_ui.covers(s)
+        || fax.files_ui.covers(s)
+}
+
+/// Close the top thing that is open. The order is the priority.
+fn State.escape(mut s: State) needs { World } {
+    if s.question is .Some(_) { s.question = .None; return }
+    if fax.account_ui.close(mut s) { return }
+    if fax.context_ui.close(mut s) { return }
+    if fax.command_ui.close(mut s) { return }
+    if fax.feedback_ui.close(mut s) { return }
+    if fax.later_ui.close(mut s) { return }
+    if fax.template_ui.close(mut s) { return }
+    if fax.draft_ui.close(mut s) { return }
+    if fax.setup_file_ui.close(mut s) { return }
+    if fax.signature_ui.close(mut s) { return }
+    if s.settings is .Some(_) { s.settings = .None; return }
+    if fax.setup.close_other(mut s) { return }
+    if fax.label_edit_ui.close(mut s) { return }
+    if fax.filter_ui.close(mut s) { return }
+    if fax.sync_ui.close(mut s) { return }
+    if fax.log_ui.close(mut s) { return }
+    if fax.outbox_ui.close(mut s) { return }
+    if fax.invite_ui.close(mut s) { return }
+    if fax.smart_ui.close(mut s) { return }
+    if fax.label_ui.close(mut s) { return }
+    if fax.files_ui.close(mut s) { return }
+    if fax.search_ui.close(mut s) { return }
+    if fax.select_ui.close(mut s) { return }
+    if fax.reply_ui.close(mut s) { return }
+    if s.mail.selected is .Some(_) { s.close(); return }
+    if s.view is .Search(_) { fax.search_ui.leave(mut s) }
+}
+
+/// The page of the open thread shows: no settings page takes its place.
+pub fn State.mail_shows(s: State) -> bool { s.signed_in() && s.settings is .None && s.mail.selected is .Some(_) && s.select.is_empty() }
+
+pub fn State.palette(s: State) -> fax.theme.Palette { fax.theme.palette(fax.theme.scheme_of(s.config.theme), s.dark) }
+
+fn no_rows() -> ui.VList {
+    let none: Vec<i64> = []
+    let heads: Vec<bool> = []
+    ui.VList.from(1, 0, none, heads, 100.0, 100.0)
+}
+
+pub fn State.thread(s: State) -> Option<fax.gmail.Thread> {
+    let .Some(id) = s.mail.selected.clone() else { return .None }
+    if s.mail.data.get_view(id) is .Some(x) { .Some(x.thread.clone()) } else { .None }
+}
+
+/// The pane beside the list shows a thread, the panel of the selection or a scheduled message.
+pub fn State.pane_open(s: State) -> bool { s.view is .Scheduled || s.mail.selected is .Some(_) || !s.select.is_empty() }
+
+/// The size of the content panel without its edge.
+pub fn State.panel_w(s: State) -> f32 { s.w - SIDEBAR - INSET - 2.0 }
+pub fn State.panel_h(s: State) -> f32 { s.h - 2.0 * INSET - 2.0 }
+pub fn State.list_w(s: State) -> f32 { if s.pane_open() { LIST } else { s.panel_w() } }
+pub fn State.list_h(s: State) -> f32 { s.panel_h() - HEADER - fax.smart_ui.banner_height(s) }
+
+fn State.height(s: State, i: u64) -> f32 { s.height_of(i, !s.pane_open()) }
+
+fn State.height_of(s: State, i: u64, wide: bool) -> f32 {
+    if i < s.rows.len() && s.rows[i] is .Header { .. } { GROUP_ROW } else if wide { WIDE_ROW } else { NARROW_ROW }
+}
+
+/// The first row on the screen, with the row heights before a change of the layout.
+fn State.first_row(s: State) -> u64 {
+    let y: i64 = 0
+    for i in 0..s.rows.len() {
+        y += ui.engine.units(s.height_of(i, s.wide))
+        if y > s.list.offset() { return i }
+    }
+    0
+}
+
+/// The distance of a row from the start of the list, in units of the list.
+pub fn State.top(s: State, row: u64) -> i64 {
+    let y: i64 = 0
+    for i in 0..row { y += ui.engine.units(s.height(i)) }
+    y
+}
+
+pub fn State.row_of(s: State, id: str) -> Option<u64> {
+    for i in 0..s.rows.len() { if s.rows[i] is .Thread { id: own, .. } { if own == id { return .Some(i) } } }
+    .None
+}
+
+/// Give each thread of the open view the triage of the cache. Demo mode has its own.
+pub fn State.sort(mut s: State) {
+    if s.is_demo() { return }
+    let found: std.Map<str, fax.jev.Triage> = []
+    s.mail.data.for_each { id, x =>
+        if s.session.cache.get(id, x.thread.last().id) is .Some(t) { found.insert(id.clone(), t) }
+    }
+    s.triage = found
+}
+
+/// Make the rows again. `anchor` is a row and its place on the screen: the row keeps it. When the
+/// pane opens or closes, the rows get another height. Then the row that the user acted on stays near
+/// its place, and the list starts with a full row.
+pub fn State.refresh(mut s: State, anchor: Option<(str, i64)>) needs { std.sys.Clock } {
+    let offset = s.list.offset()
+    fax.select_ui.keep(mut s)
+    let wide = !s.pane_open()
+    let changed = wide != s.wide
+    let first = s.first_row()
+    s.wide = wide
+    s.rows = match s.view {
+        .Unified => fax.unified.rows(s)
+        .Smart(id) => fax.smart_ui.rows(s, id)
+        .Scheduled => []
+        _ => fax.views.rows(s.view, s.mail, s.triage, s.now)
+    }
+    // Before the list arrives, an empty view shows loading rows, and so does the end of the list
+    // while its next page is listed.
+    s.loading = if s.view is .Scheduled { 0 } else if s.view is .Unified { if fax.unified.lists(s, s.rows.is_empty()) { LOADING_ROWS } else { 0 } } else if s.mail.run is .Some(run) { if run.wanted is .None && (s.rows.is_empty() || run.page is .Some(_)) { LOADING_ROWS } else { 0 } } else { 0 }
+    let count = s.rows.len() + s.loading
+    let heights: Vec<i64> = []
+    let heads: Vec<bool> = []
+    for i in 0..count { heights.push(ui.engine.units(s.height(i))); heads.push(false) }
+    s.list = ui.VList.from(std.num.max(count, 1), 0, heights, heads, s.list_h() - INSET, NARROW_ROW * 4.0)
+    let place = match anchor {
+        .Some((id, y)) => if s.row_of(id) is .Some(row) { s.top(row) - y } else { offset }
+        .None => offset
+    }
+    let _ = s.list.scroll_to(std.num.max(if changed { s.top(s.start_row(first)) } else { place }, 0))
+}
+
+/// The row at the start of the list after the pane opened or closed. `first` was there before.
+fn State.start_row(s: State, first: u64) -> u64 {
+    let acted = if s.select.head is .Some(_) { s.select.head.clone() } else if s.mail.selected is .Some(_) { s.mail.selected.clone() } else { s.closed.clone() }
+    let .Some(id) = acted else { return first }
+    let .Some(row) = s.row_of(id) else { return first }
+    if row < first { return first }
+    let above = (row - first).to_f32()
+    row - std.num.min((above * (if s.wide { NARROW_ROW / WIDE_ROW } else { WIDE_ROW / NARROW_ROW })).to_u64(), row)
+}
+
+/// Scroll so that all of the row shows.
+pub fn State.reveal(mut s: State, row: u64) {
+    let top = s.top(row)
+    let bottom = top + ui.engine.units(s.height(row)) - ui.engine.units(s.list_h() - INSET)
+    if s.list.offset() > top { let _ = s.list.scroll_to(top) }
+    if s.list.offset() < bottom { let _ = s.list.scroll_to(bottom) }
+}
+
+/// The row of `id` and its place on the screen, for `refresh` after a change of the layout.
+pub fn State.place(s: State, id: str) -> Option<(str, i64)> {
+    if s.row_of(id) is .Some(row) { .Some((id.clone(), s.top(row) - s.list.offset())) } else { .None }
+}
+
+pub fn State.show(mut s: State, view: fax.views.View) needs { std.sys.Clock } {
+    // The scheduled messages are no threads, so the loaded list stays.
+    let source = if view is .Scheduled { s.mail.loaded.clone() } else { view.source() }
+    fax.unified.change(mut s, view)
+    s.view = view.clone()
+    s.closed = .None
+    s.mail.pages = view is .Inbox || view is .Unified || source != .Label("INBOX")
+    s.mail.selected = .None
+    s.select.clear()
+    s.settings = .None
+    if !s.is_demo() { s.mail.open(source) } else if s.mail.loaded != source || s.mail.listed.is_empty() { s.load_demo(source) }
+    if view is .Scheduled { fax.later_ui.load_summaries(mut s) }
+    s.sort()
+    let _ = s.list.scroll_to(0)
+    s.refresh(.None)
+}
+
+/// Demo mode has no Gmail search. A thread matches a query when each word of it, without its
+/// operator, is in the sender, the subject or a body.
+pub fn matches(t: fax.gmail.Thread, source: fax.gmail.Source) -> bool {
+    let .Search(query) = source else { return true }
+    let text: str = ""
+    for m in t.messages { text.push("${m.from_name} ${m.from_email} ${m.subject} ${m.body} ") }
+    let lower = fax.text.lower(text)
+    for term in query.split(" ") {
+        if term.starts_with("in:") || term.starts_with("label:") { continue }
+        let word: str = ""
+        for part in term.split(":") { word = part.clone() }
+        if !lower.contains(fax.text.lower(word).replace("\"", "")) { return false }
+    }
+    true
+}
+
+fn State.load_demo(mut s: State, source: fax.gmail.Source) {
+    s.mail.loaded = source.clone()
+    s.mail.listed = []
+    for (id, x) in move std.mem.take(mut s.mail.data).into_entries() { s.mail.store.insert(id, x) }
+    let .Some(all) = s.fixture.take() else { return }
+    for t in all {
+        if fax.mailbox.in_view(t, source) && matches(t, source) { s.mail.listed.push(fax.gmail.ThreadRef { id: t.id.clone() }) }
+    }
+    s.mail.listed = fax.command_ui.keep_pin(s, source, s.mail.listed)
+    let ids: std.Set<str> = []
+    for r in s.mail.listed { let _ = ids.insert(r.id.clone()) }
+    for t in all {
+        if !ids.contains(t.id) { continue }
+        let _ = s.mail.store.remove(t.id)
+        s.mail.data.insert(t.id.clone(), fax.mailbox.Stored { thread: t.clone(), history_id: "", bodies: true })
+    }
+    s.fixture = .Some(all)
+    if s.mail.selected is .Some(id) { if !s.mail.data.contains(id) { s.mail.selected = .None } }
+}
+
+pub fn State.open(mut s: State, id: str) needs { World } {
+    if fax.unified.forward(mut s, id) is .Some(own) { s.open(own); return }
+    if s.mail.selected == .Some(id.clone()) { return }
+    s.mail.selected = .Some(id.clone())
+    s.closed = .None
+    s.refresh(.None)
+    if s.mail.partial(id) { let _ = s.mail.load_thread(id) }
+    let .Some(t) = s.thread() else { return }
+    s.images.shown = .None
+    fax.fold.open(mut s, t)
+    s.page += 1
+    if fax.actions.plan(.MarkRead, t, "") is .Some(p) { s.apply(id, p.ops); let _ = s.send(.Edit, id, p.ops) }
+    s.refresh(.None)
+}
+
+pub fn State.close(mut s: State) needs { std.sys.Clock } {
+    let .Some(id) = s.mail.selected.clone() else { return }
+    s.mail.selected = .None
+    s.closed = .Some(id)
+    s.refresh(.None)
+}
+
+/// Move the selection up or down the list. The result is false at the end.
+pub fn State.step(mut s: State, delta: i64) -> bool needs { World } {
+    let from: Option<str> = if s.mail.selected is .Some(id) { .Some(id.clone()) } else { s.closed.clone() }
+    let .Some((_, id)) = fax.views.step(s.rows, from, delta) else { return false }
+    let moves = s.mail.selected != .Some(id.clone())
+    if s.row_of(id) is .Some(row) { s.reveal(row) }
+    s.open(id)
+    moves
+}
+
+pub fn State.tell(mut s: State, text: str, undo: Option<u64>) {
+    s.notices += 1
+    s.notice = .Some(Notice { text: text.clone(), number: s.notices, undo })
+}
+
+/// A notice about a sent message, with its button, that shows for `seconds`.
+pub fn State.tell_for(mut s: State, text: str, reopen: Option<fax.draft_ui.Reopen>, seconds: i64) {
+    s.notices += 1
+    s.notice = .Some(Notice { text: text.clone(), number: s.notices, reopen, time: std.time.seconds(seconds) })
+}
+/// A sync of the open view ended. `ok`: without an error.
+pub fn State.sync_ended(mut s: State, ok: bool) { s.inbox_zero = ok && s.mail.loaded == .Label("INBOX") && s.mail.listed.is_empty() }
+
+/// The list shows the empty inbox. While a later sync runs, it stays, so that a check for new mail
+/// does not show loading rows.
+pub fn State.shows_inbox_zero(s: State) -> bool { fax.unified.all(s, { o => o.inbox_zero && (o.view is .Inbox || o.view is .Unified) && o.mail.listed.is_empty() }) }
+
+/// Load the open view again, and the labels.
+pub fn State.sync(mut s: State) needs { std.sys.Clock } {
+    s.now = fax.dates.now()
+    if s.is_demo() { s.load_demo(s.mail.loaded.clone()); s.sync_ended(true) }
+    else if s.session.on {
+        s.mail.sync()
+        s.work.push(.Labels { me: s.me.is_empty() })
+    }
+    s.refresh(.None)
+}
+
+/// How long the newest notice shows. It can be of an account that does not show.
+fn notice_time(s: State) -> std.time.Duration {
+    if s.notice is .Some(n) { if n.number == s.notices { return n.time } }
+    for o in s.accounts.hub.others { if o.notice is .Some(n) { if n.number == s.notices { return n.time } } }
+    NOTICE_TIME
+}
+
+pub fn update(mut s: State, msg: Msg, mut cmds: ui.Cmds<Msg>) needs { World } {
+    match msg {
+        .Show(view) => s.show(view)
+        .Open(id) => s.open(id)
+        .Close => s.close()
+        .Step(delta) => { let _ = s.step(delta) }
+        .Wheel(dy) => {
+            let _ = s.list.scroll_by(dy)
+            if s.view is .Unified { fax.unified.scrolled(mut s); return }
+            let first = s.list.shown().first
+            if first < s.rows.len() && s.rows[first] is .Thread { at, .. } { s.mail.scrolled(at) }
+        }
+        .Act { kind, id } => {
+            let target = id ?? (s.mail.selected.clone() ?? "")
+            fax.unified.on(mut s, target, { mut s, id => s.act(kind, id) })
+        }
+        .Undo => fax.unified.undo(mut s, mut cmds)
+        .NoticeEnds(number) => if s.notice is .Some(n) { if n.number == number { s.notice = .None } else { fax.account_ui.notice_ends(mut s, number) } } else { fax.account_ui.notice_ends(mut s, number) }
+        .Sync => fax.unified.sync(mut s)
+        .Size { w, h } => {
+            s.w = w
+            s.h = h
+            s.refresh(.None)
+        }
+        .Link(url) => if !fax.native.take(mut s, url, mut cmds) {
+            if fax.respond.parse_draft_link(url, s.token) is .Some(message) { fax.draft_ui.edit(mut s, message) } else if fax.respond.parse_link(url, s.token) is .Some((kind, id)) { fax.respond.answer(mut s, kind, .Some(id), fax.native.Native.command_down(), mut cmds) } else { fax.fold.link(mut s, url) }
+        }
+        // The window loop does the work: see `main`.
+        .Woken => ()
+        .Nothing => ()
+        .Answer(e) => match e {
+            .Update(x) => fax.update_ui.take(mut s, x, mut cmds)
+            .Files(x) => fax.files_ui.take(mut s, x)
+            .Logo(x) => fax.logo_ui.take(mut s, x)
+            _ => { fax.session.take(mut s, e); fax.logo_ui.load(mut s) }
+        }
+        .OpenUrl(url) => fax.os.Desktop.open(url)
+        .Escape => {
+            let palette = fax.command_ui.covers(s)
+            s.escape()
+            if palette && !fax.command_ui.covers(s) { fax.command_ui.back(s, mut cmds) }
+        }
+        .SignIn => fax.session.sign_in(mut s)
+        .Settings(m) => fax.settings.update(mut s, m, mut cmds)
+        .Setup(m) => fax.setup.update(mut s, m, mut cmds)
+        .Question(m) => fax.confirm.update(mut s, m)
+        .Tip(tip) => {
+            if s.tip == tip { return }
+            s.tip = tip.clone()
+            s.tips += 1
+            s.tip_shows = false
+            if tip is .Some(_) { cmds.after(TIP_TIME, .TipShows(s.tips)) }
+        }
+        .Scene => {
+            if s.check.waits { cmds.after(CHECK_TIME, .Scene); return }
+            if s.scene.is_empty() { s.check.ended = true; return }
+            let step = s.scene.try_remove(0)
+            // The web view needs time for its page. A check waits for its result.
+            let time = if step is .Some(.Check(_)) { CHECK_TIME } else { SCENE_TIME }
+            if move step is .Some(m) { update(mut s, m, mut cmds) }
+            cmds.after(time, .Scene)
+        }
+        .TipShows(number) => s.tip_shows = number == s.tips
+        .Fold => fax.fold.toggle_all(mut s)
+        .Stage(m) => fax.stage.update(mut s, m)
+        .Accounts(m) => fax.account_ui.update(mut s, m, mut cmds)
+        .Context(m) => fax.context_ui.update(mut s, m, mut cmds)
+        .Command(m) => fax.command_ui.update(mut s, m, mut cmds)
+        .Feedback(m) => fax.feedback_ui.update(mut s, m, mut cmds)
+        .Later(m) => fax.later_ui.update(mut s, m, mut cmds)
+        .Templates(m) => fax.template_ui.update(mut s, m, mut cmds)
+        .Drafts(m) => fax.draft_ui.update(mut s, m, mut cmds)
+        .SetupFile(m) => fax.setup_file_ui.update(mut s, m, mut cmds)
+        .Signatures(m) => fax.signature_ui.update(mut s, m, mut cmds)
+        .LabelEdit(m) => fax.label_edit_ui.update(mut s, m, mut cmds)
+        .Filters(m) => fax.filter_ui.update(mut s, m, mut cmds)
+        .SmartSync(m) => fax.sync_ui.update(mut s, m, mut cmds)
+        .SmartLog(m) => fax.log_ui.update(mut s, m, mut cmds)
+        .Outbox(m) => fax.outbox_ui.update(mut s, m, mut cmds)
+        .Invite(m) => fax.invite_ui.update(mut s, m, mut cmds)
+        .Smart(m) => fax.smart_ui.update(mut s, m, mut cmds)
+        .Labels(m) => fax.label_ui.update(mut s, m, mut cmds)
+        .Files(m) => fax.files_ui.update(mut s, m, mut cmds)
+        .Images(m) => fax.images_ui.update(mut s, m)
+        .Search(m) => fax.search_ui.update(mut s, m, mut cmds)
+        .Select(m) => fax.select_ui.update(mut s, m, mut cmds)
+        .Updates(m) => fax.update_ui.update(mut s, m, mut cmds)
+        .Notify(m) => fax.notify_ui.update(mut s, m, mut cmds)
+        .Composer(m) => fax.composer_ui.update(mut s, m, mut cmds)
+        .Reply(m) => fax.reply_ui.update(mut s, m, mut cmds)
+        .Storage(m) => fax.storage.update(mut s, m)
+        .Check(step) => fax.check.play(mut s, step, mut cmds)
+        .Editor { kind, text } => fax.editor_view.update(mut s, kind, text, mut cmds)
+        .Dark(dark) => { s.dark = dark; s.page += 1; fax.editor_view.restyle(mut s) }
+    }
+    fax.draft_ui.after(mut s, mut cmds)
+    fax.later_ui.after(mut s, mut cmds)
+    fax.storage.after(mut s)
+    fax.unified.open_next(mut s)
+    fax.draw.wrap_subject(mut s)
+    fax.invite_ui.follow(mut s)
+    fax.reply_ui.follow(mut s)
+    fax.respond.follow(mut s)
+    if s.composer.composer is .None { fax.attach_preview.end_of(mut s, .Composer) }
+    fax.account_ui.report(mut s)
+    fax.poll.arm(mut s, mut cmds)
+    for o in mut s.accounts.hub.others { fax.poll.arm(mut o, mut cmds); fax.later_ui.after(mut o, mut cmds) }
+    fax.files_ui.follow(mut s)
+    if s.notices != s.timed {
+        s.timed = s.notices
+        cmds.after(notice_time(s), .NoticeEnds(s.notices))
+    }
+}
+
+/// The place of the mail in the window, below its title: x, y, width and height. `title` is the
+/// height of the header of the thread and of its title, and `below` is that of the reply box.
+pub fn State.mail_frame(s: State, title: f32, below: f32) -> (f32, f32, f32, f32) {
+    let x = SIDEBAR + 1.0 + LIST
+    let y = INSET + 1.0 + title
+    (x, y, s.w - INSET - 1.0 - x, s.h - INSET - 1.0 - y - below)
+}

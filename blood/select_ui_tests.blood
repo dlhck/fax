@@ -1,0 +1,118 @@
+namespace fax.select_ui
+
+fn rows(ids: str) -> Vec<str> { let out: Vec<str> = []; for x in ids.split(" ") { out.push(x.clone()) }; out }
+
+fn text(ids: std.Set<str>) -> str {
+    let all: Vec<str> = []
+    ids.for_each({ id => all.push(id.clone()) })
+    all.sort()
+    std.text.join(all, " ")
+}
+
+test "a range grows and shrinks from its anchor" {
+    let list = rows("a b c d e")
+    let x = Part {}
+    // The first Shift-move starts at the open row.
+    assert x.extend(list, .Some("b"), 1) == .Some("c") && text(x.ids) == "b c"
+    x.extend(list, .Some("b"), 1)
+    assert text(x.ids) == "b c d"
+    // Back toward the anchor, the range gets smaller, then grows above it.
+    for _ in 0..3 { x.extend(list, .Some("b"), -1) }
+    assert text(x.ids) == "a b" && x.extend(list, .Some("b"), -1) == .Some("a")
+}
+
+test "a toggle keeps the rows and starts a new range" {
+    let list = rows("a b c d e")
+    let x = Part {}
+    x.toggle("a")
+    x.toggle("d")
+    x.range_to(list, .Some("a"), "e")
+    assert text(x.ids) == "a d e"
+    x.range_to(list, .Some("a"), "c")
+    assert text(x.ids) == "a c d"
+    x.toggle("c")
+    assert text(x.ids) == "a d"
+}
+
+test "a range without an anchor starts at the open row" {
+    let list = rows("a b c d")
+    let x = Part {}
+    x.range_to(list, .Some("b"), "d")
+    assert text(x.ids) == "b c d"
+    let none = Part {}
+    none.range_to(list, .None, "c")
+    assert text(none.ids) == "c"
+}
+
+test "ids that leave the view leave the selection" {
+    let x = Part {}
+    for id in rows("a b c") { x.toggle(id) }
+    x.retain({ id => id != "b" })
+    assert text(x.ids) == "a c"
+    x.toggle("a")
+    x.retain({ id => id != "a" })
+    assert x.anchor is .None && x.head is .None
+    x.range_to(rows("c d"), .Some("c"), "d")
+    assert text(x.ids) == "c d"
+}
+
+test "the selection survives a sync and clears on a view change" {
+    provide { fax.app.Fake } {
+        let s = fax.session.signed_in(["a", "b", "c"])
+        fax.app.play(mut s, [.Select(.Toggle(.Some("a"))), .Select(.Toggle(.Some("c")))])
+        assert s.pane_open() && !s.mail_shows() && s.mail.kept.contains("a")
+        // A sync where "a" left the view and "d" is new.
+        fax.app.play(mut s, [.Sync])
+        fax.session.list(mut s, ["d", "b", "c"])
+        assert text(s.select.ids) == "c"
+        fax.app.play(mut s, [.Select(.Range("d"))])
+        assert text(s.select.ids) == "b c d"
+        // A plain click opens a thread and clears the selection.
+        fax.app.play(mut s, [.Select(.Click("b"))])
+        assert s.select.is_empty() && s.mail.selected == .Some("b")
+        fax.app.play(mut s, [.Select(.Open), .Show(.Label("0"))])
+        assert s.select.is_empty() && !s.pane_open()
+    }
+}
+
+test "the keys select rows and open no thread, and escape clears first" {
+    provide { fax.app.Fake } {
+        let s = fax.app.State.demo()
+        fax.app.play(mut s, [.Open("roadmap")])
+        fax.app.press(mut s, "x J ⇧down")
+        assert text(s.select.ids) == "contract roadmap standup" && s.mail.selected == .Some("roadmap")
+        fax.app.press(mut s, "K")
+        assert text(s.select.ids) == "contract roadmap"
+        fax.app.press(mut s, "⌘a")
+        assert s.select.ids.len() == 12
+        // The keys that answer the open thread do nothing.
+        fax.app.press(mut s, "r a f v")
+        assert !s.reply.open && s.composer.composer is .None && !s.files.open
+        fax.app.press(mut s, "escape")
+        assert s.select.is_empty() && s.mail.selected == .Some("roadmap")
+        fax.app.press(mut s, "escape")
+        assert !s.pane_open()
+    }
+}
+
+test "a click on a checkbox toggles the row, and a click beside it opens the thread" {
+    provide { fax.app.Fake } {
+        let s = fax.app.State.demo()
+        fax.app.play(mut s, [.Open("roadmap"), .Select(.Toggle(.Some("contract"))), .Select(.Click("invoice"))])
+        assert s.select.is_empty()
+        fax.app.play(mut s, [.Select(.Toggle(.Some("contract")))])
+        let x = fax.app.Screen.open(s)
+        x.click(mut s, "standup", 19.5)
+        assert text(s.select.ids) == "contract standup" && s.mail.selected == .Some("invoice")
+        x.click(mut s, "standup", 120.0)
+        assert s.select.is_empty() && s.mail.selected == .Some("standup")
+    }
+}
+
+test "all inboxes have no selection" {
+    provide { fax.app.Fake } {
+        let s = fax.app.State.demo()
+        fax.app.play(mut s, [.Show(.Unified), .Select(.Open), .Select(.Toggle(.Some("roadmap")))])
+        assert s.select.is_empty()
+    }
+}

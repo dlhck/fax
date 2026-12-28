@@ -1,0 +1,228 @@
+/// The rules of a reply, a reply all and a forward: the recipients, the subject, and the quoted
+/// original that goes below the text of the user. The rules are those of Gmail web.
+namespace fax.reply
+
+@derive(Eq, Show, Copy)
+pub enum Respond { Reply, ReplyAll, Forward }
+
+/// The addresses in a header such as `To`. Items that are not an address go away.
+pub fn addresses(header: str) -> Vec<fax.compose.Recipient> {
+    let out: Vec<fax.compose.Recipient> = []
+    for part in fax.compose.split_addresses(header) {
+        if fax.compose.parse_address(part) is .Some(recipient) { out.push(recipient) }
+    }
+    out
+}
+
+fn mine(me: Vec<str>, email: str) -> bool {
+    for m in me { if m.eq_ignore_ascii_case(email) { return true } }
+    false
+}
+
+/// The recipients of an answer to `message`, as To and Cc. `me` holds the addresses of the
+/// user. Gmail web does this:
+/// - Reply: the `Reply-To` of the message, or else its sender. When the user sent the message,
+///   its To.
+/// - Reply all: To is the `Reply-To` or the sender, then the To of the message. Cc is the Cc of
+///   the message. When the user sent the message, To and Cc are those of the message.
+/// - The addresses of the user go away, and no address is there twice. A message that the user
+///   sent only to the user keeps its To.
+/// - Forward: no recipients.
+pub fn recipients(message: fax.gmail.Message, me: Vec<str>, kind: Respond) -> (Vec<fax.compose.Recipient>, Vec<fax.compose.Recipient>) {
+    let to: Vec<fax.compose.Recipient> = []
+    let cc: Vec<fax.compose.Recipient> = []
+    if kind == .Forward { return (to, cc) }
+    let from_me = mine(me, message.from_email)
+    if !from_me {
+        to = addresses(message.reply_to)
+        if to.is_empty() {
+            to.push(fax.compose.Recipient { name: message.from_name.clone(), email: message.from_email.clone() })
+        }
+    }
+    if from_me || kind == .ReplyAll {
+        for r in addresses(message.to) { to.push(r.clone()) }
+    }
+    if kind == .ReplyAll { cc = addresses(message.cc) }
+    let seen: Vec<str> = []
+    let kept_to = keep(to, me, mut seen)
+    let kept_cc = keep(cc, me, mut seen)
+    if kept_to.is_empty() && kept_cc.is_empty() && from_me { return (to, []) }
+    (kept_to, kept_cc)
+}
+
+fn keep(list: Vec<fax.compose.Recipient>, me: Vec<str>, mut seen: Vec<str>) -> Vec<fax.compose.Recipient> {
+    let out: Vec<fax.compose.Recipient> = []
+    for r in list {
+        let email = fax.text.lower_all(r.email)
+        if !mine(me, email) && !fax.gmail.contains(seen, email) { out.push(r.clone()) }
+        seen.push(email)
+    }
+    out
+}
+
+/// The subject of the answer. A subject that has the prefix already does not get a second one.
+pub fn subject(kind: Respond, subject: str) -> str {
+    let lower = fax.text.lower(subject)
+    if kind == .Forward {
+        if lower.starts_with("fwd:") || lower.starts_with("fw:") { subject.clone() } else { "Fwd: $subject" }
+    } else if lower.starts_with("re:") {
+        subject.clone()
+    } else {
+        "Re: $subject"
+    }
+}
+
+/// The attachments that a forward of `message` carries, as Gmail web does: the files, and the
+/// inline images that `quote` does not show. An image that the quote shows goes with the quote.
+pub fn forwarded_attachments(message: fax.gmail.Message, quote: Quote) -> Vec<fax.gmail.Attachment> {
+    let out: Vec<fax.gmail.Attachment> = []
+    for attachment in message.attachments {
+        let shown = false
+        for image in quote.images { if attachment.content_id == .Some(image.content_id.clone()) { shown = true } }
+        if !shown { out.push(attachment.clone()) }
+    }
+    out
+}
+
+/// The date as Gmail writes it in a quote: `Mon, Nov 30, 2026 at 10:15 AM`.
+fn date(ms: i64) -> str needs { std.sys.Clock } {
+    let local: Option<std.time.DateTime> = try std.time.local(std.time.Timestamp { ns: ms * 1000000 })
+    let .Some(at) = local else { return "" }
+    let hour = at.time.hour.to_u64()
+    let hour12 = if hour % 12 == 0 { 12 } else { hour % 12 }
+    let half: str = if hour < 12 { "AM" } else { "PM" }
+    "${std.time.format_civil(at, "%a, %b")} ${at.date.day.to_u64()}, ${std.time.format_civil(at, "%Y")} at $hour12:${std.time.format_civil(at, "%M")} $half"
+}
+
+/// `Name <email>`, or `<email>` without a name, as text and as HTML.
+fn person(name: str, email: str) -> (str, str) {
+    let safe = fax.mail_html.escape(email)
+    let link = "&lt;<a href=\"mailto:$safe\">$safe</a>&gt;"
+    if name.is_empty() { ("<$email>", link) } else { ("$name <$email>", "${fax.mail_html.escape(name)} $link") }
+}
+
+/// The original below the text of the user.
+@derive(Eq, Show)
+pub struct Quote {
+    kind: Respond
+    /// The attribution line of a reply, or the header block of a forward.
+    head_text: str
+    head_html: str
+    /// The content of the original. The editor cleans the HTML before it shows it.
+    html: str
+    text: str
+    /// The inline images of the original that `html` shows.
+    images: Vec<QuoteImage> = Vec.new<QuoteImage>()
+}
+
+/// An inline `cid:` image of the original in the quote.
+@derive(Eq, Show)
+pub struct QuoteImage {
+    content_id: str
+    name: str
+    /// The `data:` URL that the editor shows, from `fax.attachments.data_url`. So it is a PNG,
+    /// JPEG, GIF or WebP image below the size limits of the mail view.
+    url: str
+}
+
+pub fn Quote.new(message: fax.gmail.Message, kind: Respond) -> Quote needs { std.sys.Clock } {
+    let (from_text, from_html) = person(message.from_name, message.from_email)
+    let when = date(message.date)
+    let head_text = "On $when $from_text wrote:"
+    let head_html = "On ${fax.mail_html.escape(when)} $from_html wrote:"
+    if kind == .Forward {
+        let title: str = "---------- Forwarded message ---------"
+        let sender = fax.mail_html.escape(message.from_name)
+        let email = fax.mail_html.escape(message.from_email)
+        head_text = "$title\nFrom: $from_text\nDate: $when\nSubject: ${message.subject}"
+        head_html = "$title<br>From: <strong class=\"gmail_sendername\" dir=\"auto\">$sender</strong> <span dir=\"auto\">&lt;$email&gt;</span>"
+        head_html.push("<br>Date: ${fax.mail_html.escape(when)}<br>Subject: ${fax.mail_html.escape(message.subject)}")
+        for header in [("To", message.to.clone()), ("Cc", message.cc.clone())] {
+            let texts: Vec<str> = []
+            let htmls: Vec<str> = []
+            for r in addresses(header.1) {
+                let (text, html) = person(r.name, r.email)
+                texts.push(text)
+                htmls.push(html)
+            }
+            if texts.is_empty() { continue }
+            head_text.push("\n${header.0}: ${std.text.join(texts, ", ")}")
+            head_html.push("<br>${header.0}: ${std.text.join(htmls, ", ")}")
+        }
+    }
+    Quote { kind, head_text, head_html, html: (message.html ?? text_html(message.body)).clone(), text: message.body.clone() }
+}
+
+/// Show the `cid:` images of the original in the quote. `data` gives the `data:` URL of a
+/// Content-ID, as the mail view has it. An image without one stays out of the quote.
+pub fn Quote.with_images(move quote: Quote, message: fax.gmail.Message, data: str -> Option<str>) -> Quote {
+    let images: Vec<QuoteImage> = []
+    quote.html = fax.attachments.replace_cids(quote.html) { id =>
+        let url = data(id)
+        if url is .Some(url) {
+            let known = false
+            for image in images { if image.content_id == id { known = true } }
+            if !known { images.push(QuoteImage { content_id: id.clone(), name: image_name(message, id), url: url.clone() }) }
+        }
+        url
+    }
+    quote.images = images
+    quote
+}
+
+fn image_name(message: fax.gmail.Message, id: str) -> str {
+    for a in message.attachments { if a.content_id == .Some(id.clone()) { return a.name.clone() } }
+    "image"
+}
+
+/// The images of the quote that `html` still shows, as parts of the mail: each `data:` URL
+/// becomes the `cid:` URL of its part. An image that the user removed, or a removed quote,
+/// gives no part.
+pub fn Quote.embed(quote: Quote, html: str) -> (str, Vec<fax.mime.File>) {
+    let out = html.clone()
+    let files: Vec<fax.mime.File> = []
+    for image in quote.images {
+        if !out.contains(image.url) { continue }
+        let .Some(rest) = fax.text.strip_prefix(image.url, "data:") else { continue }
+        let .Some((kind, data)) = fax.text.split_once(rest, ";base64,") else { continue }
+        let bytes: Option<Vec<u8>> = try std.enc.base64_decode_vec(data, .Standard)
+        let .Some(bytes) = bytes else { continue }
+        out = out.replace(image.url, fax.mime.cid_url(image.content_id))
+        files.push(fax.mime.File {
+            name: image.name.clone(), mime_type: kind, content_id: .Some(image.content_id.clone()), data: bytes.clone()
+        })
+    }
+    (out, files)
+}
+
+/// The parts of the quote in the sent mail, from the content as the user left it. Gmail web and
+/// other clients fold a `gmail_quote`.
+pub fn Quote.wrap(quote: Quote, html: str, text: str) -> (str, str) {
+    let head = "${fax.drafts.QUOTE_START}${quote.head_html}<br></div>"
+    if quote.kind == .Forward {
+        return ("\n\n${quote.head_text}\n\n\n$text", "$head<br><br>$html</div>")
+    }
+    let quoted: Vec<str> = []
+    for line in text.lines() { quoted.push(if line.is_empty() { ">" } else { "> $line" }) }
+    ("\n\n${quote.head_text}\n\n${std.text.join(quoted, "\n")}",
+        "$head<blockquote class=\"gmail_quote\" style=\"margin:0px 0px 0px 0.8ex;border-left:1px solid rgb(204,204,204);padding-left:1ex\">$html</blockquote></div>")
+}
+
+/// Plain text as HTML: a paragraph for each block, a `<br>` for each line break.
+pub fn text_html(text: str) -> str {
+    let out: str = ""
+    for block in text.split("\n\n") {
+        if fax.text.trim_end_wide(block).is_empty() { continue }
+        let lines: Vec<str> = []
+        for line in fax.text.trim_start_set(fax.text.trim_end_set(block, "\n"), "\n").lines() { lines.push(fax.mail_html.escape(line)) }
+        out.push("<p>${std.text.join(lines, "<br>")}</p>")
+    }
+    out
+}
+
+/// The recipients as header items.
+pub fn header_items(list: Vec<fax.compose.Recipient>) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in list { out.push(fax.compose.address(r)) }
+    out
+}

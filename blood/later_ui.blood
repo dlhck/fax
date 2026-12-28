@@ -1,0 +1,592 @@
+/// "Send later", the Scheduled view and the question about a late message. The rules are in
+/// `schedule.blood`: see `fax.schedule`.
+///
+/// Fax sends a scheduled message itself, so it checks the times while a message is scheduled. It
+/// reads the draft first, and sends it only when no other client changed it.
+namespace fax.later_ui
+
+const LIMITS: str = "Fax sends this when it is open at that time. Gmail on the web and on the phone show it as a draft."
+const CHANGED: str = "A scheduled message changed in a different client. It was not sent."
+/// The seconds that a notice shows.
+const NOTICE: i64 = 10
+/// A message that goes this many seconds after its time gets a notice with the time.
+const LATE_NOTICE: i64 = 60
+/// The width of the picker.
+const W: f32 = 340.0
+
+/// What the picker gives a time to.
+@derive(Eq)
+enum Target {
+    Composer,
+    Reply,
+    /// A scheduled message, by its draft.
+    Draft(str),
+}
+
+struct Choice { name: str, at: i64, label: str }
+
+/// What the picker shows below its field. `past`: a complete time that is not after now.
+struct Typed { text: str, at: Option<i64>, past: bool }
+
+struct Picker {
+    target: Target
+    /// The time when the picker opened.
+    now: i64
+    zone: str
+    /// The text of the empty field: tomorrow at 09:00.
+    example: str
+    choices: Vec<Choice>
+    highlight: u64 = 0
+    text: str = ""
+    typed: Option<Typed> = .None
+    /// Enter found no valid time in the field.
+    failed: bool = false
+}
+
+struct Summary { to: str, subject: str }
+
+/// The texts of a scheduled message. The drawing has no clock.
+struct Row { draft: str, to: str, subject: str, time: str, sends: str, from: Option<str>, asked: bool }
+
+/// The question about a message that waits for the user.
+struct Late { draft: str, title: str, text: str, to: str, subject: str }
+
+pub struct Part {
+    pub schedule: fax.schedule.Schedule = fax.schedule.Schedule {}
+    /// The seconds between the clock of a scene and the clock of the Mac.
+    offset: i64 = 0
+    /// A timer for the next check runs.
+    ticking: bool = false
+    summaries: std.Map<str, Summary> = []
+    /// The drafts whose summaries load.
+    loading: std.Set<str> = []
+    /// The row of the Scheduled view that the keys act on.
+    highlight: u64 = 0
+    picker: Option<Picker> = .None
+    /// The field of the picker wants the focus.
+    focus: bool = false
+    /// The draft of the notice: its Undo or its Open acts on it.
+    notice_draft: Option<str> = .None
+    rows: Vec<Row> = []
+    late: Option<Late> = .None
+}
+
+pub enum Msg {
+    Close,
+    /// The time of the next check came for this session.
+    Tick(u64),
+    /// The typed date and time.
+    Text(str),
+    /// Move the highlight of the picker.
+    Step(i64),
+    /// Take the typed time, or else the highlighted choice.
+    Enter,
+    Pick(i64),
+    /// Move the highlight of the view, or put it on this row.
+    Move(i64), Row(u64),
+    Open(str), Time(str), SendNow(str), Keep(str),
+    /// The steps of a scene.
+    Demo(Vec<Step>),
+}
+
+pub enum Step {
+    /// The clock is today at 09:30 plus these seconds.
+    Clock(i64),
+    /// Put the messages of `fax.demo.scheduled` into the schedule.
+    Scheduled,
+    /// Another app changes this draft.
+    Changes(str),
+}
+
+pub fn update(mut s: fax.app.State, m: Msg, mut cmds: ui.Cmds<fax.app.Msg>) needs { fax.app.World } {
+    match m {
+        .Close => if close(mut s) { cmds.focus(ui.NO_KEY) }
+        .Tick(session) => { let _ = fax.account_ui.of_session(mut s, session, { mut s => s.later.ticking = false; check(mut s); fax.draft_ui.after(mut s, mut cmds); after(mut s, mut cmds) }) }
+        .Text(text) => type_time(mut s, text)
+        .Step(by) => if s.later.picker.take() is .Some(p) {
+            let count = std.num.max(p.choices.len(), 1).to_i64()
+            s.later.picker = .Some(Picker { highlight: std.i64.rem_floor(p.highlight.to_i64() + by, count).to_u64(), ..p })
+        }
+        .Enter => enter(mut s, mut cmds)
+        .Pick(at) => pick(mut s, at, mut cmds)
+        .Move(by) => s.later.highlight = std.num.clamp(s.later.highlight.to_i64() + by, 0, std.num.max(s.later.schedule.entries.len().to_i64() - 1, 0)).to_u64()
+        .Row(at) => s.later.highlight = at
+        .Open(draft) => open(mut s, draft)
+        .Time(draft) => open_picker(mut s, .Draft(draft.clone()))
+        .SendNow(draft) => send_now(mut s, draft)
+        .Keep(draft) => if unschedule(mut s, draft) { tell(mut s, "Schedule canceled. The message is in Drafts", .None, .None) }
+        .Demo(steps) => if s.is_demo() { for one in steps { play_step(mut s, one) } }
+    }
+}
+
+/// The time now, in Unix seconds. Demo mode has a clock of its own.
+fn now(s: fax.app.State) -> i64 needs { std.sys.Clock } { fax.dates.now() + s.later.offset }
+
+/// Load the record at the start of a session, and check the times.
+pub fn start(mut s: fax.app.State) needs { fax.app.World } {
+    s.later = Part { schedule: fax.schedule.load(s.session.account) }
+    check(mut s)
+}
+
+/// Forget the schedule at a sign-out. The messages stay drafts in Gmail.
+pub fn end(mut s: fax.app.State) needs { fax.app.World } {
+    s.later.schedule.clear()
+    s.later = Part {}
+}
+
+// ---- the send ----
+
+/// Read the drafts of the messages that are due.
+fn check(mut s: fax.app.State) needs { fax.app.World } {
+    let at = now(s)
+    for draft in s.later.schedule.due(at) {
+        if fax.draft_ui.has_store(s) { fax.draft_ui.ask(mut s, .Read(draft.clone())) } else { s.later.schedule.unread(draft) }
+    }
+}
+
+/// The draft of a due message is here. Send it when it did not change.
+pub fn read(mut s: fax.app.State, draft: str, result: Result<Option<(fax.gmail.DraftRef, str)>, fax.net.Error>) needs { fax.app.World } {
+    let found: Option<(fax.gmail.DraftRef, str)> = match result {
+        .Ok(f) => f.clone()
+        .Err(e) => { s.later.schedule.unread(draft); s.mail.status = "Scheduled message not checked: ${e.text()}"; return }
+    }
+    let message: Option<str> = if found is .Some(f) { .Some(f.0.message_id.clone()) } else { .None }
+    let at = now(s)
+    let .Some(verdict) = s.later.schedule.checked(draft, message, at) else { return }
+    match verdict {
+        .Send => if found is .Some(f) { send(mut s, f.0, f.1) }
+        .Changed => {
+            s.later.summaries.remove(draft)
+            tell(mut s, CHANGED, if found is .Some(_) { .Some(.Scheduled) } else { .None }, .Some(draft.clone()))
+        }
+        .Sent => went(mut s, draft, "Scheduled message sent")
+        .Ask => ()
+    }
+}
+
+/// Send the draft as Gmail has it, without the header of Fax. The record says "sending" before the
+/// request.
+fn send(mut s: fax.app.State, draft: fax.gmail.DraftRef, raw: str) needs { fax.app.World } {
+    let plain = fax.gmail.without_marker(raw)
+    if s.is_demo() { s.composer.outbox.push("threadId: ${draft.thread_id}\r\n$plain") }
+    s.later.schedule.sending(draft.id)
+    fax.draft_ui.ask(mut s, .SendDraft { draft: draft.clone(), raw: plain })
+}
+
+/// Gmail answered the send of a scheduled message.
+pub fn sent(mut s: fax.app.State, draft: str, error: Option<fax.net.Error>) needs { fax.app.World } {
+    let .Some(e) = error else {
+        let at = if s.later.schedule.get(draft) is .Some(x) { x.at } else { 0 }
+        let time = now(s)
+        s.later.schedule.sent(draft)
+        went(mut s, draft, if time - at >= LATE_NOTICE { "Scheduled message sent late, at ${fax.schedule.clock(time)}" } else { "Scheduled message sent" })
+        return
+    }
+    if e is .Unsure { .. } {
+        // The next check reads the draft before it tries again.
+        s.later.schedule.unsure(draft)
+        s.mail.status = e.text()
+        return
+    }
+    s.later.schedule.failed(draft, e.text())
+    s.mail.status = fax.draft_ui.not_sent(e)
+}
+
+fn went(mut s: fax.app.State, draft: str, text: str) needs { fax.app.World } {
+    s.later.summaries.remove(draft)
+    tell(mut s, text, .None, .None)
+    fax.draft_ui.load_count(mut s)
+    s.sync()
+}
+
+fn tell(mut s: fax.app.State, text: str, reopen: Option<fax.draft_ui.Reopen>, draft: Option<str>) {
+    s.tell_for(text, reopen, NOTICE)
+    s.later.notice_draft = draft.clone()
+}
+
+/// The recipients of a message for its row: the names, or else the addresses.
+fn recipients(to: str) -> str {
+    let names = fax.reply.addresses(to).map({ r => if r.name.is_empty() { r.email.clone() } else { r.name.clone() } })
+    if names.is_empty() { "No recipients" } else { std.text.join(names, ", ") }
+}
+
+/// The draft of a message that the user sent later is saved: add it to the schedule.
+pub fn add_scheduled(mut s: fax.app.State, draft: fax.gmail.DraftRef, at: i64, message: fax.compose.Outgoing) needs { fax.app.World } {
+    let from: Option<str> = .None
+    if message.from is .Some(f) { for r in fax.reply.addresses(f) { if from is .None { from = .Some(r.email.clone()) } } }
+    let time = now(s)
+    let text = match try s.later.schedule.add(fax.schedule.Entry { draft: draft.id.clone(), message: draft.message_id.clone(), at, from }, time) {
+        .Ok(_) => {
+            s.later.summaries.insert(draft.id.clone(), Summary { to: recipients(std.text.join(message.to, ", ")), subject: message.subject.clone() })
+            s.mail.status = ""
+            tell(mut s, "Scheduled for ${fax.schedule.label(at, time)}", .Some(.Unschedule), .Some(draft.id.clone()))
+            check(mut s)
+            return
+        }
+        .Err(.Past) => "Not scheduled: the time has passed. The message is in Drafts"
+        .Err(.Full) => "Not scheduled: Fax has 100 scheduled messages. The message is in Drafts"
+        .Err(_) => "Not scheduled. The message is in Drafts"
+    }
+    tell(mut s, text, .Some(.Drafts), .None)
+}
+
+/// Undo of the notice after "Send later", and Open after a changed draft: the message stays a draft
+/// and opens in the composer.
+pub fn reopen(mut s: fax.app.State) needs { fax.app.World } {
+    let .Some(draft) = s.later.notice_draft.take() else { return }
+    s.notice = .None
+    open(mut s, draft)
+}
+
+/// Cancel the schedule of a draft, if it has one. The message stays a draft. False while it goes.
+pub fn unschedule(mut s: fax.app.State, draft: str) -> bool needs { fax.app.World } {
+    if s.later.schedule.get(draft) is .None { return true }
+    let canceled = try s.later.schedule.cancel(draft)
+    if canceled is .Err(_) { s.mail.status = "This message is sending now"; return false }
+    s.later.summaries.remove(draft)
+    true
+}
+
+/// Cancel the schedule and open the draft in the composer, as Gmail web does.
+fn open(mut s: fax.app.State, draft: str) needs { fax.app.World } {
+    if s.composer.composer is .Some(_) { s.mail.status = "Close the open message first"; return }
+    if unschedule(mut s, draft) { fax.draft_ui.open_draft(mut s, .Some(draft.clone()), .None, false) }
+}
+
+fn send_now(mut s: fax.app.State, draft: str) needs { fax.app.World } {
+    let time = now(s)
+    let due = try s.later.schedule.send_now(draft, time)
+    if due is .Err(_) { s.mail.status = "This message is sending now" } else { check(mut s) }
+}
+
+/// A send runs, or its result is not known.
+pub fn sends(s: fax.app.State) -> bool { s.later.schedule.entries.any({ e => e.sending }) }
+
+// ---- the picker ----
+
+/// `⌘⇧↵` in the composer or in the reply box.
+pub fn choose(mut s: fax.app.State, owner: fax.send.Owner) needs { fax.app.World } {
+    if owner == .Reply { if s.thread() is .Some(_) { open_picker(mut s, .Reply) }; return }
+    let opened = false
+    fax.composer_ui.with(mut s) { mut c => opened = c.open_later() }
+    if opened { open_picker(mut s, .Composer) }
+}
+
+fn open_picker(mut s: fax.app.State, target: Target) needs { fax.app.World } {
+    let time = now(s)
+    let choices: Vec<Choice> = []
+    for (name, at) in fax.schedule.choices(time) { choices.push(Choice { name: name.clone(), at, label: fax.schedule.label(at, time) }) }
+    s.later.picker = .Some(Picker { target: target.clone(), now: time, zone: fax.schedule.zone(time), example: fax.schedule.example(time), choices })
+    s.later.focus = true
+}
+
+fn type_time(mut s: fax.app.State, text: str) needs { fax.app.World } {
+    let .Some(p) = s.later.picker.take() else { return }
+    let typed: Option<Typed> = .None
+    if !text.trim().is_empty() {
+        typed = .Some(match try fax.schedule.parse(text, p.now) {
+            .Ok(at) => Typed { text: fax.schedule.label(at, p.now), at: .Some(at), past: false }
+            .Err(e) => Typed { text: e.text.clone(), at: .None, past: e.text == fax.schedule.PAST }
+        })
+    }
+    s.later.picker = .Some(Picker { text: text.clone(), typed, failed: false, ..p })
+}
+
+fn enter(mut s: fax.app.State, mut cmds: ui.Cmds<fax.app.Msg>) needs { fax.app.World } {
+    let .Some(p) = s.later.picker.clone() else { return }
+    let at: Option<i64> = if p.typed is .Some(t) { t.at } else if p.highlight < p.choices.len() { .Some(p.choices[p.highlight].at) } else { .None }
+    if at is .Some(time) { pick(mut s, time, mut cmds) } else { s.later.picker = .Some(Picker { failed: true, ..p }) }
+}
+
+fn pick(mut s: fax.app.State, at: i64, mut cmds: ui.Cmds<fax.app.Msg>) needs { fax.app.World } {
+    let .Some(p) = s.later.picker.take() else { return }
+    cmds.focus(ui.NO_KEY)
+    match p.target {
+        .Composer => fax.composer_ui.schedule(mut s, at)
+        .Reply => fax.reply_ui.schedule(mut s, at)
+        .Draft(draft) => {
+            let time = now(s)
+            match try s.later.schedule.change(draft, at, time) {
+                .Ok(_) => { tell(mut s, "Scheduled for ${fax.schedule.label(at, time)}", .None, .None); check(mut s) }
+                .Err(.Past) => s.mail.status = fax.schedule.PAST.clone()
+                .Err(_) => s.mail.status = "This message is sending now"
+            }
+        }
+    }
+}
+
+// ---- after each message ----
+
+/// Make the texts for the drawing, start the timer, and give the focus to the picker.
+pub fn after(mut s: fax.app.State, mut cmds: ui.Cmds<fax.app.Msg>) needs { fax.app.World } {
+    // The composer closes its picker itself.
+    let gone = if s.later.picker is .Some(p) && p.target is .Composer { if s.composer.composer is .Some(c) { !c.later } else { true } } else { false }
+    if gone { s.later.picker = .None }
+    if s.later.focus {
+        s.later.focus = false
+        if s.later.picker is .Some(p) { cmds.focus(field(p.target)) }
+    }
+    describe(mut s)
+    if s.later.ticking || s.later.schedule.entries.is_empty() { return }
+    s.later.ticking = true
+    cmds.after(std.time.seconds(s.later.schedule.next(now(s)) ?? fax.schedule.CHECK), .Later(.Tick(s.session.number)))
+}
+
+fn texts(s: fax.app.State, draft: str) -> (str, str) {
+    let .Some(x) = s.later.summaries.get_view(draft) else { return ("Loading…", "") }
+    (x.to.clone(), if x.subject.is_empty() { "(no subject)" } else { x.subject.clone() })
+}
+
+fn describe(mut s: fax.app.State) needs { std.sys.Clock } {
+    s.later.rows = []
+    s.later.late = .None
+    if s.later.schedule.entries.is_empty() { s.later.highlight = 0; return }
+    s.later.highlight = std.num.min(s.later.highlight, s.later.schedule.entries.len() - 1)
+    let time = now(s)
+    for e in s.later.schedule.entries.clone() {
+        let (to, subject) = texts(s, e.draft)
+        let label = fax.schedule.label(e.at, time)
+        s.later.rows.push(Row {
+            draft: e.draft.clone(), to, subject, time: if e.sending { "Sending…" } else { label.clone() }, sends: "$label (${fax.schedule.zone(e.at)})"
+            from: e.from.clone(), asked: s.later.schedule.is_asked(e.draft)
+        })
+    }
+    let .Some((e, why)) = s.later.schedule.asked() else { return }
+    let (to, subject) = texts(s, e.draft)
+    let label = fax.schedule.label(e.at, time)
+    let (title, not) = match why {
+        .Late => ("A scheduled message is late", "")
+        .Failed(error) => ("A scheduled message was not sent", " and was not sent: $error")
+    }
+    s.later.late = .Some(Late { draft: e.draft, title, text: "This message was scheduled for $label$not. Send now, change the time, or keep as a draft.", to, subject })
+}
+
+/// Load the recipients and the subjects of the rows that do not have them. It runs when the view
+/// opens.
+pub fn load_summaries(mut s: fax.app.State) {
+    if !fax.draft_ui.has_store(s) { return }
+    for e in s.later.schedule.entries.clone() {
+        if s.later.summaries.contains(e.draft) || s.later.loading.contains(e.draft) { continue }
+        s.later.loading.insert(e.draft.clone())
+        fax.draft_ui.ask(mut s, .Summary(e.draft.clone()))
+    }
+}
+
+/// A draft for its row arrived, or an error.
+pub fn summary(mut s: fax.app.State, draft: str, found: Option<(str, str)>) {
+    s.later.loading.remove(draft)
+    if found is .Some(f) { s.later.summaries.insert(draft.clone(), Summary { to: recipients(f.0), subject: f.1.clone() }) }
+}
+
+// ---- the keys ----
+
+/// Escape. It closes the picker. The question about a late message waits for its answer.
+pub fn close(mut s: fax.app.State) -> bool {
+    let .Some(p) = s.later.picker.take() else { return s.later.schedule.asked() is .Some(_) }
+    if p.target is .Composer { fax.composer_ui.with(mut s) { mut c => c.later = false } }
+    true
+}
+
+/// The keys of the Scheduled view. They come before those of the thread.
+pub fn keys(s: fax.app.State, mut v: ui.View<fax.app.Msg>) {
+    let none = ui.Mods {}
+    v.key(.Char { ch: 'j' }, none, .Later(.Move(1)))
+    v.key(.Down, none, .Later(.Move(1)))
+    v.key(.Char { ch: 'k' }, none, .Later(.Move(-1)))
+    v.key(.Up, none, .Later(.Move(-1)))
+    if s.later.highlight >= s.later.rows.len() { return }
+    let draft = s.later.rows[s.later.highlight].draft
+    v.key(.Enter, none, .Later(.Open(draft.clone())))
+    v.key(.Char { ch: 't' }, none, .Later(.Time(draft.clone())))
+    v.key(.Char { ch: 's' }, none, .Later(.SendNow(draft.clone())))
+    v.key(.Backspace, none, .Later(.Keep(draft.clone())))
+}
+
+/// The picker of the composer is a part of the composer, so it covers nothing.
+pub fn covers(s: fax.app.State) -> bool {
+    if s.later.schedule.asked() is .Some(_) { return true }
+    if s.later.picker is .Some(p) { !(p.target is .Composer) } else { false }
+}
+
+// ---- the drawing ----
+
+pub fn draw(s: fax.app.State, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    let frame = fax.control.Frame { w: W, top: 96.0, subtle: true }
+    if s.later.picker is .Some(x) && !(x.target is .Composer) {
+        fax.control.dialog(mut v, p, "later", "Send later", frame, .Later(.Close), { mut v, p => card(x, p, mut v) })
+        return
+    }
+    let .Some(x) = s.later.late else { return }
+    let draft = x.draft
+    fax.control.dialog(mut v, p, "late", x.title, fax.control.Frame { w: 460.0, radius: 16.0, ..frame }, .Nothing, { mut v, p =>
+        v.key(.Char { ch: 's' }, ui.Mods {}, .Later(.SendNow(draft.clone())))
+        v.key(.Char { ch: 't' }, ui.Mods {}, .Later(.Time(draft.clone())))
+        v.key(.Char { ch: 'd' }, ui.Mods {}, .Later(.Keep(draft.clone())))
+        v.col("content", ui.Box { w: .Fill, h: .Hug, gap: 9.75, pad: ui.Insets.all(19.0) }) { mut v =>
+            v.row("title", ui.Box { w: .Fill, h: .Fixed(20.0), gap: 6.5, align: .Center }) { mut v =>
+                fax.draw.icon(mut v, "icon", "clock-alert", fax.draw.ICON, p.text_tertiary)
+                fax.draw.text(mut v, "text", x.title, fax.draw.Ink { color: p.text, face: ui.FACE_SEMIBOLD })
+            }
+            v.col("message", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                line(mut v, "to", x.to, fax.draw.Ink { color: p.text, face: ui.FACE_MEDIUM }, 420.0)
+                line(mut v, "subject", x.subject, fax.draw.Ink { color: p.text_secondary }, 420.0)
+            }
+            fax.control.paragraph(mut v, "text", x.text, p.text_secondary, 14.0, ui.FACE_REGULAR, 420.0)
+            v.row("buttons", ui.Box { w: .Fill, h: .Hug, gap: 6.5, justify: .End }) { mut v =>
+                action(mut v, p, "Keep as draft", "D", .Ghost, .Keep(draft.clone()))
+                action(mut v, p, "Change time", "T", .Outline, .Time(draft.clone()))
+                action(mut v, p, "Send now", "S", .Primary, .SendNow(draft.clone()))
+            }
+        }
+    })
+}
+
+/// One line of 20 points.
+fn line(mut v: ui.View<fax.app.Msg>, key: str, s: str, ink: fax.draw.Ink, room: f32) {
+    v.row(key, ui.Box { w: .Fill, h: .Fixed(20.0), align: .Center }) { mut v => fax.draw.text(mut v, "text", fax.draw.fit(mut v, s, ink, room), ink) }
+}
+
+fn action(mut v: ui.View<fax.app.Msg>, p: fax.theme.Palette, label: str, key: str, look: fax.control.Look, msg: Msg) {
+    fax.control.button(mut v, p, label, fax.control.Button { label: label.clone(), look }, .Later(msg.clone()))
+    fax.draw.tip(mut v, label, key)
+}
+
+/// The path of the field of the picker.
+fn field(target: Target) -> ui.Id {
+    let card = if target is .Composer { ui.key("root").child("compose popup").child("later") } else { ui.key("root").child("later").child("box") }
+    card.child("when").child("time")
+}
+
+/// The picker in the composer, above its footer.
+pub fn popup(s: fax.app.State, palette: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    let .Some(x) = s.later.picker else { return }
+    let p = fax.draw.over(palette, palette.menu)
+    let style = v.style(ui.Style {
+        bg: .Some(p.menu), border: .Some(p.border_strong), border_w: 1.0, radius: fax.theme.RADIUS_12, overlay: true
+        shadow_blur: 40.0, shadow_dy: 16.0, shadow_alpha: fax.draw.shade(if p.dark { 0.6 } else { 0.18 })
+    })
+    v.col("later", ui.Box { w: .Fixed(W), h: .Hug, style }) { mut v =>
+        v.on_click(.Nothing)
+        v.describe_click_label("Send later")
+        card(x, p, mut v)
+    }
+}
+
+fn card(x: Picker, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    let small = fax.draw.Ink { color: p.text_tertiary, pt: 12.0 }
+    // The edge of the box has one of the 4 points around the rows.
+    let side = ui.Insets.xy(3.0, 0.0)
+    v.col("choices", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { top: 3.0, ..side } }) { mut v =>
+        v.row("head", ui.Box { w: .Fill, h: .Fixed(28.0), align: .Center, pad: ui.Insets.xy(6.5, 0.0) }) { mut v =>
+            v.row("title", ui.Box { w: .Fill, h: .Hug }) { mut v => fax.draw.text(mut v, "text", "Send later", small) }
+            fax.draw.text(mut v, "zone", x.zone, small)
+        }
+        for i in 0..x.choices.len() {
+            let c = x.choices[i]
+            let on = i == x.highlight && x.typed is .None
+            let style = v.style(ui.Style { bg: if on { .Some(p.selected) } else { .None }, hover_bg: .Some(p.hover), pressed_bg: .Some(p.accent), radius: fax.theme.RADIUS_6 })
+            v.row("choice $i", ui.Box { w: .Fill, h: .Fixed(32.0), gap: 6.5, align: .Center, style, pad: ui.Insets.xy(6.5, 0.0) }) { mut v =>
+                v.on_click(.Later(.Pick(c.at)))
+                v.describe_click_label("${c.name}, ${c.label}")
+                v.row("name", ui.Box { w: .Fill, h: .Hug }) { mut v => fax.draw.text(mut v, "text", c.name, fax.draw.Ink { color: p.text }) }
+                fax.draw.text(mut v, "time", c.label, fax.draw.Ink { color: p.text_tertiary })
+            }
+        }
+        v.col("gap", ui.Box { w: .Fill, h: .Fixed(3.25) }) { mut _v => () }
+        fax.draw.hline(mut v, p)
+    }
+    v.col("when", ui.Box { w: .Fill, h: .Hug, gap: 3.25, pad: ui.Insets { left: 9.5, right: 9.5, top: 6.5, bottom: 3.25 } }) { mut v =>
+        line(mut v, "label", "Date and time", fax.draw.Ink { color: p.text_secondary }, W)
+        fax.control.field(mut v, p, "time", x.example, x.text, { move text => .Later(.Text(move text)) })
+        v.on_key(.Enter, ui.Mods {}, .Later(.Enter))
+        v.on_key(.Up, ui.Mods {}, .Later(.Step(-1)))
+        v.on_key(.Down, ui.Mods {}, .Later(.Step(1)))
+        if x.typed is .Some(t) {
+            // A time in the past is complete. Other text can be a part of a time.
+            let color = if t.at is .Some(_) { p.text_secondary } else if x.failed || t.past { p.destructive_text } else { p.text_tertiary }
+            fax.control.paragraph(mut v, "result", t.text, color, 12.0)
+        }
+    }
+    v.col("limits", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 9.5, right: 9.5, top: 3.25, bottom: 9.5 } }) { mut v =>
+        fax.control.paragraph(mut v, "text", LIMITS, p.text_tertiary, 12.0, ui.FACE_REGULAR, W - 21.0)
+    }
+}
+
+fn nothing(p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    v.col("empty", ui.Box { w: .Fill, h: .Fill, gap: 9.75, align: .Center, justify: .Center }) { mut v =>
+        fax.draw.icon(mut v, "icon", "calendar-clock", 26.0, p.text_quaternary)
+        fax.draw.text(mut v, "text", "No scheduled messages", fax.draw.Ink { color: p.text_tertiary })
+    }
+}
+
+/// The list of the Scheduled view: the recipients, the subject and the send time.
+pub fn list(s: fax.app.State, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    if s.later.rows.is_empty() { nothing(p, mut v); return }
+    let room = s.list_w() - 2.0 * (6.5 + 9.75)
+    v.scroll("scheduled", ui.Box { w: .Fill, h: .Fill, gap: 1.0, pad: ui.Insets.xy(6.5, 6.5) }) { mut v =>
+        for i in 0..s.later.rows.len() {
+            let x = s.later.rows[i]
+            let bg: Option<ui.Color> = if i == s.later.highlight { .Some(p.row_selected) } else { .None }
+            let style = v.style(ui.Style { bg, hover_bg: .Some(p.hover), pressed_bg: .Some(p.accent), radius: fax.theme.RADIUS_8 })
+            v.col("message ${x.draft}", ui.Box { w: .Fill, h: .Hug, gap: 2.0, style, pad: ui.Insets.xy(9.75, 10.0) }) { mut v =>
+                v.on_click(.Later(.Row(i)))
+                v.describe_click_label("${x.to}, ${x.subject}")
+                v.row("top", ui.Box { w: .Fill, h: .Fixed(20.0), gap: 6.5, align: .Center }) { mut v =>
+                    let small = fax.draw.Ink { color: if x.asked { p.destructive_text } else { p.text_tertiary }, pt: 12.0 }
+                    line(mut v, "to", x.to, fax.draw.Ink { color: p.text, face: ui.FACE_MEDIUM }, room - 6.5 - v.measure_text(x.time, fax.draw.font(small)))
+                    fax.draw.text(mut v, "time", x.time, small)
+                }
+                line(mut v, "subject", x.subject, fax.draw.Ink { color: p.text_secondary }, room)
+            }
+        }
+    }
+}
+
+/// The pane of the Scheduled view: the highlighted message and its actions.
+pub fn detail(s: fax.app.State, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    v.col("detail", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        if s.later.highlight >= s.later.rows.len() { nothing(p, mut v); return }
+        let x = s.later.rows[s.later.highlight]
+        let room = s.panel_w() - s.list_w() - 1.0 - 48.0
+        v.col("message", ui.Box { w: .Fill, h: .Hug, gap: 13.0, pad: ui.Insets.all(24.0) }) { mut v =>
+            fax.control.paragraph(mut v, "subject", x.subject, p.text, fax.theme.TEXT_TITLE, ui.FACE_SEMIBOLD, room)
+            v.col("facts", ui.Box { w: .Fill, h: .Hug, gap: 6.5 }) { mut v =>
+                fact(mut v, p, "To", x.to, room)
+                if x.from is .Some(from) { fact(mut v, p, "From", from, room) }
+                fact(mut v, p, "Sends", x.sends, room)
+            }
+            v.row("actions", ui.Box { w: .Fill, h: .Hug, gap: 6.5 }) { mut v =>
+                action(mut v, p, "Open", "↵", .Outline, .Open(x.draft.clone()))
+                action(mut v, p, "Change time", "T", .Outline, .Time(x.draft.clone()))
+                action(mut v, p, "Send now", "S", .Outline, .SendNow(x.draft.clone()))
+                action(mut v, p, "Cancel", "⌫", .Outline, .Keep(x.draft.clone()))
+            }
+            fax.control.paragraph(mut v, "limits", "$LIMITS Open and Cancel keep the message as a draft.", p.text_tertiary, 12.0, ui.FACE_REGULAR, room)
+        }
+    }
+}
+
+fn fact(mut v: ui.View<fax.app.Msg>, p: fax.theme.Palette, label: str, value: str, room: f32) {
+    v.row(label, ui.Box { w: .Fill, h: .Hug, gap: 9.75 }) { mut v =>
+        v.row("label", ui.Box { w: .Fixed(72.0), h: .Fixed(20.0), align: .Center }) { mut v => fax.draw.text(mut v, "text", label, fax.draw.Ink { color: p.text_tertiary }) }
+        fax.control.paragraph(mut v, "value", value, p.text, 14.0, ui.FACE_REGULAR, room - 81.75)
+    }
+}
+
+// ---- the scenes ----
+
+fn play_step(mut s: fax.app.State, step: Step) needs { fax.app.World } {
+    match step {
+        .Clock(seconds) => { s.later.offset = fax.schedule.today(fax.dates.now(), 9 * 3600 + 30 * 60) + seconds - fax.dates.now(); check(mut s) }
+        .Scheduled => {
+            let time = now(s)
+            for (reference, raw, wait, from) in fax.demo.scheduled() {
+                fax.draft_ui.demo_drafts(mut s, [(reference.clone(), raw.clone())])
+                if (try s.later.schedule.add(fax.schedule.Entry { draft: reference.id.clone(), message: reference.message_id.clone(), at: time + wait, from: from.clone() }, time)) is .Err(_) { tell(mut s, "Not scheduled", .None, .None) }
+                let m = fax.gmail.open_raw(reference, raw).message
+                summary(mut s, reference.id, .Some((m.to.clone(), m.subject.clone())))
+            }
+        }
+        .Changes(id) => for d in mut s.drafts.demo.drafts { if d.0.id == id { d.0.message_id.push("-web") } }
+    }
+}

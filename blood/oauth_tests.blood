@@ -1,0 +1,88 @@
+namespace fax.oauth
+
+fn config() -> fax.config.Config {
+    fax.config.Config { google_client_id: "client", google_client_secret: "secret", client_from: .Keychain, own: false, typesafe_api_key: .None, jev_key_from: .None }
+}
+
+fn answer(status: u16, body: str) needs { fax.os.HttpTape } {
+    fax.os.HttpTape.push(.Some(fax.os.Reply { status, body: std.bytes.of_str(body) }))
+}
+
+fn token_json(access: str, scope: str) -> str {
+    "{\"access_token\": \"$access\", \"expires_in\": 3600, \"refresh_token\": \"r\", \"scope\": \"$scope\", \"token_type\": \"Bearer\"}"
+}
+
+test "a token without a scope of fax needs a new sign in" {
+    assert !has_required(.Some(REQUIRED[0]))
+    // The scopes of the photo, of IMAP and of the calendar are not required.
+    assert has_required(.Some("${REQUIRED[1]} ${REQUIRED[0]}"))
+    assert has_required(.Some(all_scopes()))
+    assert has_required(.None)
+}
+
+test "a sign in asks for all scopes" {
+    provide { std.sys.Random.Live } {
+        let login = begin_login(config(), 5000)?
+        for s in [REQUIRED[0], REQUIRED[1], PROFILE_SCOPE, MAIL_SCOPE, CALENDAR_SCOPE] { assert login.url.contains(fax.net.encode(s)) }
+        assert login.url.contains("redirect_uri=http%3A%2F%2F127.0.0.1%3A5000")
+        assert !login.url.contains(login.verifier) && !login.url.contains("secret")
+    }
+}
+
+test "the browser brings the code only with the state of the sign in" {
+    let login = Login { verifier: "v", state: "s1", redirect_uri: "http://127.0.0.1:1", url: "" }
+    assert login.read("GET /?state=s1&code=4%2F0Ab HTTP/1.1") == .Code("4/0Ab")
+    assert login.read("GET /?state=other&code=4 HTTP/1.1") == .Refused("OAuth state mismatch")
+    assert login.read("GET /?error=access_denied&state=s1 HTTP/1.1") == .Refused("Google refused the sign-in: access_denied")
+    assert login.read("GET /favicon.ico HTTP/1.1") == .NotIt
+    assert login.read("") == .NotIt
+    assert page(.NotIt).starts_with("HTTP/1.1 404")
+    assert page(.Code("x")).ends_with("You can close this tab.")
+}
+
+test "a sign in with a cleared box fails" {
+    provide { fax.os.Http.Script, std.sys.Clock.Test } {
+        let login = Login { verifier: "v", state: "s", redirect_uri: "http://127.0.0.1:1", url: "" }
+        answer(200, token_json("a", REQUIRED[0]))
+        assert (try login.finish(config(), "code")) == .Err(.Other(BOX_CLEARED))
+        answer(200, token_json("a", all_scopes()))
+        assert (try login.finish(config(), "co/de")) == .Ok("r")
+        assert fax.os.HttpTape.sent()[1].contains("code=co%2Fde&code_verifier=v")
+    }
+}
+
+test "a token is valid for its lifetime and not after a clock that went back" {
+    let second: i64 = 1_000_000_000
+    assert valid(10 * second, 60, 10 * second)
+    assert valid(10 * second, 60, 69 * second)
+    assert !valid(10 * second, 60, 70 * second)
+    assert !valid(10 * second, 60, 9 * second)
+}
+
+test "a token stays until it expires or gmail refuses it" {
+    provide { fax.os.Http.Script, std.sys.Clock.Test } {
+        let a = auth(config(), "refresh")
+        answer(200, token_json("one", all_scopes()))
+        assert a.access_token()? == "one"
+        assert a.access_token()? == "one"
+        assert fax.os.HttpTape.sent().len() == 1
+        // Another thread renewed it already.
+        assert a.renew("older")? == "one"
+        answer(200, token_json("two", all_scopes()))
+        assert a.renew("one")? == "two"
+        std.sys.Clock.Test.advance(std.time.seconds(3541))
+        answer(200, token_json("three", all_scopes()))
+        assert a.access_token()? == "three"
+        assert a.permits(MAIL_SCOPE)? && !a.permits("other")?
+    }
+}
+
+test "a revoked session says so" {
+    provide { fax.os.Http.Script, std.sys.Clock.Test } {
+        let a = auth(config(), "refresh")
+        answer(400, "{\"error\": \"invalid_grant\"}")
+        assert (try a.access_token()) == .Err(.Other(fax.net.REVOKED))
+        answer(200, token_json("one", REQUIRED[0]))
+        assert (try a.access_token()) == .Err(.Other(fax.net.NEW_PERMISSION))
+    }
+}

@@ -1,0 +1,326 @@
+/// Draws the window from its state.
+namespace fax.draw
+
+const APP_ICON: str = "fax."
+
+@derive(Copy)
+pub struct Ink { pub color: ui.Color, pub pt: f32 = 14.0, pub face: u8 = ui.FACE_REGULAR }
+
+pub fn font(ink: Ink) -> ui.Font {
+    let f = ui.Font.sized(ink.pt, ink.face)
+    f.tabular_digits = true
+    f
+}
+
+pub fn text(mut v: ui.View<fax.app.Msg>, key: str, s: str, ink: Ink) {
+    let style = v.style(ui.Style { color: .Some(ink.color), font: font(ink) })
+    v.text(key, s, style)
+}
+
+/// The part of `s` that fits in `width`, with an ellipsis. A text of Blood wraps instead.
+pub fn fit(mut v: ui.View<fax.app.Msg>, s: str, ink: Ink, width: f32) -> str {
+    if width <= 0.0 { return "" }
+    // The narrowest letters have about a fifth of the size, so the rest of a long text cannot show.
+    let short = fax.jev.first_chars(s, (width * 5.0 / ink.pt).to_u64() + 1)
+    if short.len() == s.len() && v.measure_text(s, font(ink)) <= width { return s.clone() }
+    let low: u64 = 0
+    let high: u64 = short.len()
+    while low + 1 < high {
+        let mid = (low + high) / 2
+        let at = mid
+        // Not inside of a character.
+        while at > low && short.byte(at) & 0xc0 == 0x80 { at -= 1 }
+        if at == low { low = mid; continue }
+        if v.measure_text("${short[0..at].trim()}…", font(ink)) <= width { low = at } else { high = at }
+    }
+    while low > 0 && low < short.len() && short.byte(low) & 0xc0 == 0x80 { low -= 1 }
+    "${short[0..low].trim()}…"
+}
+
+pub fn icon(mut v: ui.View<fax.app.Msg>, key: str, name: str, size: f32, color: ui.Color) {
+    v.icon(key, "$APP_ICON$name", ui.Size { w: size, h: size }, ui.IconSpec { pt_size: size, tint: .Color { color } })
+}
+
+/// The size of the icons.
+pub const ICON: f32 = 13.0
+
+/// Shows the name and the key of the thing just drawn while the pointer is on it. Call it directly
+/// after the container of the thing.
+pub fn tip(mut v: ui.View<fax.app.Msg>, text: str, key: str) {
+    v.on_input { move e => match e.kind {
+        .Move => .Send(.Tip(.Some(fax.app.Tip { text: text.clone(), key: key.clone(), x: e.rect.x, y: e.rect.y, w: e.rect.w, h: e.rect.h })))
+        .Leave => .Send(.Tip(.None))
+        _ => .Pass
+    } }
+}
+
+/// A button with one icon. `key` shows in its tooltip only.
+pub fn icon_button(mut v: ui.View<fax.app.Msg>, p: fax.theme.Palette, name: str, label: str, key: str, color: ui.Color, msg: fax.app.Msg, size: f32 = 28.0, on: bool = false) {
+    let style = v.style(ui.Style { bg: if on { .Some(p.selected) } else { .None }, radius: fax.theme.RADIUS_6, hover_bg: .Some(p.selected), pressed_bg: .Some(p.accent) })
+    v.row(label, ui.Box { style, ..slot(size, size) }) { mut v =>
+        v.on_click(msg.clone())
+        v.describe_click_label(label)
+        icon(mut v, "icon", name, ICON, color)
+    }
+    tip(mut v, label, key)
+}
+
+/// A key: in a menu row, a footer or a tooltip.
+pub fn kbd(mut v: ui.View<fax.app.Msg>, p: fax.theme.Palette, key: str) {
+    let style = v.style(ui.Style { bg: .Some(p.selected), border: .Some(p.border), border_w: 1.0, radius: 4.0 })
+    v.row("kbd $key", ui.Box { w: .Hug, min_w: 18.0, h: .Fixed(18.0), align: .Center, justify: .Center, pad: ui.Insets.xy(5.0, 0.0), style }) { mut v =>
+        text(mut v, "key", key, Ink { color: p.text_tertiary, pt: 12.0, face: ui.FACE_MEDIUM })
+    }
+}
+
+/// The tooltip has the text color as its fill.
+fn tooltip(s: fax.app.State, t: fax.app.Tip, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    let ink = Ink { color: p.bg, pt: 12.0, face: ui.FACE_MEDIUM }
+    let name = fit(mut v, t.text, ink, 320.0)
+    let key_w = if t.key.is_empty() { 0.0 } else { 8.0 + std.num.max(v.measure_text(t.key, font(ink)) + 8.0, 18.0) }
+    let w = v.measure_text(name, font(ink)) + key_w + 16.0
+    let left = std.num.clamp(t.x + (t.w - w) / 2.0, 8.0, std.num.max(s.w - w - 8.0, 8.0))
+    let below = t.y + t.h + 6.0
+    let top = if below + 28.0 > s.h { t.y - 34.0 } else { below }
+    v.col("tip", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left, top } }) { mut v =>
+        let style = v.style(ui.Style { bg: .Some(p.text), radius: fax.theme.RADIUS_6 })
+        v.row("box", ui.Box { w: .Hug, h: .Fixed(28.0), gap: 8.0, align: .Center, style, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+            text(mut v, "name", name, ink)
+            if t.key.is_empty() { return }
+            let chip = v.style(ui.Style { bg: .Some(ui.Color.over_srgb(p.text, p.bg, 0.2)), radius: 4.0 })
+            v.row("key", ui.Box { w: .Hug, min_w: 18.0, h: .Fixed(18.0), align: .Center, justify: .Center, pad: ui.Insets.xy(4.0, 0.0), style: chip }) { mut v => text(mut v, "text", t.key, ink) }
+        }
+    }
+}
+
+pub fn dot(mut v: ui.View<fax.app.Msg>, key: str, color: ui.Color) {
+    let style = v.style(ui.Style { bg: .Some(color), radius: 4.0 })
+    v.col(key, ui.Box { w: .Fixed(6.5), h: .Fixed(6.5), style }) { mut _v => () }
+}
+
+pub fn act(kind: fax.actions.Kind, id: Option<str>) -> fax.app.Msg { .Act { kind: kind.clone(), id: id.clone() } }
+
+/// A box with a thing in its center.
+pub fn slot(w: f32, h: f32) -> ui.Box { ui.Box { w: .Fixed(w), h: .Fixed(h), align: .Center, justify: .Center } }
+
+pub fn separator(mut v: ui.View<fax.app.Msg>, p: fax.theme.Palette, key: str) {
+    let line = v.style(ui.Style { bg: .Some(p.border) })
+    v.row(key, slot(9.0, 16.0)) { mut v => v.col("line", ui.Box { w: .Fixed(1.0), h: .Fixed(16.0), style: line }) { mut _v => () } }
+}
+
+pub fn category_color(p: fax.theme.Palette, c: fax.jev.Category) -> ui.Color {
+    match c {
+        .Newsletter => p.blue
+        .Promotion => p.gold
+        .Receipt => p.green
+        .Notification => p.yellow
+        .Social => p.violet
+        .Calendar => p.red
+        .Update => p.text_tertiary
+    }
+}
+
+/// The color that the user gave the label in Gmail.
+pub fn label_color(p: fax.theme.Palette, label: fax.gmail.Label) -> ui.Color {
+    let .Some(hex) = label.color else { return p.text_tertiary }
+    let digits = fax.text.strip_prefix(hex, "#") ?? hex.clone()
+    if digits.len() != 6 { return p.text_tertiary }
+    let rgb: u32 = 0
+    for i in 0..6 {
+        let .Some(d) = fax.text.hex_value(digits.byte(i)) else { return p.text_tertiary }
+        rgb = rgb * 16 + d.to_u32()
+    }
+    ui.Color.from_rgb(rgb, 1.0)
+}
+
+pub fn pill(mut v: ui.View<fax.app.Msg>, p: fax.theme.Palette, key: str, name: str, color: ui.Color, dim: bool = false) {
+    let style = v.style(ui.Style { border: .Some(p.border_strong), border_w: 1.0, radius: 8.125, pad: ui.Insets.xy(7.5, 0.0) })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(16.25), gap: 6.0, align: .Center, style }) { mut v =>
+        dot(mut v, "dot", color)
+        text(mut v, "name", name, Ink { color: if dim { p.text_tertiary } else { p.text_secondary }, pt: 12.0 })
+    }
+}
+
+/// The square with the logo of a sender, or else with the first letter.
+pub fn tile(mut v: ui.View<fax.app.Msg>, p: fax.theme.Palette, s: fax.app.State, name: str, email: str, size: f32) {
+    if fax.logo_ui.of(s, email) is .Some(logo) {
+        // The edge is over the logo, so that it does not show as a ring around a dark logo.
+        let edge = v.style(ui.Style { border: .Some(s.palette().border), border_w: 1.0, radius: size * 0.25 })
+        v.stack("tile", slot(size, size)) { mut v =>
+            v.image("logo", ui.Size { w: size, h: size }, logo)
+            v.col("edge", ui.Box { style: edge, ..slot(size, size) }) { mut _v => () }
+        }
+        return
+    }
+    let (fill, ink) = p.tile(if email.is_empty() { name } else { email })
+    let style = v.style(ui.Style { bg: .Some(fill), radius: size * 0.25 })
+    v.row("tile", ui.Box { style, ..slot(size, size) }) { mut v =>
+        text(mut v, "initial", fax.mail_html.initial(name, email), Ink { color: ink, pt: if size > 24.0 { 12.0 } else { 11.0 }, face: ui.FACE_SEMIBOLD })
+    }
+}
+
+/// The opacity that makes black in linear light as dark as `alpha` makes it in sRGB.
+pub fn shade(alpha: f32) -> f32 { 1.0 - std.f64.pow(1.0 - alpha.to_f64(), 2.2).to_f32() }
+
+/// A black scrim that is as dark as in sRGB.
+pub fn dim(scrim: ui.Color) -> ui.Color { ui.Color.from_rgb(0x000000, shade(scrim.a)) }
+
+/// The palette with its translucent colors mixed over `base`. Blood blends them in linear light,
+/// and then a line of 8 % white is a bright line.
+pub fn over(p: fax.theme.Palette, base: ui.Color) -> fax.theme.Palette {
+    fax.theme.Palette {
+        row_selected: ui.Color.over_srgb(base, p.row_selected, p.row_selected.a)
+        hover: ui.Color.over_srgb(base, p.hover, p.hover.a)
+        selected: ui.Color.over_srgb(base, p.selected, p.selected.a)
+        accent: ui.Color.over_srgb(base, p.accent, p.accent.a)
+        sidebar_active: ui.Color.over_srgb(base, p.sidebar_active, p.sidebar_active.a)
+        border: ui.Color.over_srgb(base, p.border, p.border.a)
+        border_strong: ui.Color.over_srgb(base, p.border_strong, p.border_strong.a)
+        field: ui.Color.over_srgb(base, p.field, p.field.a)
+        field_border: ui.Color.over_srgb(base, p.field_border, p.field_border.a)
+        control_border: ui.Color.over_srgb(base, p.control_border, p.control_border.a)
+        ..p
+    }
+}
+
+pub fn draw(s: fax.app.State, mut v: ui.View<fax.app.Msg>) {
+    let p = s.palette()
+    let ground = v.style(ui.Style { bg: .Some(p.window) })
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: ground }) { mut v =>
+        v.row("main", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            if s.signed_in() { sidebar(s, over(p.on_window(), p.bg), mut v) }
+            panel(s, over(p, p.panel), mut v)
+        }
+        if fax.unified.notice(s) is .Some(n) { if s.drafts.confirm is .None { notice(s, n, over(p, p.menu), mut v) } }
+        fax.reply_ui.popups(s, p, mut v)
+        fax.composer_ui.draw(s, p, mut v)
+        dialogs(s, p, mut v)
+        if s.tip is .Some(t) { if s.tip_shows { tooltip(s, t, p, mut v) } }
+    }
+    keys(s, mut v)
+}
+
+/// The dialogs, with the top one at the end. Each one also has a line in `State.dialog_open` and in
+/// `State.escape`.
+fn dialogs(s: fax.app.State, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    fax.draft_ui.draw(s, p, mut v)
+    fax.label_ui.draw(s, p, mut v)
+    fax.command_ui.draw(s, p, mut v)
+    fax.files_ui.draw(s, p, mut v)
+    fax.smart_ui.draw(s, p, mut v)
+    fax.log_ui.draw(s, p, mut v)
+    fax.outbox_ui.draw(s, p, mut v)
+    fax.sync_ui.draw(s, p, mut v)
+    fax.setup_file_ui.draw(s, p, mut v)
+    fax.signature_ui.draw(s, p, mut v)
+    fax.label_edit_ui.draw(s, p, mut v)
+    fax.filter_ui.draw(s, p, mut v)
+    fax.later_ui.draw(s, p, mut v)
+    fax.template_ui.draw(s, p, mut v)
+    fax.feedback_ui.draw(s, p, mut v)
+    if s.question is .Some(q) { fax.confirm.draw(s, q, p, mut v) }
+    fax.context_ui.draw(s, p, mut v)
+    fax.account_ui.draw(s, p, mut v)
+}
+
+/// The key of a typed character. Blood gives a capital letter with Shift. The keyboard layout says if
+/// another character needs Shift.
+pub fn typed(mut v: ui.View<fax.app.Msg>, ch: u32, msg: fax.app.Msg) {
+    let capital = ch >= 'A' && ch <= 'Z'
+    if !capital { v.key(.Char { ch }, ui.Mods {}, msg.clone()) }
+    if capital || ch < 'a' || ch > 'z' { v.key(.Char { ch }, ui.Mods { shift: true }, msg.clone()) }
+}
+
+/// The keys of the window. A focused field takes the keys that type before these.
+fn keys(s: fax.app.State, mut v: ui.View<fax.app.Msg>) {
+    let none = ui.Mods {}
+    let cmd = ui.Mods { cmd: true }
+    if !s.dialog_open() && fax.reply_ui.popup_keys(s, mut v) { return }
+    v.key(.Escape, none, .Escape)
+    if s.dialog_open() { return }
+    for_all_pages(s, mut v)
+    v.key(.Char { ch: ',' }, cmd, .Settings(.Toggle))
+    v.key(.Char { ch: 'r' }, cmd, .Sync)
+    if !s.signed_in() || s.settings is .Some(_) { return }
+    // The question about a draft waits for its answer.
+    if s.drafts.confirm is .Some(_) { v.key(.Enter, none, .Drafts(.Confirm)); return }
+    if s.view is .Scheduled { fax.later_ui.keys(s, mut v) }
+    v.key(.Char { ch: 'j' }, none, .Step(1))
+    v.key(.Down, none, .Step(1))
+    v.key(.Char { ch: 'k' }, none, .Step(-1))
+    v.key(.Up, none, .Step(-1))
+    v.key(.Char { ch: 'z' }, none, .Undo)
+    for_mail(s, mut v)
+    if s.mail.selected is .Some(_) {
+        // In Trash and in Spam, `#` and `!` take the thread back out, as the buttons do.
+        let (trashed, spam) = if s.thread() is .Some(t) { (t.in_trash(), t.has_label(fax.gmail.SPAM)) } else { (false, false) }
+        typed(mut v, 'e', act(.Archive, .None))
+        typed(mut v, 'E', act(.MoveToInbox, .None))
+        typed(mut v, '#', act(if trashed { .Restore } else { .Delete }, .None))
+        typed(mut v, '!', act(if spam { .NotSpam } else { .Spam }, .None))
+        typed(mut v, 'U', act(.MarkUnread, .None))
+        typed(mut v, 'I', act(.MarkRead, .None))
+        typed(mut v, 's', act(.Star, .None))
+        typed(mut v, ';', .Fold)
+    } else if s.closed is .Some(id) {
+        v.key(.Enter, none, .Open(id.clone()))
+    }
+}
+
+/// The keys of the features that also work on the settings page.
+fn for_all_pages(s: fax.app.State, mut v: ui.View<fax.app.Msg>) {
+    fax.account_ui.keys(s, mut v)
+    fax.command_ui.keys(s, mut v)
+    fax.feedback_ui.keys(s, mut v)
+    fax.setup_file_ui.keys(s, mut v)
+    fax.update_ui.keys(s, mut v)
+}
+
+/// The keys of the features for the list and the thread. The first one that asks for a key gets it.
+fn for_mail(s: fax.app.State, mut v: ui.View<fax.app.Msg>) {
+    fax.draft_ui.keys(s, mut v)
+    fax.select_ui.keys(s, mut v)
+    fax.invite_ui.keys(s, mut v)
+    fax.composer_ui.keys(s, mut v)
+    fax.search_ui.keys(s, mut v)
+    fax.reply_ui.keys(s, mut v)
+    fax.label_ui.keys(s, mut v)
+    fax.smart_ui.keys(s, mut v)
+    fax.log_ui.keys(s, mut v)
+    fax.sync_ui.keys(s, mut v)
+    fax.outbox_ui.keys(s, mut v)
+    fax.label_edit_ui.keys(s, mut v)
+    fax.filter_ui.keys(s, mut v)
+    fax.files_ui.keys(s, mut v)
+}
+
+/// A box at the bottom of the list. The web view would cover a wider place.
+pub fn over_list(s: fax.app.State, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>, key: str, gap: f32, button: bool, body: (mut ui.View<fax.app.Msg>) -> ()) {
+    let pad = ui.Insets { left: fax.app.SIDEBAR, right: s.w - fax.app.SIDEBAR - s.list_w(), bottom: 24.0 }
+    v.col(key, ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, pad }) { mut v =>
+        let style = v.style(ui.Style { bg: .Some(p.menu), border: .Some(p.border_strong), border_w: 1.0, radius: fax.theme.RADIUS_12, shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: fax.draw.shade(0.3) })
+        v.row("box", ui.Box { w: .Hug, h: .Fixed(36.0), gap, align: .Center, style, pad: ui.Insets { left: 12.0, right: if button { 4.0 } else { 12.0 } } }) { mut v => body(mut v) }
+    }
+}
+
+/// The message about the last action.
+fn notice(s: fax.app.State, n: fax.app.Notice, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    let (label, key, msg): (str, str, fax.app.Msg) = if n.reopen is .Some(r) { if r.undoes() { ("Undo", "Z", .Undo) } else { ("Open", "O", .Drafts(.Reopen)) } }
+        else if n.undo is .Some(_) { ("Undo", "Z", .Undo) } else { ("", "", .Nothing) }
+    over_list(s, p, mut v, "notice", if n.reveal is .Some(_) { 12.0 } else { 8.0 }, !label.is_empty() || n.reveal is .Some(_)) { mut v =>
+        v.describe_live_polite()
+        text(mut v, "text", n.text, Ink { color: p.text })
+        if n.reveal is .Some(_) {
+            fax.control.button(mut v, fax.draw.over(p, p.menu), "reveal", fax.control.Button { label: "Show in Finder", look: .Ghost, small: true, color: .Some(p.text) }, .Files(.Reveal))
+            tip(mut v, "Show in Finder", "⌥⌘R")
+        }
+        if label.is_empty() { return }
+        let ghost = v.style(ui.Style { hover_bg: .Some(p.selected), radius: fax.theme.RADIUS_8 })
+        v.row("undo", ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, style: ghost, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+            v.on_click(msg.clone())
+            v.describe_click_label(label)
+            text(mut v, "label", label, Ink { color: p.text, face: ui.FACE_MEDIUM })
+        }
+        tip(mut v, label, key)
+    }
+}

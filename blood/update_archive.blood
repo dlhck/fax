@@ -1,0 +1,200 @@
+/// The archive of a release: `Fax.tar.gz`, a ustar archive of `Fax.app`. Each entry is hostile
+/// input. The reader writes only regular files and directories below `Fax.app/` in the target
+/// directory, and refuses all other entries.
+namespace fax.update
+
+/// The top directory of the archive.
+pub const APP: str = "Fax.app"
+/// The maximum of all file sizes together.
+pub const UNPACKED_LIMIT: u64 = 419_430_400
+/// The maximum number of entries.
+pub const ENTRY_LIMIT: u64 = 10_000
+/// The maximum length of a path in bytes. Ustar allows 255.
+const PATH_LIMIT: u64 = 255
+const BLOCK: u64 = 512
+/// The bytes that one step reads or gives, so that the unpacked archive is never in memory.
+const PIECE: u64 = 65_536
+
+/// The unpacked bytes of the archive, piece by piece.
+struct Unpacked { decoder: std.compress.gzip.Decoder, fed: u64 = 0, out: Vec<u8> = [], at: u64 = 0 }
+
+/// The number of bytes that are ready at `u.at`, at most `want`. Zero at the end of the archive.
+fn Unpacked.ready(mut u: Unpacked, archive: [u8], want: u64) -> u64 fails { std.compress.gzip.Error } {
+    if want == 0 { return 0 }
+    if u.at == u.out.len() {
+        u.out.clear()
+        u.at = 0
+    }
+    while u.out.is_empty() {
+        // An empty input gives the bytes that the last step left.
+        let (_, left) = u.decoder.push_bounded(b"", PIECE, mut u.out)?
+        if left > 0 { break }
+        if u.fed == archive.len {
+            if u.decoder.is_finished() { return 0 }
+            let _ = u.decoder.finish_bounded(PIECE, mut u.out)?
+            continue
+        }
+        let next = std.num.min(archive.len, u.fed + PIECE)
+        let _ = u.decoder.push_bounded(archive[u.fed..next], PIECE, mut u.out)?
+        u.fed = next
+    }
+    std.num.min(want, u.out.len() - u.at)
+}
+
+/// The next block. `.None` when the archive ends before its end.
+fn Unpacked.block(mut u: Unpacked, archive: [u8]) -> Option<Vec<u8>> {
+    let block: Vec<u8> = []
+    while block.len() < BLOCK {
+        let n: Option<u64> = try u.ready(archive, BLOCK - block.len())
+        let count = n ?? 0
+        if count == 0 { return .None }
+        for b in u.out[u.at..u.at + count] { block.push(b) }
+        u.at += count
+    }
+    .Some(block)
+}
+
+/// Writes the next `size` bytes to `fd`. False when the archive ends before.
+fn Unpacked.write_to(mut u: Unpacked, archive: [u8], fd: std.os.Fd, size: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.compress.gzip.Error } {
+    let left = size
+    while left > 0 {
+        let count = u.ready(archive, left)?
+        if count == 0 { return false }
+        std.sys.Fs.write_all(fd, u.out[u.at..u.at + count])?
+        u.at += count
+        left -= count
+    }
+    true
+}
+
+/// Writes the entries of the gzip data `archive` into `into`, which must be an empty directory.
+/// Returns the path of `Fax.app` in it.
+pub fn extract(archive: [u8], into: str) -> str needs { std.sys.Fs } fails { Problem } {
+    let input = Unpacked { decoder: std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: std.u64.MAX }) }
+    let paths: Map<str, bool> = Map.new()
+    let total: u64 = 0
+    while true {
+        let .Some(header) = input.block(archive) else { fail Problem { text: "The archive ends early" } }
+        if is_zero(header) { break }
+        let entry = parse_entry(header)?
+        if paths.contains(entry.path) { fail Problem { text: "The archive has two entries with one path" } }
+        paths.insert(entry.path.clone(), true)
+        if paths.len() > ENTRY_LIMIT { fail Problem { text: "The archive has more than $ENTRY_LIMIT entries" } }
+        let target = std.path.join(into, entry.path)
+        match entry.kind {
+            .Directory => {
+                let made = try std.sys.Fs.create_dir_mode(target, 0o755)
+                if made is .Err(_) { fail Problem { text: "Cannot make ${entry.path}" } }
+            },
+            .File { size, executable } => {
+                total += size
+                if total > UNPACKED_LIMIT { fail Problem { text: "The archive unpacks to more than $UNPACKED_LIMIT bytes" } }
+                write_entry(mut input, archive, target, entry.path, size, executable)?
+                let padding = (BLOCK - size % BLOCK) % BLOCK
+                while padding > 0 {
+                    let n: Option<u64> = try input.ready(archive, padding)
+                    let count = n ?? 0
+                    if count == 0 { break }
+                    input.at += count
+                    padding -= count
+                }
+            },
+        }
+    }
+    let app = std.path.join(into, APP)
+    let stat: Option<std.sys.Stat> = try std.sys.Fs.stat(app)
+    if !paths.contains(APP) || !(stat is .Some(s) && s.kind is .Dir) { fail Problem { text: "The archive has no $APP directory" } }
+    app
+}
+
+fn write_entry(mut input: Unpacked, archive: [u8], target: str, path: str, size: u64, executable: bool) needs { std.sys.Fs } fails { Problem } {
+    // The parent must be an entry before it, so that no directory gets a mode that the archive did
+    // not give.
+    let mode: u32 = if executable { 0o755 } else { 0o644 }
+    let fd = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(target), .CreateNew, mode)? } catch {
+        std.sys.IoError { .. } => fail Problem { text: "Cannot write $path" },
+    }
+    let copied: Option<bool> = try input.write_to(archive, fd, size)
+    let closed = try std.sys.Fs.close(move fd)
+    if copied is .Some(false) { fail Problem { text: "The data of $path is shorter than its size" } }
+    if copied is .None || closed is .Err(_) { fail Problem { text: "Fax cannot unpack $path" } }
+}
+
+fn is_zero(block: [u8]) -> bool {
+    for b in block { if b != 0 { return false } }
+    true
+}
+
+@derive(Copy)
+enum EntryKind { Directory, File { size: u64, executable: bool } }
+
+struct Entry { path: str, kind: EntryKind }
+
+fn parse_entry(header: [u8]) -> Entry fails { Problem } {
+    if header[257..262] != b"ustar" { fail Problem { text: "The archive is not a ustar archive" } }
+    // The checksum counts its own field as spaces.
+    let sum: u64 = 8 * 32
+    for i in 0..BLOCK { if i < 148 || i >= 156 { sum += header[i].to_u64() } }
+    if octal(header[148..156])? != sum { fail Problem { text: "An entry of the archive has a bad checksum" } }
+    let prefix = path_field(header[345..500])?
+    let name = path_field(header[0..100])?
+    let path = checked_path(if prefix.is_empty() { name } else { "$prefix/$name" })?
+    let flag = header[156]
+    if flag == '5' { return Entry { path, kind: .Directory } }
+    if flag != '0' && flag != 0 { fail Problem { text: "The archive has a link or a special file: ${fax.text.one_line(path)}" } }
+    Entry { path, kind: .File { size: octal(header[124..136])?, executable: octal(header[100..108])? & 0o111 != 0 } }
+}
+
+fn path_field(field: [u8]) -> str fails { Problem } {
+    let end: u64 = 0
+    while end < field.len && field[end] != 0 { end += 1 }
+    match try std.text.from_utf8_slice(field[0..end]) {
+        .Ok(text) => text.clone(),
+        .Err(_) => fail Problem { text: "A path in the archive is not UTF-8" },
+    }
+}
+
+/// A relative path below `Fax.app`, without `.`, `..` or empty parts. A trailing slash of a
+/// directory is allowed.
+fn checked_path(path: str) -> str fails { Problem } {
+    if path.len > PATH_LIMIT { fail Problem { text: "A path in the archive is too long" } }
+    let trimmed = fax.text.strip_suffix(path, "/") ?? path.clone()
+    let bad = trimmed != APP && !trimmed.starts_with("$APP/")
+    for part in trimmed.split("/") { if part.is_empty() || part == "." || part == ".." { bad = true } }
+    if bad { fail Problem { text: "The archive has a path outside $APP: ${fax.text.one_line(path)}" } }
+    trimmed
+}
+
+/// A number field: octal digits, ended by a NUL or spaces.
+fn octal(field: [u8]) -> u64 fails { Problem } {
+    let start: u64 = 0
+    let end = field.len
+    while start < end && (field[start] == 0 || field[start] == ' ') { start += 1 }
+    while end > start && (field[end - 1] == 0 || field[end - 1] == ' ') { end -= 1 }
+    let n: u64 = 0
+    for b in field[start..end] {
+        if b < '0' || b > '7' { fail Problem { text: "An entry of the archive has a bad number field" } }
+        n = n * 8 + (b - '0').to_u64()
+    }
+    if start == end { fail Problem { text: "An entry of the archive has a bad number field" } }
+    n
+}
+
+/// The string value of `key` in an XML property list, as `scripts/build-app` writes it. Another
+/// format gives `.None`.
+pub fn plist_string(plist: str, key: str) -> Option<str> {
+    let (_, after) = fax.text.split_once(plist, "<key>$key</key>")?
+    let text = fax.text.strip_prefix(after.trim(), "<string>")?
+    let (value, _) = fax.text.split_once(text, "</string>")?
+    if value.contains("<") || value.contains("&") { return .None }
+    .Some(value.clone())
+}
+
+/// The version and the bundle id in `Contents/Info.plist` of `app`.
+pub fn bundle_info(app: str) -> (str, str) needs { std.sys.Fs } fails { Problem } {
+    let .Some(plist) = fax.os.read(std.path.join(app, "Contents/Info.plist")) else { fail Problem { text: "The app has no Info.plist" } }
+    let version = plist_string(plist, "CFBundleShortVersionString")
+    let id = plist_string(plist, "CFBundleIdentifier")
+    if version is .Some(v) && id is .Some(i) { return (v.clone(), i.clone()) }
+    fail Problem { text: "The Info.plist of the app has no version or no bundle id" }
+}

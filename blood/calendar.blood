@@ -1,0 +1,351 @@
+/// The answers to calendar invites, with the Google Calendar API and the scope `calendar.events`
+/// (`oauth.CALENDAR_SCOPE`). Fax sends these requests, all on the primary calendar of the user:
+///
+/// - `events.list` with `iCalUID` finds the event of an open invite and the answer of the user.
+/// - `events.list` with `timeMin` and `timeMax` gets the events of the day of an open invite
+///   (`day`). The `fields` mask and `maxAttendees=1` keep the reply to the time, the title, the
+///   status, the transparency and the answer of the user.
+/// - `events.patch` with `attendeesOmitted` changes only the attendee entry of the user: the
+///   answer and the note. With `sendUpdates=all`, Google Calendar sends the answer to the
+///   organizer, as Gmail web does.
+///
+/// Fax never deletes an event. The Calendar API has its own quota, so these requests do not count
+/// against the Gmail budget. A session of demo mode sends no request.
+namespace fax.calendar
+
+const EVENTS: str = "https://www.googleapis.com/calendar/v3/calendars/primary/events"
+
+/// The event of an invite in the calendar of the user.
+@derive(Eq, Show)
+pub struct Event {
+    pub id: str
+    /// The address of the attendee entry of the user (`self`). It can be an alias.
+    pub email: str
+    pub answer: fax.ics.Answer
+    /// `start.dateTime` and `end.dateTime` in Unix seconds. An event of a whole day has none.
+    pub start: Option<i64> = .None
+    pub end: Option<i64> = .None
+    /// The attendance of the user is optional.
+    pub optional: bool = false
+    /// The note of the user to the organizer, or empty.
+    pub comment: str = ""
+}
+
+/// An event of the agenda of a day.
+@derive(Eq, Show)
+pub struct Item {
+    /// `iCalUID`. The event of an invite has the `UID` of the invite.
+    pub uid: str
+    /// `summary` as text of one line. It is hostile input.
+    pub title: str
+    pub span: Span
+    /// `transparency` is `transparent`: the event does not block the time.
+    pub free: bool
+}
+
+/// The time of an event.
+@derive(Copy, Eq, Show)
+pub enum Span {
+    /// An event of whole days: the first day, and the day after the last day.
+    Days(std.time.Date, std.time.Date),
+    /// The start and the end in Unix seconds.
+    Time(i64, i64),
+}
+
+/// The fields of the agenda: no addresses, descriptions or links.
+const DAY_FIELDS: str = "items(iCalUID,summary,status,transparency,start,end,attendees(self,responseStatus))"
+
+/// The result of the search for the event of an invite.
+@derive(Eq, Show)
+pub enum Found {
+    Event(Event),
+    /// The calendar has no such event, or the organizer cancelled it.
+    Missing,
+    /// The event has no attendee entry of the user, for example when the user is the organizer or
+    /// a group got the invite.
+    NotInvited,
+}
+
+/// The Google reasons of a project without the Calendar API (HTTP 403).
+const API_OFF: [str; 2] = ["accessNotConfigured", "SERVICE_DISABLED"]
+
+/// Why the search for an event failed. Its text is for the log: it has no event data and no text
+/// of the reply.
+@derive(Eq, Show)
+pub enum Failure {
+    /// Google answered with an error: the status and the Google reason.
+    Http(u16, str),
+    /// Fax did not get an access token.
+    Auth,
+    /// The reply is not JSON: the category of the error.
+    Parse(str),
+    /// The request got no answer.
+    Network,
+    /// Demo mode, which sends no request.
+    Offline,
+}
+
+/// The Calendar API is off in the Google Cloud project of the client.
+pub fn Failure.api_off(f: Failure) -> bool { f is .Http(status, reason) && status == 403 && fax.text.one_of(reason, API_OFF) }
+
+pub fn Failure.text(f: Failure) -> str {
+    match f {
+        .Http(status, reason) => if reason.is_empty() { "HTTP $status" } else { "HTTP $status $reason" },
+        .Auth => "auth",
+        .Parse(category) => "parse $category",
+        .Network => "network",
+        .Offline => "offline",
+    }
+}
+
+/// The failure of an error reply: the status and the Google reason only. The reason is
+/// `error.errors[].reason`, `error.details[].reason` or `error.status`. A reason of `API_OFF`
+/// comes first. It keeps only letters, digits and `_`, so the reply cannot write other text into
+/// the log.
+fn refused(status: u16, body: str) -> Failure {
+    let reasons: Vec<str> = []
+    let parsed: Option<std.json.Value> = try std.json.Value.parse(body)
+    if parsed is .Some(reply) && reply.get_view("error") is .Some(error) {
+        for key in ["errors", "details"] {
+            for entry in entries(error, key) { if field(entry, "reason") is .Some(reason) { reasons.push(reason) } }
+        }
+        if field(error, "status") is .Some(reason) { reasons.push(reason) }
+    }
+    let reason: str = if reasons.is_empty() { "" } else { reasons[0].clone() }
+    for r in reasons {
+        if fax.text.one_of(r, API_OFF) {
+            reason = r.clone()
+            break
+        }
+    }
+    let short: str = ""
+    for i in 0..reason.len() {
+        let b = reason.byte(i)
+        if short.len() < 64 && (fax.text.is_alnum(b) || b == '_') { short.push_scalar(b.to_u32()) }
+    }
+    .Http(status, short)
+}
+
+/// The list `key` of an object, or an empty list.
+fn entries(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let .Some(list) = v.get_view(key) else { return out }
+    for i in 0..list.len() { if list.at_view(i) is .Some(entry) { out.push(entry.to_owned()) } }
+    out
+}
+
+fn field(v: std.json.Value, key: str) -> Option<str> {
+    let found = v.get_view(key)?
+    let text = found.as_str()?
+    .Some(text.clone())
+}
+
+fn flag(v: std.json.Value, key: str) -> bool { v.get_view(key) is .Some(found) && found.as_bool() == .Some(true) }
+
+/// True when the session has the scope of the answers.
+pub fn permitted(g: fax.gmail.Gmail) -> bool needs { fax.os.Http, std.sys.Clock } fails { fax.net.Error } {
+    g.permits(fax.oauth.CALENDAR_SCOPE)?
+}
+
+/// Finds the event with the `UID` of the invite. One `events.list`.
+pub fn find(g: fax.gmail.Gmail, uid: str) -> Found needs { fax.gmail.Web } fails { Failure } {
+    parse(list(g, [("iCalUID", uid.clone()), ("maxResults", "10")])?)?
+}
+
+/// The events of the user from `from` to `to`, in the order of their start. One `events.list`. A
+/// repeating event comes as its instances.
+pub fn day(g: fax.gmail.Gmail, from: i64, to: i64) -> Vec<Item> needs { fax.gmail.Web } fails { Failure } {
+    let body = list(g, [
+        ("timeMin", rfc3339(from)),
+        ("timeMax", rfc3339(to)),
+        ("singleEvents", "true"),
+        ("orderBy", "startTime"),
+        ("maxAttendees", "1"),
+        ("maxResults", "250"),
+        ("fields", DAY_FIELDS),
+    ])?
+    items(json_of(body)?)
+}
+
+fn rfc3339(at: i64) -> str { std.time.format_civil(fax.ics.utc(at), "%Y-%m-%dT%H:%M:%SZ") }
+
+/// Remembers the last error reply. `net.call` keeps only a part of it.
+layer Watched(last: std.sync.Shared<std.sync.Mutex<Option<Failure>>>): fax.os.Http needs { fax.os.Http } {
+    fn send(r: fax.os.Request) -> fax.os.Reply fails { fax.os.NoAnswer } {
+        let reply = fax.os.Http.send(r)?
+        if reply.status < 200 || reply.status > 299 {
+            let failure = refused(reply.status, std.text.from_utf8_lossy(reply.body))
+            std.sync.Shared.with_mutex(last) { mut l => l = .Some(failure.clone()) }
+        }
+        reply
+    }
+}
+
+/// The body of one `events.list` with `query`.
+fn list(g: fax.gmail.Gmail, query: Vec<(str, str)>) -> str needs { fax.gmail.Web } fails { Failure } {
+    let url: str = EVENTS.clone()
+    for i in 0..query.len() { url.push("${if i == 0 { "?" } else { "&" }}${query[i].0}=${fax.net.encode(query[i].1)}") }
+    let last = std.sync.Shared.new_mutex<Option<Failure>>(.None)
+    defer std.sync.Shared.release_mutex(move last)
+    let token = token_of(g, .None)?
+    let result = try watched_call(last, url, token)
+    if result is .Err(.Unauthorized(_)) {
+        std.sys.Stdio.eprintln("fax: gmail refused the access token, getting a new one")
+        let next = token_of(g, .Some(token))?
+        result = try watched_call(last, url, next)
+    }
+    match result {
+        .Ok(body) => body.clone(),
+        .Err(e) => {
+            if e.not_reached() { fail .Network }
+            let seen: Option<Failure> = std.sync.Shared.with_mutex(last) { mut l => l.clone() }
+            fail seen ?? .Network
+        }
+    }
+}
+
+fn token_of(g: fax.gmail.Gmail, refused: Option<str>) -> str needs { fax.os.Http, std.sys.Clock } fails { Failure } {
+    match try g.token(refused) {
+        .Ok(token) => token.clone(),
+        .Err(e) => {
+            if e.text() == "Demo mode has no network" { fail .Offline }
+            fail .Auth
+        }
+    }
+}
+
+fn watched_call(last: std.sync.Shared<std.sync.Mutex<Option<Failure>>>, url: str, token: str) -> str
+    needs { fax.gmail.Web } fails { fax.net.Error } {
+    let tally = fax.net.Tally { calendar: true }
+    provide { Watched(last) } {
+        (fax.net.call(true, .Short, mut tally, signed(fax.os.Request { url: url.clone() }, token))?).body
+    }
+}
+
+fn signed(r: fax.os.Request, token: str) -> fax.os.Request {
+    let out = r.clone()
+    out.headers.push(("Authorization", "Bearer $token"))
+    out
+}
+
+/// The event of the body of an `events.list` reply.
+fn parse(body: str) -> Found fails { Failure } { found(json_of(body)?) }
+
+/// The JSON of a reply. The failure has the category of the error only.
+fn json_of(body: str) -> std.json.Value fails { Failure } {
+    match try std.json.Value.parse(body) {
+        .Ok(v) => v.clone(),
+        .Err(e) => fail .Parse(if e.found == .End { "eof" } else { "syntax" }),
+    }
+}
+
+/// The events of an `events.list` reply for the agenda. A cancelled event, an event that the user
+/// declined and an event without a time do not show.
+fn items(list: std.json.Value) -> Vec<Item> {
+    let out: Vec<Item> = []
+    for item in entries(list, "items") {
+        if field(item, "status") == .Some("cancelled") { continue }
+        let declined = false
+        for a in entries(item, "attendees") {
+            if flag(a, "self") && field(a, "responseStatus") == .Some("declined") { declined = true }
+        }
+        if declined { continue }
+        let .Some(span) = span(item) else { continue }
+        out.push(Item {
+            uid: field(item, "iCalUID") ?? "",
+            title: fax.ics.clean(field(item, "summary") ?? ""),
+            span,
+            free: field(item, "transparency") == .Some("transparent"),
+        })
+    }
+    out
+}
+
+/// The time of an event: `dateTime`, or else `date` for whole days. The end date of whole days is
+/// the day after the last day.
+fn span(item: std.json.Value) -> Option<Span> {
+    if time(item, "start") is .Some(start) {
+        return .Some(.Time(start, std.num.max(time(item, "end") ?? start, start)))
+    }
+    let first = date(item, "start")?
+    if date(item, "end") is .Some(after) && std.time.days_from_civil(after) > std.time.days_from_civil(first) {
+        return .Some(.Days(first, after))
+    }
+    .Some(.Days(first, std.time.add_days_checked(first, 1)?))
+}
+
+fn date(item: std.json.Value, key: str) -> Option<std.time.Date> {
+    let value = item.get_view(key)?
+    let text = field(value, "date")?
+    let day: Option<std.time.Date> = try std.time.parse_date(text)
+    day
+}
+
+/// The instant of `dateTime` in the `start` or the `end` of an event.
+fn time(item: std.json.Value, key: str) -> Option<i64> {
+    let value = item.get_view(key)?
+    let text = field(value, "dateTime")?
+    let at: Option<std.time.Timestamp> = try std.time.parse_rfc3339(text)
+    .Some((at?).ns.div_floor(1_000_000_000))
+}
+
+/// Sets the answer of the user, with the note `comment`. One `events.patch`. It is not sent again
+/// after a failure that does not tell if Google did it, because the organizer would get the
+/// answer twice.
+pub fn answer(g: fax.gmail.Gmail, event: Event, answer: fax.ics.Answer, comment: str) needs { fax.gmail.Web } fails { fax.net.Error } {
+    let r = fax.os.Request {
+        method: "PATCH",
+        url: "$EVENTS/${fax.net.encode(event.id)}?sendUpdates=all",
+        headers: [("Content-Type", "application/json")],
+        body: std.bytes.of_str(std.json.encode(patch(event.email, answer, comment, event.optional))),
+    }
+    let tally = fax.net.Tally { calendar: true }
+    let token = g.token(.None)?
+    match try fax.net.call(false, .Short, mut tally, signed(r, token)) {
+        .Ok(_) => return,
+        .Err(e) => if !(e is .Unauthorized(_)) { fail e.clone() },
+    }
+    std.sys.Stdio.eprintln("fax: gmail refused the access token, getting a new one")
+    let next = g.token(.Some(token))?
+    let _ = fax.net.call(false, .Short, mut tally, signed(r, next))?
+}
+
+/// The body of the patch: only the attendee entry of the user. With `attendeesOmitted`, the other
+/// attendees stay as they are. The entry has the note and the optional flag, so that the patch
+/// keeps them. An empty note removes the note.
+fn patch(email: str, answer: fax.ics.Answer, comment: str, optional: bool) -> std.json.Value {
+    let me = std.json.object()
+    me.push("email", .Str { value: email.clone() })
+    me.push("responseStatus", .Str { value: answer.api() })
+    me.push("comment", .Str { value: comment.clone() })
+    if optional { me.push("optional", .Bool { value: true }) }
+    let out = std.json.object()
+    out.push("attendeesOmitted", .Bool { value: true })
+    let list: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    list.push(me.finish())
+    out.push("attendees", .List { items: list })
+    out.finish()
+}
+
+/// The event of an `events.list` answer.
+fn found(list: std.json.Value) -> Found {
+    for event in entries(list, "items") {
+        if field(event, "status") == .Some("cancelled") { continue }
+        let .Some(id) = field(event, "id") else { return .NotInvited }
+        for me in entries(event, "attendees") {
+            if !flag(me, "self") { continue }
+            let .Some(email) = field(me, "email") else { return .NotInvited }
+            return .Event(Event {
+                id,
+                email,
+                answer: fax.ics.answer_of(field(me, "responseStatus") ?? ""),
+                start: time(event, "start"),
+                end: time(event, "end"),
+                optional: flag(me, "optional"),
+                comment: fax.ics.clean(field(me, "comment") ?? ""),
+            })
+        }
+        return .NotInvited
+    }
+    .Missing
+}

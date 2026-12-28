@@ -1,0 +1,137 @@
+/// The worker threads. See `fax.jobs` for the work.
+namespace fax.jobs
+
+/// Pieces of work at the same time. The caching run and the replay can take one each for long.
+const WORKERS: u64 = 8
+
+/// Wakes the window loop from another thread.
+pub shareable service Wake {
+    /// The file descriptor that the window loop watches.
+    fn fd() -> i32
+    fn wake()
+    fn drain()
+}
+
+priv shareable extern service Pipe {
+    fn wake_fd() -> i32 = "fax_wake_fd"
+    fn wake_now() = "fax_wake"
+    fn wake_drain() = "fax_wake_drain"
+}
+
+pub layer Wake.Native: Wake needs { Pipe } {
+    fn fd() -> i32 { Pipe.wake_fd() }
+    fn wake() { Pipe.wake_now() }
+    fn drain() { Pipe.wake_drain() }
+}
+
+/// An answer and the session that asked for it. The caller drops the answers of a session that
+/// ended.
+pub struct Answer { pub session: u64, pub event: Event }
+
+linear struct Task { g: fax.gmail.Gmail, now: std.sync.Shared<std.sync.Mutex<Now>>, session: u64, work: Work }
+
+linear struct Worker {
+    tasks: std.sync.Receiver<Task>
+    answers: std.sync.Sink<Answer>
+}
+
+/// The worker threads of the app. They live as long as the app does, and each task brings the
+/// session that it is for.
+pub linear struct Pool {
+    tasks: std.sync.Channel<Task>
+    answers: std.sync.Channel<Answer>
+    threads: Vec<std.sys.Thread<()>>
+    /// The connections of `Pool.listen`.
+    listeners: Vec<std.sys.Thread<()>>
+}
+
+/// Starts the workers. They use the services of the caller.
+pub fn Pool.start() -> Pool needs { std.sys.Threads, World, Wake } {
+    let tasks = std.sync.Channel.unbounded<Task>()
+    let answers = std.sync.Channel.unbounded<Answer>()
+    let threads: Vec<std.sys.Thread<()>> = Vec.new_linear()
+    std.sync.Channel.with_receiver(tasks) { r =>
+        for _ in 0..WORKERS {
+            let w = Worker { tasks: r.share(), answers: answers.sink() }
+            match move std.sys.Thread.spawn(move w, std.sys.Thread.Options {}, { move w => serve(move w) }) {
+                .Ok(t) => threads.push_linear(move t),
+                // With fewer workers, the app is slower.
+                .Err(e) => { let std.sys.Thread.SpawnError { arg, .. } = move e; stop(move arg) },
+            }
+        }
+    }
+    Pool { tasks, answers, threads, listeners: Vec.new_linear() }
+}
+
+fn stop(move w: Worker) {
+    let Worker { tasks, answers } = move w
+    std.sync.Receiver.release(move tasks)
+    std.sync.Sink.release(move answers)
+}
+
+/// Works until the queue closes.
+fn serve(move w: Worker) needs { World, Wake } {
+    loop {
+        let task = match move try w.tasks.recv() { .Ok(t) => move t, .Err(_) => break }
+        let Task { g, now, session, work } = move task
+        let event = perform(g, work, now)
+        g.release()
+        std.sync.Shared.release_mutex(move now)
+        let _ = w.answers.send(Answer { session, event })
+        Wake.wake()
+    }
+    stop(move w)
+}
+
+/// The connection of a session.
+pub linear struct Line {
+    pub session: u64
+    g: fax.gmail.Gmail
+    now: std.sync.Shared<std.sync.Mutex<Now>>
+}
+
+pub fn Line.open(session: u64, auth: fax.oauth.Auth) -> Line {
+    Line { session, g: fax.gmail.connect(auth), now: std.sync.Shared.new_mutex<Now>(Now {}) }
+}
+
+/// Tells the running jobs of the session about a change of the state.
+pub fn Line.tell(l: Line, change: (mut Now) -> ()) { std.sync.Shared.with_mutex(l.now) { mut n => change(mut n) } }
+
+/// Ends the session. The work that runs keeps its own share.
+pub fn Line.close(move l: Line) {
+    let Line { g, now, .. } = move l
+    // A sync or a sign-in that still runs stops.
+    std.sync.Shared.with_mutex(now) { mut n => n = Now { ended: true } }
+    std.sync.Shared.release_mutex(move now)
+    g.stop()
+    g.release()
+}
+
+/// Gives the work of a session to the workers.
+pub fn Pool.send(p: Pool, l: Line, move work: Vec<Work>) {
+    for w in move work {
+        match move p.tasks.send(Task { g: l.g.share(), now: std.sync.Shared.share(l.now), session: l.session, work: w }) {
+            .Ok(_) => {},
+            .Err(e) => match move e { .Full(t) => release(move t), .Closed(t) => release(move t) },
+        }
+    }
+}
+
+fn release(move t: Task) { let Task { g, now, .. } = move t; g.release(); std.sync.Shared.release_mutex(move now) }
+
+/// The answers that arrived.
+pub fn Pool.answers(p: Pool) -> Vec<Answer> {
+    let out: Vec<Answer> = []
+    let _ = p.answers.drain(mut out)
+    out
+}
+
+/// Ends the workers after their running requests. Before it, close the lines and call `Tls.end`.
+pub fn Pool.close(move p: Pool) {
+    let Pool { tasks, answers, threads, listeners } = move p
+    tasks.close()
+    std.sync.Channel.close_drain(move tasks) { move t => release(move t) }
+    threads.drain_with { move t => t.join() }
+    listeners.drain_with { move t => t.join() }
+    std.sync.Channel.release(move answers)
+}

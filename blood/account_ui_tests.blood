@@ -1,0 +1,261 @@
+namespace fax.account_ui
+
+const ONE: fax.accounts.Account = fax.accounts.Account { number: 1 }
+const TWO: fax.accounts.Account = fax.accounts.Account { number: 2 }
+const THREE: fax.accounts.Account = fax.accounts.Account { number: 3 }
+
+fn address(n: u32) -> str { "user$n@example.com" }
+
+/// Sign in without a network. Account n has n unread threads.
+fn sign_in(mut s: fax.app.State, n: u32) needs { fax.app.World } {
+    s.session.on = true
+    s.session.number += 1
+    s.session.config = config("app", false)
+    s.me = address(n)
+    let mails: Vec<fax.gmail.Fetched> = []
+    for i in 0..n {
+        let m = fax.gmail.parse_rfc822("From: Mara <mara@example.com>\nSubject: t$n$i\n\nHi")
+        m.id = "t$n$i-1"
+        m.unread = true
+        m.label_ids = ["INBOX", "UNREAD"]
+        mails.push(fax.gmail.Fetched { thread: fax.gmail.Thread { id: "t$n$i", messages: [m] }, history_id: "1", full: true })
+    }
+    list(mut s, mails)
+}
+
+/// Gmail answers with these threads.
+pub fn list(mut s: fax.app.State, mails: Vec<fax.gmail.Fetched>) needs { fax.app.World } {
+    s.sync()
+    let run = if s.mail.run is .Some(r) { r.id } else { 0 }
+    let listed = mails.map({ m => fax.gmail.ThreadRef { id: m.thread.id.clone(), history_id: m.history_id.clone() } })
+    fax.session.take(mut s, .Listed { run, listed, next: .None })
+    if !mails.is_empty() { fax.session.take(mut s, .Piece { run, asked: mails.len(), fetched: mails.clone(), error: .None }) }
+}
+
+fn config(id: str, own: bool) -> Option<fax.config.Config> {
+    .Some(fax.config.Config { google_client_id: id.clone(), google_client_secret: "secret", client_from: .Keychain, own, typesafe_api_key: .None, jev_key_from: .None })
+}
+
+/// `count` accounts that are signed in.
+pub fn several(count: u32) -> fax.app.State needs { fax.app.World, std.sys.Env.TestControl } {
+    std.sys.Env.Test.set("HOME", "/home")
+    let entries: Vec<fax.accounts.Entry> = []
+    for i in 0..count { entries.push(fax.accounts.Entry { account: fax.accounts.Account { number: i + 1 }, address: address(i + 1) }) }
+    let s = fax.app.State.new()
+    s.accounts.hub.directory = fax.accounts.with(entries)
+    sign_in(mut s, 1)
+    for i in 1..count {
+        let o = another(mut s, fax.accounts.Account { number: i + 1 })
+        sign_in(mut o, i + 1)
+        s.accounts.hub.others.push(move o)
+        within(mut s, i.to_u64() - 1, { mut s => report(mut s) })
+    }
+    report(mut s)
+    s
+}
+
+fn listed(s: fax.app.State) -> str { std.text.join(s.accounts.hub.directory.entries.map({ e => "${e.account.number}" }), " ") }
+fn unread(s: fax.app.State) -> u64 {
+    let n: u64 = 0
+    for e in s.accounts.hub.directory.entries { n += e.live.unread }
+    n
+}
+
+struct Bench { s: fax.app.State, got: Vec<fax.app.Msg> = [] }
+
+/// The messages of a key in the drawn window.
+fn pressed(s: fax.app.State, key: ui.KeyIn, mods: ui.Mods) -> Vec<fax.app.Msg> {
+    let w = ui.Scene.open<fax.app.Msg>(64, 1280.0, 800.0)
+    let b = Bench { s: s.clone() }
+    let _ = w.step_with(b, mut ui.FakeShell {}, ui.OutlineText {}, { b, mut v => fax.draw.draw(b.s, mut v) })
+    w.input_with(mut b, .Key { key, mods }, { b, mut v => fax.draw.draw(b.s, mut v) }, { mut b, move m, move cmds => b.got.push(m); move cmds })
+    b.got
+}
+
+pub fn press(mut s: fax.app.State, key: ui.KeyIn, mods: ui.Mods) needs { fax.app.World } {
+    let msgs = pressed(s, key, mods)
+    fax.app.play(mut s, msgs)
+}
+
+const CMD: ui.Mods = ui.Mods { cmd: true }
+
+test "the keys and the menu change the account" {
+    provide { fax.app.Fake } {
+        let s = several(3)
+        press(mut s, .Char { ch: '2' }, CMD)
+        assert s.session.account == TWO && s.me == address(2) && s.mail.listed.len() == 2
+        // No account has this number.
+        press(mut s, .Char { ch: '4' }, CMD)
+        assert s.session.account == TWO
+        // The highlight starts at the account that shows.
+        fax.app.play(mut s, [.Accounts(.Open)])
+        assert s.accounts.menu == .Some(1)
+        press(mut s, .Down, ui.Mods {})
+        press(mut s, .Enter, ui.Mods {})
+        assert s.session.account == THREE && s.accounts.menu is .None
+        press(mut s, .Char { ch: '1' }, CMD)
+        assert s.session.account == ONE && s.accounts.hub.others.len() == 2
+    }
+}
+
+test "the highlight wraps, and escape closes the menu" {
+    provide { fax.app.Fake } {
+        let s = several(2)
+        fax.app.play(mut s, [.Accounts(.Open)])
+        press(mut s, .Up, ui.Mods {})
+        assert s.accounts.menu == .Some(2)
+        press(mut s, .Char { ch: 'j' }, ui.Mods {})
+        assert s.accounts.menu == .Some(0)
+        press(mut s, .Escape, ui.Mods {})
+        assert s.accounts.menu is .None && s.session.account == ONE
+    }
+}
+
+test "an answer goes to the account that asked, and the window stays" {
+    provide { fax.app.Fake } {
+        let s = several(2)
+        fax.app.play(mut s, [.Size { w: 1000.0, h: 600.0 }])
+        let session = s.accounts.hub.others[0].session.number
+        assert session != s.session.number
+        fax.app.play(mut s, [.Accounts(.Elsewhere { session, event: .Aliases([fax.gmail.Alias { email: address(2), name: "Bo Two", primary: true }]) })])
+        assert s.session.account == ONE && s.name.is_empty()
+        assert s.accounts.hub.directory.get(TWO) is .Some(e) && e.live.name == "Bo Two"
+        fax.app.play(mut s, [.Accounts(.Show(TWO))])
+        assert s.name == "Bo Two" && s.w == 1000.0 && s.session.number == session
+        // A session that ended has no state.
+        fax.app.play(mut s, [.Accounts(.Elsewhere { session: 77, event: .Labels { me: .Some("x"), labels: [] } })])
+        assert s.me == address(2)
+    }
+}
+
+test "the way back from a new account leaves nothing" {
+    provide { fax.app.Fake } {
+        let s = several(2)
+        fax.app.play(mut s, [.Accounts(.Choose(2))])
+        assert s.session.account == THREE && listed(s) == "1 2" && !s.signed_in()
+        press(mut s, .Char { ch: '1' }, CMD)
+        assert s.session.account == ONE && s.accounts.hub.others.len() == 1
+    }
+}
+
+fn signed(address: str) -> fax.app.Msg {
+    let c = config("app", false) ?? fax.config.Config { google_client_id: "", google_client_secret: "", client_from: .Env, own: false, typesafe_api_key: .None, jev_key_from: .None }
+    .Answer(.SignedIn { config: c, token: fax.login.Token { token: "token", address: address.clone() } })
+}
+
+test "one address signs in one time" {
+    provide { fax.app.Fake } {
+        let s = several(2)
+        fax.app.play(mut s, [.Accounts(.Choose(2))])
+        fax.app.play(mut s, [signed("User2@example.com")])
+        assert s.mail.status == "User2@example.com is already in Fax" && !s.session.on && listed(s) == "1 2"
+        fax.app.play(mut s, [signed("new@example.com")])
+        assert s.session.on && listed(s) == "1 2 3"
+    }
+}
+
+test "a sign-out removes only its account" {
+    provide { fax.app.Fake } {
+        let s = several(3)
+        assert unread(s) == 6
+        fax.app.play(mut s, [.Settings(.Toggle), .Question(.Ask(.SignOut))])
+        press(mut s, .Enter, ui.Mods {})
+        assert listed(s) == "2 3" && s.session.account == TWO && s.session.on && unread(s) == 5
+        assert s.accounts.hub.others.len() == 1 && s.settings is .None
+    }
+}
+
+test "the last account stays in the list after its sign-out" {
+    provide { fax.app.Fake } {
+        let s = several(1)
+        fax.app.play(mut s, [.Question(.Ask(.SignOut)), .Question(.Confirm)])
+        assert listed(s) == "1" && s.session.account == ONE && !s.session.on
+    }
+}
+
+test "without the client of the app, only an account with its own client stays" {
+    provide { fax.app.Fake } {
+        let s = several(3)
+        s.accounts.hub.others[0].session.config = config("own", true)
+        fax.app.play(mut s, [.Question(.Ask(.RemoveClient)), .Question(.Confirm)])
+        assert listed(s) == "1 2" && s.session.account == ONE && !s.session.on
+        assert s.accounts.hub.others.len() == 1 && s.accounts.hub.others[0].session.on
+        assert s.mail.status == "Google client removed" && s.session.config is .None
+    }
+}
+
+test "a new client is for one account while another uses the client of the app" {
+    provide { fax.app.Fake } {
+        let s = several(2)
+        assert takes_own(s, "new")
+        // A new secret of the same client is for all accounts that use it.
+        assert !takes_own(s, "app")
+        s.session.config = config("app", true)
+        assert takes_own(s, "new") && takes_own(s, "app")
+        s.session.config = config("app", false)
+        s.accounts.hub.directory.entries[1].live.own_client = true
+        assert !takes_own(s, "new")
+    }
+}
+
+test "the setup of another client goes back to the sign-in" {
+    provide { fax.app.Fake } {
+        let s = several(1)
+        fax.app.play(mut s, [.Accounts(.Choose(1))])
+        s.session.config = config("app", false)
+        fax.app.play(mut s, [.Setup(.Other)])
+        assert s.setup.other
+        press(mut s, .Escape, ui.Mods {})
+        assert !s.setup.other && s.session.account == TWO
+    }
+}
+
+test "the accounts of the file start, and the list keeps them" {
+    provide { fax.app.Fake } {
+        std.sys.Env.Test.set("HOME", "/home")
+        std.sys.Env.Test.set("FAX_GOOGLE_CLIENT_ID", "id")
+        std.sys.Env.Test.set("FAX_GOOGLE_CLIENT_SECRET", "secret")
+        for a in [ONE, TWO] { assert fax.oauth.store_refresh_token(a, "token") }
+        let first = fax.app.State.new()
+        start(mut first)
+        // A Fax without the list had one account.
+        assert first.session.on && listed(first) == "1"
+        first.accounts.hub.directory.put(TWO, address(2))
+        first.accounts.hub.directory.show(TWO)
+        let s = fax.app.State.new()
+        start(mut s)
+        assert s.session.account == TWO && s.session.on && listed(s) == "1 2"
+        assert s.accounts.hub.others[0].session.on && s.accounts.hub.others[0].session.number != s.session.number
+    }
+}
+
+test "without a name, the address is the only line" {
+    let (first, second) = lines("Alex Morgan", "alex@example.com")
+    assert first == "Alex Morgan" && second == .Some("alex@example.com")
+    let (first, second) = lines("", "alex@example.com")
+    assert first == "alex@example.com" && second is .None
+}
+
+test "an open composer keeps the account" {
+    provide { fax.app.Fake } {
+        let s = several(2)
+        press(mut s, .Char { ch: 'c' }, ui.Mods {})
+        assert s.composer.composer is .Some(_)
+        press(mut s, .Char { ch: '2' }, CMD)
+        assert s.session.account == ONE
+    }
+}
+
+test "the text of a reply stays with its account" {
+    provide { fax.app.Fake } {
+        let s = several(2)
+        fax.app.play(mut s, [.Open("t10"), .Reply(.Open)])
+        press(mut s, .Char { ch: '2' }, CMD)
+        assert s.session.account == TWO && !s.reply.open
+        // The page of the first account answers while the second one is in front.
+        fax.app.play(mut s, [.Accounts(.Editor { account: ONE, kind: .Reply, text: r#"{"t":"changed","empty":false}"# })])
+        assert s.reply.editor.empty
+        press(mut s, .Char { ch: '1' }, CMD)
+        assert s.reply.open && !s.reply.editor.empty
+    }
+}

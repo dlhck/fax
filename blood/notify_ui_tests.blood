@@ -1,0 +1,303 @@
+namespace fax.notify_ui
+
+/// A thread with one read message in the inbox. `seen` is false for unread mail.
+fn mail(id: str, seen: bool) -> fax.gmail.Thread {
+    let m = fax.gmail.parse_rfc822("From: Ann Lee <ann@example.com>\r\nSubject: Subject $id\r\n\r\n")
+    m.id = "$id-1"
+    m.unread = !seen
+    m.label_ids = ["INBOX"]
+    fax.gmail.Thread { id: id.clone(), messages: [m] }
+}
+
+fn labeled(id: str, label: str) -> fax.gmail.Thread {
+    let t = mail(id, false)
+    t.messages[0].label_ids.push(label.clone())
+    t
+}
+
+/// A second message in the thread, from another person or from the user.
+fn answered(id: str, own: bool) -> fax.gmail.Thread {
+    let t = mail(id, !own)
+    let m = t.messages[0].clone()
+    m.id = "$id-2"
+    m.subject = "Re: Subject $id"
+    m.unread = !own
+    if own { m.label_ids.push("SENT") }
+    t.messages.push(m)
+    t
+}
+
+fn words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in text.split(" ") { if !w.is_empty() { out.push(w.clone()) } }
+    out
+}
+
+/// Gmail lists these threads. A thread that the app does not have with the history id arrives.
+fn sync_with(mut s: fax.app.State, listed: Vec<(str, str)>, arrive: (str) -> fax.gmail.Thread) needs { fax.app.World } {
+    s.sync()
+    let run = if s.mail.run is .Some(r) { r.id } else { 0 }
+    fax.session.take(mut s, .Listed { run, listed: listed.map({ x => fax.gmail.ThreadRef { id: x.0.clone(), history_id: x.1.clone() } }), next: .None })
+    while s.mail.run is .Some(_) {
+        let piece = s.mail.piece()
+        let fetched: Vec<fax.gmail.Fetched> = []
+        for w in piece { for x in listed { if x.0 == w.id { fetched.push(fax.gmail.Fetched { thread: arrive(w.id), history_id: x.1.clone(), full: true }) } } }
+        fax.session.take(mut s, .Piece { run, asked: piece.len(), fetched, error: .None })
+    }
+}
+
+/// The threads of `new` arrive unread.
+fn sync(mut s: fax.app.State, all: str, new: str) needs { fax.app.World } {
+    let fresh = words(new)
+    sync_with(mut s, words(all).map({ id => (id.clone(), "1") }), { id => mail(id, !fresh.contains(id)) })
+}
+
+fn posted(s: fax.app.State) -> Vec<Note> {
+    let out: Vec<Note> = []
+    for a in s.accounts.hub.desk.asks { if a is .Post(n) { out.push(n.clone()) } }
+    out
+}
+/// The threads of the notifications.
+fn sent(s: fax.app.State) -> str { std.text.join(posted(s).map({ n => if fax.accounts.of_notification(n.id) is .Some((_, id)) { id } else { "" } }), " ") }
+fn played(s: fax.app.State) -> u64 { s.accounts.hub.desk.asks.count({ a => a is .Play(_) }) }
+
+fn answer(action: bool) -> fax.jev.Triage { fax.jev.Triage { action: if action { 0.9 } else { 0.1 }, category: .Update } }
+
+/// "Only for Action required" is on, with Jev on or off.
+fn action_only(mut s: fax.app.State, jev: bool) {
+    s.config.notify_action_only = true
+    let .Some(c) = s.session.config.clone() else { return }
+    c.jev_key_from = if jev { .Some(.Keychain) } else { .None }
+    s.session.config = .Some(c)
+}
+
+test "only new unread inbox mail from others that is not open notifies" {
+    let sent = labeled("sent", "SENT")
+    let archived = mail("archived", false)
+    archived.messages[0].label_ids = []
+    let threads: Vec<fax.gmail.Thread> = [mail("new", false), mail("known", false), mail("read", true), mail("open", false), labeled("spam", "SPAM"), labeled("trash", "TRASH"), sent, archived, answered("own", true)]
+    let known: std.Set<str> = []
+    known.insert("known-1")
+    let out: Vec<str> = []
+    for t in threads { if fresh(t, known, .Some("open")) { out.push(t.id.clone()) } }
+    assert out == ["new"]
+}
+
+test "three threads notify and one note counts the others" {
+    let all: Vec<fax.gmail.Thread> = []
+    for i in 1..6 { all.push(mail("t$i", false)) }
+    let shown = notes(all)
+    assert shown.len() == 4
+    assert shown[0] == Note { id: "t1", title: "Ann Lee", body: "Subject t1", sound: true }
+    assert shown[2].id == "t3" && shown[3].id == "more" && shown[3].title == "Fax" && shown[3].body == "2 more threads with new mail"
+    all.truncate(4)
+    assert notes(all)[3].body == "1 more thread with new mail"
+    all.truncate(3)
+    assert notes(all).len() == 3 && notes([]).is_empty()
+    let bare = mail("t", false)
+    bare.messages[0].from_name = ""
+    bare.messages[0].subject = ""
+    let n = notes([bare])
+    assert n[0].title == "ann@example.com" && n[0].body == "(no subject)"
+}
+
+test "the first sync shows nothing and a later one shows the new mail once" {
+    provide { fax.app.Fake } {
+        let s = fax.account_ui.several(1)
+        s.notify = Part {}
+        sync(mut s, "x a b c", "x")
+        assert posted(s).is_empty()
+        sync(mut s, "n x a b c", "n")
+        let shown = posted(s)
+        assert shown == [Note { id: "1/n", title: "Ann Lee", body: "Subject n", sound: true }]
+        sync(mut s, "n x a b c", "")
+        assert posted(s).len() == 1
+        // After a sign-out, the next sync is a first one.
+        fax.session.end(mut s, .SignOut)
+        s.session.on = true
+        sync(mut s, "m n", "m")
+        assert posted(s).len() == 1
+    }
+}
+
+test "a reply in a known thread notifies, and a reply of the user or a label change does not" {
+    provide { fax.app.Fake } {
+        let s = fax.account_ui.several(1)
+        s.notify = Part {}
+        sync(mut s, "a b u", "u")
+        sync_with(mut s, [("a", "2"), ("b", "2"), ("u", "2")], { id => if id == "u" { mail(id, false) } else { answered(id, id == "b") } })
+        let shown = posted(s)
+        assert shown.len() == 1 && shown[0].id == "1/a" && shown[0].body == "Re: Subject a"
+        sync_with(mut s, [("a", "3"), ("b", "2"), ("u", "2")], { id => answered(id, false) })
+        assert posted(s).len() == 1
+    }
+}
+
+test "a thread from below the first page notifies only when it changed" {
+    provide { fax.app.Fake } {
+        let s = fax.account_ui.several(1)
+        s.notify = Part {}
+        let first: Vec<(str, str)> = []
+        for i in 100..160 { first.push(("t$i", "1")) }
+        sync_with(mut s, first, { id => mail(id, false) })
+        assert !s.mail.data.contains("t150") && posted(s).is_empty()
+        // Two threads left the inbox, so two others come into the first page.
+        let moved: Vec<(str, str)> = []
+        for i in 102..160 { moved.push(("t$i", if i == 151 { "2" } else { "1" })) }
+        sync_with(mut s, moved, { id => if id == "t151" { answered(id, false) } else { mail(id, false) } })
+        assert s.mail.data.contains("t150") && sent(s) == "t151"
+    }
+}
+
+test "an active window with the inbox or the setting off shows nothing" {
+    provide { fax.app.Fake } {
+        let s = fax.account_ui.several(1)
+        s.notify = Part {}
+        sync(mut s, "a b", "")
+        fax.app.play(mut s, [.Notify(.Active(true))])
+        sync(mut s, "n a b", "n")
+        fax.app.play(mut s, [.Notify(.Active(false)), .Settings(.Flag { name: "notify_new_mail", on: false })])
+        sync(mut s, "m n a b", "m")
+        s.config.notify_new_mail = true
+        sync(mut s, "m n a b", "")
+        assert posted(s).is_empty()
+    }
+}
+
+test "only for action required follows jev" {
+    provide { fax.app.Fake } {
+        let s = fax.account_ui.several(1)
+        s.notify = Part {}
+        action_only(mut s, true)
+        sync(mut s, "a", "")
+        // Jev answered before the end of the sync.
+        s.session.cache.insert("act", "act-1", answer(true))
+        s.session.cache.insert("fyi", "fyi-1", answer(false))
+        sync(mut s, "act fyi x y z q o a", "act fyi x y z q o")
+        assert sent(s) == "act"
+        // The others wait for the answer.
+        jev_answered(mut s, "y", "y-1", .Some(answer(false)))
+        jev_answered(mut s, "q", "q-0", .Some(answer(true)))
+        assert sent(s) == "act"
+        jev_answered(mut s, "x", "x-1", .Some(answer(true)))
+        // When Jev fails, the mail notifies.
+        jev_answered(mut s, "z", "z-1", .None)
+        jev_answered(mut s, "x", "x-1", .Some(answer(true)))
+        assert sent(s) == "act x z"
+        // The user reads it now.
+        s.open("o")
+        jev_answered(mut s, "o", "o-1", .Some(answer(true)))
+        assert sent(s) == "act x z"
+        // Without Jev, all new mail notifies.
+        action_only(mut s, false)
+        sync(mut s, "n act fyi x y z q o a", "n")
+        assert sent(s) == "act x z n"
+    }
+}
+
+test "the new mail sound plays once for each alert, and makes the notifications silent" {
+    provide { fax.app.Fake } {
+        let s = fax.account_ui.several(1)
+        s.notify = Part {}
+        s.config.sound_new_mail = true
+        sync(mut s, "a b", "")
+        assert played(s) == 0
+        // The window is active and shows the inbox: no notification, but the sound.
+        fax.app.play(mut s, [.Notify(.Active(true))])
+        sync(mut s, "m n a b", "m n")
+        assert played(s) == 1 && posted(s).is_empty()
+        fax.app.play(mut s, [.Notify(.Active(false))])
+        sync(mut s, "k m n a b", "k")
+        let shown = posted(s)
+        assert played(s) == 2 && shown.len() == 1 && !shown[0].sound
+        action_only(mut s, true)
+        s.session.cache.insert("o", "o-1", answer(false))
+        sync(mut s, "o k m n a b", "o")
+        assert played(s) == 2
+    }
+}
+
+test "new inbox mail of the sync of another view notifies at once and only once" {
+    provide { fax.app.Fake } {
+        let s = fax.account_ui.several(1)
+        s.notify = Part {}
+        s.show(.Label("L1"))
+        // Before the first sync of the inbox, nothing shows.
+        elsewhere(mut s, [mail("e", false)])
+        assert posted(s).is_empty()
+        s.show(.Inbox)
+        sync(mut s, "a", "")
+        elsewhere(mut s, [mail("i", false)])
+        assert posted(s).is_empty()
+        s.show(.Label("L1"))
+        action_only(mut s, true)
+        elsewhere(mut s, [mail("n", false)])
+        elsewhere(mut s, [mail("n", false)])
+        assert sent(s) == "n"
+    }
+}
+
+test "a sound plays once when it comes on, and the settings stay in demo mode" {
+    provide { fax.app.Fake } {
+        let s = fax.app.State.demo()
+        fax.app.play(mut s, [.Settings(.Flag { name: "sound_new_mail", on: true }), .Settings(.Flag { name: "sound_sent", on: true }), .Settings(.Flag { name: "sound_sent", on: false })])
+        assert s.accounts.hub.desk.asks == [.Play(.NewMail), .Play(.Sent)]
+        assert s.config.sound_new_mail && !s.config.sound_sent
+        s.accounts.hub.desk.asks = []
+        play(mut s, .Sent)
+        assert s.accounts.hub.desk.asks.is_empty()
+        play(mut s, .NewMail)
+        assert s.accounts.hub.desk.asks == [.Play(.NewMail)]
+        // Demo mode asks macOS for nothing.
+        fax.app.play(mut s, [.Settings(.Toggle)])
+        assert s.accounts.hub.desk.asks.len() == 1
+    }
+}
+
+test "the settings page asks if macOS blocks the notifications" {
+    provide { fax.app.Fake } {
+        let s = fax.account_ui.several(1)
+        fax.app.play(mut s, [.Settings(.Toggle)])
+        assert s.accounts.hub.desk.asks == [.Blocked]
+        fax.app.play(mut s, [.Notify(.Blocked(true)), .Settings(.Toggle)])
+        assert s.accounts.hub.desk.blocked && s.accounts.hub.desk.asks.len() == 1
+    }
+}
+
+test "the badge counts all accounts" {
+    provide { fax.app.Fake } {
+        let s = fax.account_ui.several(3)
+        assert badge(s) == 6
+        fax.account_ui.within(mut s, 1, { mut s => fax.account_ui.list(mut s, []); fax.account_ui.report(mut s) })
+        assert badge(s) == 3
+        s.show(.Label("L1"))
+        fax.app.play(mut s, [.Nothing])
+        assert badge(s) == 3
+        s.config.dock_badge = false
+        assert badge(s) == 0
+    }
+}
+
+test "mail of an account that does not show notifies with its address" {
+    provide { fax.app.Fake } {
+        let s = fax.account_ui.several(2)
+        fax.app.play(mut s, [.Notify(.Active(true))])
+        fax.account_ui.within(mut s, 0, { mut s => s.notify = Part {}; sync(mut s, "a", ""); sync(mut s, "n a", "n") })
+        assert posted(s) == [Note { id: "2/n", title: "Ann Lee", address: "user2@example.com", body: "Subject n", sound: true }]
+        assert s.session.account == fax.accounts.FIRST
+    }
+}
+
+test "a click on a notification shows its account, the inbox and the thread" {
+    provide { fax.app.Fake } {
+        let s = fax.account_ui.several(2)
+        fax.app.play(mut s, [.Settings(.Toggle), .Notify(.Clicked("2/t21"))])
+        assert s.session.account.number == 2 && s.settings is .None && s.mail.selected == .Some("t21")
+        s.show(.Label("L1"))
+        fax.app.play(mut s, [.Notify(.Clicked("2/more"))])
+        assert s.view is .Inbox && s.mail.selected is .None
+        // An account that signed out.
+        fax.app.play(mut s, [.Notify(.Clicked("7/t")), .Notify(.Clicked("t"))])
+        assert s.session.account.number == 2
+    }
+}

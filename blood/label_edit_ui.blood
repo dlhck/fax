@@ -1,0 +1,302 @@
+/// Create, rename and delete the Gmail labels of the user.
+///
+/// A rename and a delete show at once and go back when Gmail refuses them. A create waits for Gmail,
+/// because the label has no id before Gmail gives it one. A delete cannot be undone, so its dialog
+/// asks first. The `Fax/*` labels of the categories are not in `State.labels`, so these dialogs
+/// cannot change them, and no new name can start with `Fax/`.
+namespace fax.label_edit_ui
+
+/// The background and the text colors of the Gmail palette. Gmail accepts them only as a pair.
+const COLORS: [(str, str); 12] = [
+    ("#fb4c2f", "#ffffff"), ("#ffad47", "#ffffff"), ("#fad165", "#000000"), ("#16a766", "#ffffff")
+    ("#2da2bb", "#ffffff"), ("#4a86e8", "#ffffff"), ("#a479e2", "#ffffff"), ("#f691b3", "#ffffff")
+    ("#cc3a21", "#ffffff"), ("#285bac", "#ffffff"), ("#999999", "#ffffff"), ("#434343", "#ffffff")
+]
+
+/// Names that Gmail keeps for its own labels, in lower case. The reference page of Gmail says that
+/// its list is not complete, so Gmail can refuse other names too.
+const RESERVED: [str; 10] = ["inbox", "spam", "trash", "unread", "starred", "important", "sent", "draft", "drafts", "chat"]
+
+@derive(Eq, Show)
+pub enum Mode {
+    Create,
+    /// The id of a label of the user.
+    Rename(str),
+    Delete(str),
+}
+
+/// The threads that get a new label when Gmail has made it.
+pub enum Apply {
+    Thread(str), Selection,
+    /// The label of the open smart filter editor.
+    SmartEditor,
+}
+
+pub struct Dialog {
+    pub mode: Mode
+    pub name: str = ""
+    /// An index into `COLORS`. `.None` is no color for a new label, and the color that the label has
+    /// for a rename.
+    color: Option<u64> = .None
+    pub error: str = ""
+    /// A create waits for Gmail.
+    pub busy: bool = false
+}
+
+/// A change that Gmail did not answer yet, with what a refusal gives back.
+enum Pending {
+    Create(Option<Apply>),
+    Rename(Vec<fax.gmail.Label>),
+    Delete { label: fax.gmail.Label, had: Vec<str> },
+}
+
+pub struct Part {
+    pub dialog: Option<Dialog> = .None
+    pending: std.Map<u64, Pending> = []
+}
+
+pub enum Msg {
+    /// The dialog for a new label.
+    Open, Close,
+    Edit(Mode),
+    Name(str),
+    Color(Option<u64>),
+    Submit,
+}
+
+fn field() -> ui.Id { ui.key("root").child("label dialog").child("box").child("name").child("field") }
+
+pub fn update(mut s: fax.app.State, m: Msg, mut cmds: ui.Cmds<fax.app.Msg>) needs { fax.app.World } {
+    match m {
+        .Open => open(mut s, .Create, mut cmds)
+        .Close => { let _ = close(mut s) }
+        .Edit(mode) => open(mut s, mode, mut cmds)
+        .Name(name) => if s.label_edit.dialog.take() is .Some(d) { s.label_edit.dialog = .Some(Dialog { error: if name == d.name { d.error.clone() } else { "" }, name: name.clone(), ..d }) }
+        .Color(color) => if s.label_edit.dialog.take() is .Some(d) { s.label_edit.dialog = .Some(Dialog { color, ..d }) }
+        .Submit => submit(mut s)
+    }
+}
+
+fn label(s: fax.app.State, id: str) -> Option<fax.gmail.Label> { s.labels.find({ l => l.id == id }).clone() }
+
+fn open(mut s: fax.app.State, mode: Mode, mut cmds: ui.Cmds<fax.app.Msg>) {
+    let d = Dialog { mode: mode.clone() }
+    let id: str = match mode { .Create => "", .Rename(id) => id.clone(), .Delete(id) => id.clone() }
+    if mode != .Create {
+        let .Some(l) = label(s, id) else { return }
+        d.name = l.name.clone()
+        for i in 0..COLORS.len() { if l.color is .Some(c) { if fax.text.lower(c) == COLORS[i].0 { d.color = .Some(i) } } }
+    }
+    let _ = fax.label_ui.close(mut s)
+    s.label_edit.dialog = .Some(d)
+    if !(mode is .Delete(_)) { cmds.focus(field()) }
+}
+
+/// Escape. The result is true when something closed.
+pub fn close(mut s: fax.app.State) -> bool { s.label_edit.dialog.take() is .Some(_) }
+
+/// The labels of a sync arrived. The dialog of a label that is gone closes.
+pub fn synced(mut s: fax.app.State) {
+    let .Some(d) = s.label_edit.dialog else { return }
+    let gone = match d.mode { .Create => false, .Rename(id) => label(s, id) is .None, .Delete(id) => label(s, id) is .None }
+    if gone { let _ = close(mut s) }
+}
+
+/// The name, without spaces at its ends, or the reason why Gmail or Fax cannot take it. `own` is the
+/// id of the label that gets the name, for a rename.
+pub fn check_name(text: str, labels: Vec<fax.gmail.Label>, own: str) -> Result<str, str> {
+    let name = text.trim().clone()
+    let lower = fax.text.lower(name)
+    if name.is_empty() { return .Err("Type a name.") }
+    for part in name.split("/") { if part.trim().is_empty() { return .Err("A name cannot start or end with a slash, or have two slashes together.") } }
+    if lower.starts_with("fax/") { return .Err("Fax keeps its categories under Fax/. Use another name.") }
+    if RESERVED.any({ x => x == lower }) || name.starts_with("CATEGORY_") { return .Err("Gmail keeps this name for its own label.") }
+    if labels.any({ l => fax.text.lower(l.name) == lower && l.id != own }) { return .Err("A label with this name exists.") }
+    .Ok(name)
+}
+
+/// A clear text for an error that Gmail gave for a label.
+fn gmail_error(e: fax.net.Error) -> str {
+    let text = e.text()
+    if text.starts_with("HTTP 409") || text.contains("exists or conflicts") { return "A label with this name exists in Gmail." }
+    if text.contains("Invalid label name") { "Gmail does not accept this name." } else { text }
+}
+
+fn submit(mut s: fax.app.State) needs { fax.app.World } {
+    let .Some(d) = s.label_edit.dialog.clone() else { return }
+    if d.busy { return }
+    let color: Option<(str, str)> = if d.color is .Some(i) { .Some(COLORS[i].clone()) } else { .None }
+    if d.mode is .Delete(id) { let _ = close(mut s); delete(mut s, id); return }
+    let own: str = if d.mode is .Rename(id) { id.clone() } else { "" }
+    match check_name(d.name, s.labels, own) {
+        .Err(reason) => s.label_edit.dialog = .Some(Dialog { error: reason, ..d })
+        .Ok(name) => if own.is_empty() { create(mut s, name, color, .None) } else { let _ = close(mut s); rename(mut s, own, name, color) }
+    }
+}
+
+fn add(mut s: fax.app.State, l: fax.gmail.Label) {
+    s.labels.retain({ x => x.id != l.id })
+    s.labels.push(l.clone())
+    s.labels.sort_by_key({ x => fax.views.sort_key(x.name) })
+}
+
+fn ask(mut s: fax.app.State, what: fax.label_job.What, pending: Pending) {
+    let number = s.next_action()
+    s.label_edit.pending.insert(number, pending.clone())
+    s.work.push(.Label(fax.label_job.Ask { number, what: what.clone() }))
+}
+
+/// Make the label in Gmail, then add it to `apply`, as Gmail web does. From the dialog, the dialog
+/// waits and shows a refusal. From the picker, the status line shows it.
+pub fn create(mut s: fax.app.State, name: str, color: Option<(str, str)>, apply: Option<Apply>) needs { fax.app.World } {
+    if s.is_demo() {
+        let shown: Option<str> = if color is .Some(c) { .Some(c.0.clone()) } else { .None }
+        created(mut s, fax.gmail.Label { id: "Label_local_${s.labels.len() + 1}", name: name.clone(), user: true, color: shown }, apply)
+        return
+    }
+    if !s.session.on { return }
+    if s.label_edit.dialog.take() is .Some(d) { s.label_edit.dialog = .Some(Dialog { busy: true, ..d }) } else { s.mail.status = "Creating the label…" }
+    ask(mut s, .Create { name: name.clone(), color: color.clone() }, .Create(apply.clone()))
+}
+
+fn created(mut s: fax.app.State, l: fax.gmail.Label, apply: Option<Apply>) needs { fax.app.World } {
+    add(mut s, l)
+    let _ = close(mut s)
+    if apply is .Some(.Thread(thread)) { s.act(.Label(l.id.clone()), thread); return }
+    if apply is .Some(.Selection) && !s.select.is_empty() { fax.bulk.act(mut s, .Label(l.id.clone())); return }
+    if !s.is_demo() { s.mail.status = "" }
+    if apply is .Some(.SmartEditor) && fax.smart_ui.choose_label(mut s, l.id) { return }
+    s.tell("Label ${l.name} created", .None)
+}
+
+/// Rename the label, and its nested labels with it, as Gmail web does. The new names show at once.
+pub fn rename(mut s: fax.app.State, id: str, name: str, chosen: Option<(str, str)>) {
+    let .Some(old) = label(s, id) else { return }
+    let color: Option<(str, str)> = if chosen is .Some(c) { if old.color == .Some(c.0.clone()) { .None } else { .Some(c.clone()) } } else { .None }
+    if name == old.name && color is .None { return }
+    let before: Vec<fax.gmail.Label> = [old.clone()]
+    let names: Vec<(str, str)> = [(id.clone(), name.clone())]
+    let prefix = "${old.name}/"
+    if name != old.name {
+        for l in s.labels { if l.name.starts_with(prefix) { before.push(l.clone()); names.push((l.id.clone(), "$name/${l.name[prefix.len()..]}")) } }
+    }
+    for i in 0..before.len() {
+        let l = before[i].clone()
+        l.name = names[i].1.clone()
+        if i == 0 { if color is .Some(c) { l.color = .Some(c.0.clone()) } }
+        add(mut s, l)
+    }
+    if s.session.on { ask(mut s, .Rename { names, color }, .Rename(before)) }
+}
+
+/// Delete the label. Gmail takes it off each conversation, and the conversations stay. The open view
+/// of the label goes to the inbox. When Gmail refuses, the label and its conversations get it back.
+pub fn delete(mut s: fax.app.State, id: str) needs { fax.app.World } {
+    let .Some(l) = label(s, id) else { return }
+    s.labels.retain({ x => x.id != id })
+    let had: std.Set<str> = []
+    s.mail.data.for_each { key, x => if x.thread.has_label(id) { let _ = had.insert(key.clone()) } }
+    s.mail.store.for_each { key, x => if x.thread.has_label(id) { let _ = had.insert(key.clone()) } }
+    if s.fixture is .Some(all) { for t in all { if t.has_label(id) { let _ = had.insert(t.id.clone()) } } }
+    let threads: Vec<str> = []
+    had.for_each({ x => threads.push(x.clone()) })
+    for t in threads { s.apply(t, [.Labels { add: [], remove: [id.clone()] }]) }
+    s.mail.lists.retain { x => x.0 != .Label(id.clone()) }
+    if s.view == .Label(id.clone()) { s.show(.Inbox) }
+    s.tell("Label ${l.name} deleted", .None)
+    if s.session.on { ask(mut s, .Delete(id.clone()), .Delete { label: l, had: threads }) }
+}
+
+/// Take the answer of Gmail.
+pub fn take(mut s: fax.app.State, a: fax.label_job.Answer) needs { fax.app.World } {
+    let .Some(pending) = s.label_edit.pending.remove(a.number) else { return }
+    let error: str = if a.error is .Some(e) { gmail_error(e) } else { "" }
+    match pending {
+        .Create(apply) => if !a.labels.is_empty() { created(mut s, a.labels[0].clone(), apply) }
+            else if s.label_edit.dialog.clone() is .Some(d) { s.label_edit.dialog = .Some(Dialog { error, busy: false, ..d }) }
+            else { s.mail.status = "Label not created: $error" }
+        .Rename(before) => {
+            // A sync or a delete can have taken the label out meanwhile.
+            for i in 0..before.len() {
+                let l = if i < a.labels.len() { a.labels[i].clone() } else { before[i].clone() }
+                if label(s, l.id) is .Some(_) { add(mut s, l) }
+            }
+            if !error.is_empty() { s.mail.status = "Label not renamed: $error" }
+        }
+        .Delete { label, had } => {
+            if error.is_empty() { return }
+            for t in had { s.apply(t, [.Labels { add: [label.id.clone()], remove: [] }]) }
+            add(mut s, label)
+            s.notice = .None
+            s.mail.status = "Label not deleted: $error"
+        }
+    }
+}
+
+/// The keys while no dialog is open and a list shows.
+pub fn keys(s: fax.app.State, mut v: ui.View<fax.app.Msg>) {
+    fax.draw.typed(mut v, 'L', .LabelEdit(.Open))
+    let .Label(id) = s.view else { return }
+    if label(s, id) is .None { return }
+    fax.draw.typed(mut v, 'R', .LabelEdit(.Edit(.Rename(id.clone()))))
+    fax.draw.typed(mut v, 'D', .LabelEdit(.Edit(.Delete(id.clone()))))
+}
+
+pub fn covers(s: fax.app.State) -> bool { s.label_edit.dialog is .Some(_) }
+
+/// The dialog, in the style of the label picker.
+pub fn draw(s: fax.app.State, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    let .Some(d) = s.label_edit.dialog else { return }
+    let delete = d.mode is .Delete(_)
+    let (title, action): (str, str) = match d.mode {
+        .Create => ("New label", "Create")
+        .Rename(_) => ("Rename label", "Save")
+        .Delete(_) => ("Delete the label “${d.name}”?", "Delete")
+    }
+    let frame = fax.control.Frame { top: 96.0, subtle: true }
+    fax.control.dialog(mut v, p, "label dialog", title, frame, .LabelEdit(.Close), { mut v, p =>
+        if delete { v.key(.Enter, ui.Mods {}, .LabelEdit(.Submit)) }
+        let bold = fax.draw.Ink { color: p.text, face: ui.FACE_SEMIBOLD }
+        v.row("title", ui.Box { w: .Fill, h: .Fixed(if delete { 34.0 } else { 44.0 }), align: .Start, pad: ui.Insets { left: 16.0, right: 16.0, top: 15.0 } }) { mut v => fax.draw.text(mut v, "text", fax.draw.fit(mut v, title, bold, 408.0), bold) }
+        if delete {
+            let nested = s.labels.any({ l => l.name.starts_with("${d.name}/") })
+            let text = "Gmail takes the label off each conversation that has it. The conversations stay in your mail. You cannot undo this.${if nested { " Its nested labels stay, with their full names." } else { "" }}"
+            v.row("text", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(16.0, 12.0) }) { mut v => fax.control.paragraph(mut v, "body", text, p.text_secondary) }
+        } else {
+            v.row("name", ui.Box { w: .Fill, h: .Fixed(43.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+                fax.draw.icon(mut v, "icon", "tag", fax.draw.ICON, p.text_tertiary)
+                fax.control.bare_field(mut v, p, "field", "Label name", d.name, { move text => .LabelEdit(.Name(move text)) })
+                v.on_key(.Enter, ui.Mods {}, .LabelEdit(.Submit))
+            }
+            fax.draw.hline(mut v, p)
+            v.row("hint", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 16.0, right: 16.0, top: 10.0 } }) { mut v =>
+                if d.error.is_empty() { fax.control.paragraph(mut v, "text", "Use a slash to nest a label, such as Clients/Acme.", p.text_tertiary, 12.0) }
+                else { fax.control.paragraph(mut v, "text", d.error, p.destructive_text, 12.0) }
+            }
+            v.row("colors", ui.Box { w: .Fill, h: .Hug, gap: 4.0, pad: ui.Insets.xy(12.0, 10.0) }) { mut v =>
+                if d.mode == .Create { swatch(mut v, p, 0, "No color", ui.Color.clear(), p.text_tertiary, d.color is .None, .LabelEdit(.Color(.None))) }
+                for i in 0..COLORS.len() {
+                    let color = fax.draw.label_color(p, fax.gmail.Label { id: "", name: "", color: .Some(COLORS[i].0.clone()) })
+                    swatch(mut v, p, i + 1, COLORS[i].0, color, color, d.color == .Some(i), .LabelEdit(.Color(.Some(i))))
+                }
+            }
+        }
+        fax.control.footer(mut v, p, { mut v =>
+            fax.control.button(mut v, p, "cancel", fax.control.Button { label: "Cancel", look: .Ghost }, .LabelEdit(.Close))
+            fax.draw.tip(mut v, "Cancel", "Esc")
+            // The error goes away with the next change of the name.
+            let button = fax.control.Button { label: if d.busy { "Creating…" } else { action.clone() }, look: if delete { .Destructive } else { .Primary }, dim: !d.error.is_empty() }
+            fax.control.button(mut v, p, "confirm", button, .LabelEdit(.Submit))
+        })
+    })
+}
+
+fn swatch(mut v: ui.View<fax.app.Msg>, p: fax.theme.Palette, at: u64, name: str, fill: ui.Color, edge: ui.Color, chosen: bool, msg: fax.app.Msg) {
+    let ring = v.style(ui.Style { border: .Some(if chosen { p.text } else { ui.Color.clear() }), border_w: 2.0, radius: 11.0 })
+    v.row_ix(at, ui.Box { style: ring, ..fax.draw.slot(22.0, 22.0) }) { mut v =>
+        v.on_click(msg.clone())
+        v.describe_click_label(name)
+        let disc = v.style(ui.Style { bg: .Some(fill), border: .Some(edge), border_w: 1.0, radius: 7.0 })
+        v.col("disc", ui.Box { style: disc, ..fax.draw.slot(14.0, 14.0) }) { mut _v => () }
+    }
+}

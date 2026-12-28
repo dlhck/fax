@@ -1,0 +1,54 @@
+namespace fax.update
+
+/// TEST ONLY. The seed of a key pair that exists only in this test code. No release is signed
+/// with it.
+fn seed(n: u8) -> [u8; 32] { [n; 32] }
+
+fn sign(n: u8, version: str, archive: [u8]) -> str {
+    std.enc.base64_str(std.crypto.ed25519_sign_bytes(seed(n), std.bytes.of_str(message(version, archive))), .Standard)
+}
+
+test "a correct archive verifies" {
+    let archive = small_app()
+    let signature = sign(7, "0.2.0", archive)
+    let key = std.crypto.ed25519_public(seed(7))
+    assert verify(key, "0.2.0", archive, signature)
+    assert verify(key, "0.2.0", archive, "$signature\n")
+}
+
+test "a changed archive, a wrong key or a new version number fails" {
+    let archive = small_app()
+    let signature = sign(7, "0.2.0", archive)
+    let key = std.crypto.ed25519_public(seed(7))
+    let changed = archive.clone()
+    changed[changed.len() - 1] ^= 1
+    assert !verify(key, "0.2.0", changed, signature)
+    assert !verify(std.crypto.ed25519_public(seed(8)), "0.2.0", archive, signature)
+    // An old signed archive under a new version number.
+    assert !verify(key, "0.3.0", archive, signature)
+    assert !verify(key, "0.2.0", archive, "not base64")
+    assert !verify(key, "0.2.0", archive, "")
+}
+
+/// Values from another implementation: the message format of the release workflow, and the first
+/// test vector of RFC 8032.
+test "the message and the signature agree with other implementations" {
+    assert message("0.2.0", b"abc") == "fax-update-v1\nversion=0.2.0\nsha256=ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\n"
+    let .Some(key) = parse_key("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a") else { assert false; return }
+    let .Some(first) = parse_key("e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155") else { assert false; return }
+    let .Some(second) = parse_key("5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b") else { assert false; return }
+    let signature = first.to_vec()
+    add(mut signature, second)
+    assert std.crypto.ed25519_verify_bytes(key, b"", signature) == .Valid
+    assert std.crypto.ed25519_verify_bytes(key, b"x", signature) == .Invalid
+}
+
+test "a key is 64 hex characters" {
+    let key = std.crypto.ed25519_public(seed(7))
+    let text = hex(key)
+    assert parse_key(text) == .Some(key)
+    assert parse_key(text.upper()) == .Some(key)
+    assert parse_key(text[0..62]) is .None
+    assert parse_key("${text[0..62]}zz") is .None
+    assert parse_key("é".repeat(32)) is .None
+}

@@ -1,0 +1,266 @@
+/// The content of a Gmail draft: the HTML part that Fax writes, and how a draft goes back into
+/// the composer.
+///
+/// A draft that Fax wrote has the same HTML as the mail that it sends: the body, the signature
+/// in `<div class="gmail_signature">` and the quote in `<div class="gmail_quote">`, as Gmail web
+/// writes them. The signature is above the quote, or below it when the user put it there. The
+/// editor state that the HTML cannot hold is in the private header `X-Fax-Draft`: the kind of
+/// answer and whether the quote is open. Gmail keeps the header in the draft, so the state
+/// survives a restart and another Mac, and no local file is needed. Gmail web and the phone
+/// write a new message when they change a draft. That message has no `X-Fax-Draft` header, so
+/// Fax opens it as a draft of another app: its HTML goes into the body through the clean step of
+/// a paste.
+namespace fax.drafts
+
+/// The start of the signature in the HTML part. `Parts.mail` writes it.
+pub const SIGNATURE_START: str = "<br><div class=\"gmail_signature\">"
+/// The start of the quote in the HTML part. `Quote.wrap` writes it.
+pub const QUOTE_START: str = "<br><div class=\"gmail_quote\"><div dir=\"ltr\" class=\"gmail_attr\">"
+const VERSION: str = "v=1"
+
+/// The state of a draft that Fax wrote, in its `X-Fax-Draft` header:
+/// `v=1; token=<hex>; kind=reply; quote=open`.
+@derive(Eq, Show)
+pub struct Marker {
+    /// A random token. After a create that Gmail may have done, Fax finds the draft with it and
+    /// does not create a second one.
+    token: str
+    kind: Option<fax.reply.Respond> = .None
+    /// `.Some(open)` when the draft has a quote.
+    quote: Option<bool> = .None
+}
+
+fn kind_name(kind: fax.reply.Respond) -> str {
+    match kind { .Reply => "reply", .ReplyAll => "reply-all", .Forward => "forward" }
+}
+
+pub fn Marker.new(kind: Option<fax.reply.Respond>) -> Marker needs { std.sys.Random } fails { std.os.Errno } {
+    Marker { token: std.text.to_hex(std.sys.Random.bytes(8)?), kind }
+}
+
+pub fn Marker.header(marker: Marker) -> str {
+    let out = "$VERSION; token=${marker.token}"
+    if marker.kind is .Some(kind) { out.push("; kind=${kind_name(kind)}") }
+    if marker.quote is .Some(open) { out.push(if open { "; quote=open" } else { "; quote=closed" }) }
+    out
+}
+
+/// The fields of the header. `.None` for a header of another version, or none at all.
+fn fields(value: str) -> Option<Vec<(str, str)>> {
+    let parts = value.split(";")
+    if parts[0].trim() != VERSION { return .None }
+    let out: Vec<(str, str)> = []
+    for i in 1..parts.len() {
+        if fax.text.split_once(parts[i].trim(), "=") is .Some(field) { out.push(field) }
+    }
+    .Some(out)
+}
+
+/// `.None` for a header of another version, or none at all.
+pub fn parse_marker(value: str) -> Option<Marker> {
+    let marker = Marker { token: "" }
+    for field in fields(value)? {
+        if field.0 == "token" { marker.token = field.1.clone() }
+        if field.0 == "kind" {
+            for kind in [fax.reply.Respond.Reply, fax.reply.Respond.ReplyAll, fax.reply.Respond.Forward] {
+                if field.1 == kind_name(kind) { marker.kind = .Some(kind) }
+            }
+        }
+        if field.0 == "quote" && field.1 == "open" { marker.quote = .Some(true) }
+        if field.0 == "quote" && field.1 == "closed" { marker.quote = .Some(false) }
+    }
+    if marker.token.is_empty() { .None } else { .Some(marker) }
+}
+
+pub fn token_of(value: str) -> Option<str> {
+    for field in fields(value)? { if field.0 == "token" { return .Some(field.1.clone()) } }
+    .None
+}
+
+/// The HTML part of a draft that Fax wrote, in its pieces.
+@derive(Eq, Show)
+pub struct Pieces {
+    body: str
+    signature: Option<str> = .None
+    /// The attribution line or header block, and the content of the quote.
+    quote: Option<(str, str)> = .None
+    /// The signature is below the quote.
+    below: bool = false
+}
+
+/// Split the HTML part that Fax wrote. The body and the quote content come out of the serializer
+/// of the editor, which escapes text and removes `class`, so the markers cannot be in them.
+pub fn split(html: str, kind: Option<fax.reply.Respond>) -> Pieces {
+    let rest = html.clone()
+    let signature: Option<str> = .None
+    let quote: Option<(str, str)> = .None
+    let start: Option<u64> = if kind is .Some(_) { fax.text.rfind(html, QUOTE_START) } else { .None }
+    // A signature below the quote is the last piece.
+    if start is .Some(at) {
+        if fax.text.find(html, SIGNATURE_START, at) is .Some(piece) {
+            signature = .Some(signature_of(html[piece..].clone()))
+            rest = html[0..piece].clone()
+        }
+    }
+    let below = signature is .Some(_)
+    if kind is .Some(respond) && start is .Some(at) {
+        quote = quote_of(rest[at + QUOTE_START.len()..], respond)
+        if quote is .Some(_) { rest = rest[0..at].clone() }
+    }
+    if !below {
+        if fax.text.find(rest, SIGNATURE_START, 0) is .Some(at) {
+            signature = .Some(signature_of(rest[at..].clone()))
+            rest = rest[0..at].clone()
+        }
+    }
+    Pieces { body: rest, signature, quote, below }
+}
+
+fn signature_of(piece: str) -> str {
+    let signature = piece[SIGNATURE_START.len()..].clone()
+    fax.text.strip_suffix(signature, "</div>") ?? signature
+}
+
+fn quote_of(after: str, kind: fax.reply.Respond) -> Option<(str, str)> {
+    let (head, rest) = fax.text.split_once(after, "<br></div>")?
+    let content = if kind == .Forward {
+        fax.text.strip_suffix(fax.text.strip_prefix(rest, "<br><br>")?, "</div>")?
+    } else {
+        let open = fax.text.find(rest, ">", 0)?
+        fax.text.strip_suffix(rest[open + 1..], "</blockquote></div>")?
+    }
+    .Some((head, content))
+}
+
+/// Text of a small piece of HTML that Fax wrote, such as the attribution line: `<br>` is a line
+/// break, the tags go away, and the entities of `escape` are text.
+pub fn html_text(html: str) -> str {
+    let source = html.replace("<br>", "\n")
+    let out: str = ""
+    let at: u64 = 0
+    while fax.text.find(source, "<", at) is .Some(open) {
+        out.push(source[at..open])
+        at = match fax.text.find(source, ">", open) { .Some(close) => close + 1, .None => source.len() }
+    }
+    out.push(source[at..])
+    out.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&amp;", "&")
+}
+
+/// The formatting of an HTML draft of another app that the editor cannot hold. A save in Fax
+/// removes it, so the composer says so before the first save.
+pub fn lossy(html: str) -> Vec<str> {
+    let lower = fax.text.lower(html)
+    let out: Vec<str> = []
+    check(mut out, lower, ["<table"], "tables")
+    check(mut out, lower, ["color:", "<font color", " color="], "text colors")
+    check(mut out, lower, ["font-family", "font-size", "<font face", "<font size", " face=", " size="], "fonts and sizes")
+    check(mut out, lower, ["<u>", "<u ", "underline"], "underline")
+    check(mut out, lower, ["text-align", " align="], "alignment")
+    check(mut out, lower, ["background"], "highlights")
+    check(mut out, lower, ["src=\"cid:", "src='cid:", "src=cid:"], "inline images")
+    out
+}
+
+fn check(mut out: Vec<str>, lower: str, needles: Vec<str>, name: str) {
+    for needle in needles {
+        if lower.contains(needle) {
+            out.push(name.clone())
+            return
+        }
+    }
+}
+
+/// What the composer needs to open a draft.
+@derive(Eq, Show)
+pub struct Content {
+    /// The address of the `From` header. It is empty when the draft has none.
+    from: str = ""
+    to: Vec<fax.compose.Recipient> = Vec.new<fax.compose.Recipient>()
+    cc: Vec<fax.compose.Recipient> = Vec.new<fax.compose.Recipient>()
+    bcc: Vec<fax.compose.Recipient> = Vec.new<fax.compose.Recipient>()
+    subject: str = ""
+    /// HTML for the body. The editor cleans it as a paste.
+    body: str = ""
+    /// The signature as it was in the draft. `.None` when it had none.
+    signature: Option<str> = .None
+    /// The signature is below the quote.
+    below: bool = false
+    /// The quote and whether it is open.
+    quote: Option<(fax.reply.Quote, bool)> = .None
+    marker: Marker
+    /// The draft came from another app, or Fax could not read its pieces.
+    foreign: bool = false
+    /// See `lossy`.
+    lossy: Vec<str> = Vec.new<str>()
+    /// The files of the draft. The images of a quote are not files.
+    files: Vec<fax.gmail.Attachment> = Vec.new<fax.gmail.Attachment>()
+    /// The quote of the draft showed images that the editor cannot show. They are not in the
+    /// reopened draft.
+    images_lost: bool = false
+}
+
+fn quote_from(kind: fax.reply.Respond, head_html: str, html: str) -> fax.reply.Quote {
+    fax.reply.Quote { kind, head_text: html_text(head_html), head_html: head_html.clone(), text: html_text(html), html: html.clone() }
+}
+
+/// The content of `opened` for the composer.
+pub fn content(opened: fax.gmail.Opened) -> Content needs { std.sys.Random } fails { std.os.Errno } {
+    let message = opened.message
+    let shown = fax.attachments.cid_refs(message.html ?? "")
+    let marker = parse_marker(opened.marker ?? "")
+    let out = Content {
+        from: message.from_email.clone(), to: fax.reply.addresses(message.to), cc: fax.reply.addresses(message.cc)
+        bcc: fax.reply.addresses(opened.bcc), subject: message.subject.clone()
+        body: (message.html ?? fax.reply.text_html(message.body)).clone()
+        marker: (marker ?? Marker.new(.None)?).clone(), foreign: true
+    }
+    for a in message.attachments {
+        if a.content_id is .Some(id) && fax.gmail.contains(shown, id) { out.images_lost = true } else { out.files.push(a.clone()) }
+    }
+    let .Some(html) = message.html else { return out }
+    let .Some(marker) = marker else {
+        out.lossy = lossy(html)
+        return out
+    }
+    let pieces = split(html, marker.kind)
+    out.foreign = false
+    out.body = pieces.body.clone()
+    out.signature = pieces.signature.clone()
+    out.below = pieces.below && pieces.quote is .Some(_)
+    if marker.kind is .Some(kind) && pieces.quote is .Some(quote) {
+        out.quote = .Some((quote_from(kind, quote.0, quote.1), marker.quote ?? false))
+    }
+    out
+}
+
+/// The content of a message that Fax still has in memory, for the composer: after Undo Send. The
+/// HTML part is the one that Fax wrote, so it splits as a draft of Fax does. The inline images
+/// of the quote come back as `data:` URLs.
+pub fn of_outgoing(message: fax.compose.Outgoing, marker: Marker) -> Content {
+    let pieces = split(message.html, marker.kind)
+    let quote: Option<(fax.reply.Quote, bool)> = .None
+    if marker.kind is .Some(kind) && pieces.quote is .Some(piece) {
+        let quoted = piece.1.clone()
+        let images: Vec<fax.reply.QuoteImage> = []
+        for file in message.inline {
+            if file.content_id is .Some(id) && fax.attachments.data_url(file.data) is .Some(url) {
+                quoted = quoted.replace(fax.mime.cid_url(id), url)
+                images.push(fax.reply.QuoteImage { content_id: id.clone(), name: file.name.clone(), url: url.clone() })
+            }
+        }
+        let back = quote_from(kind, piece.0, quoted)
+        back.images = images
+        quote = .Some((back, message.quote ?? false))
+    }
+    Content {
+        from: fax.gmail.parse_address(message.from ?? "").1, to: all_addresses(message.to), cc: all_addresses(message.cc)
+        bcc: all_addresses(message.bcc), subject: message.subject.clone(), body: pieces.body.clone()
+        signature: pieces.signature.clone(), below: pieces.below && quote is .Some(_), quote, marker: marker.clone()
+    }
+}
+
+fn all_addresses(items: Vec<str>) -> Vec<fax.compose.Recipient> {
+    let out: Vec<fax.compose.Recipient> = []
+    for item in items { for r in fax.reply.addresses(item) { out.push(r.clone()) } }
+    out
+}

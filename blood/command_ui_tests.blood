@@ -1,0 +1,298 @@
+namespace fax.command_ui
+
+/// Demo mode with the palette open.
+fn opened(mut s: fax.app.State) -> fax.app.Screen needs { fax.app.World } {
+    let x = fax.app.Screen.open(s)
+    x.press(mut s, "⌘k")
+    x
+}
+
+/// The pause in typing and the search of demo mode end.
+fn answer(mut s: fax.app.State) needs { fax.app.World } {
+    let cmds = ui.Cmds.new<fax.app.Msg>()
+    update(mut s, .Paused(s.command.number), mut cmds)
+    let effect = cmds.pop()
+    if move effect is .Some(e) { if move e is .After { msg, .. } { fax.app.play(mut s, [msg]) } }
+}
+
+/// The rows, the highlighted row and the state of the search of Gmail.
+fn rows_of(s: fax.app.State) -> str {
+    let .Some(f) = s.command.open else { return "closed" }
+    let state = match f.remote { .Idle => "Idle", .Searching => "Searching", .Done(count) => "Done($count)", .Failed(e) => e.clone() }
+    "${std.text.join(f.rows.map({ h => h.id.clone() }), " ")} | ${f.highlight} | $state"
+}
+
+fn texts(s: fax.app.State) -> (str, str) {
+    let .Some(f) = s.command.open else { return ("closed", "") }
+    (f.value.clone(), std.text.join(f.completions.map({ c => c.insert.clone() }), ","))
+}
+
+fn chosen(s: fax.app.State) -> str { s.mail.selected.clone() ?? "none" }
+
+test "local rows show at once, and the rows of Gmail add after the pause" {
+    provide { fax.app.Fake } {
+        let s = fax.app.State.demo()
+        let x = opened(mut s)
+        assert rows_of(s) == " | 0 | Idle" && x.w.focused() == field()
+        x.input(mut s, "halden")
+        assert rows_of(s) == "club contract | 0 | Searching"
+        x.press(mut s, "down")
+        answer(mut s)
+        // No row moves, and the highlighted row stays.
+        assert rows_of(s) == "club contract kickoff | 1 | Done(3)"
+        assert !s.mail.store.contains("kickoff")
+    }
+}
+
+test "the answer for an old query is dropped" {
+    provide { fax.app.Fake } {
+        let s = fax.app.State.demo()
+        let x = opened(mut s)
+        x.input(mut s, "hal")
+        let first = s.command.number
+        x.input(mut s, "den kickoff")
+        fax.app.play(mut s, [.Command(.Found(fax.find_job.Answer { number: first, error: .Some(.Other("late")) }))])
+        assert rows_of(s) == " | 0 | Searching"
+        // The pause of the old query sends nothing.
+        let cmds = ui.Cmds.new<fax.app.Msg>()
+        update(mut s, .Paused(first), mut cmds)
+        assert cmds.is_empty()
+        answer(mut s)
+        assert rows_of(s) == "kickoff | 0 | Done(1)"
+    }
+}
+
+test "arrows and control keys move, and Escape gives the focus back" {
+    provide { fax.app.Fake } {
+        let s = fax.app.State.demo()
+        let x = fax.app.Screen.open(s)
+        x.press(mut s, "/ ⌘k")
+        x.input(mut s, "halden")
+        answer(mut s)
+        x.draw(s)
+        x.press(mut s, "down ⌃n ⌃n")
+        assert rows_of(s) == "club contract kickoff | 2 | Done(3)"
+        x.press(mut s, "⌃p up up")
+        assert rows_of(s) == "club contract kickoff | 0 | Done(3)"
+        x.press(mut s, "escape")
+        assert rows_of(s) == "closed" && s.search.open && x.w.focused() == fax.search_ui.field()
+        x.press(mut s, "⌘k ⌘k")
+        assert rows_of(s) == "closed" && x.w.focused() == fax.search_ui.field()
+    }
+}
+
+test "Enter opens a thread of the view in place" {
+    provide { fax.app.Fake } {
+        let s = fax.app.State.demo()
+        let x = opened(mut s)
+        x.input(mut s, "halden")
+        x.press(mut s, "down enter")
+        assert rows_of(s) == "closed" && s.view == .Inbox && chosen(s) == "contract"
+        // The keys of the list work again.
+        x.press(mut s, "j")
+        assert chosen(s) == "standup"
+    }
+}
+
+test "Enter opens another thread in the results, and Escape goes back" {
+    provide { fax.app.Fake } {
+        let s = fax.app.State.demo()
+        let x = opened(mut s)
+        x.input(mut s, "halden")
+        answer(mut s)
+        x.draw(s)
+        x.press(mut s, "down down enter")
+        assert s.view == .Search("halden") && chosen(s) == "kickoff" && s.thread() is .Some(_)
+        fax.app.play(mut s, [.Sync])
+        assert chosen(s) == "kickoff"
+        x.press(mut s, "escape")
+        assert chosen(s) == "none" && s.view == .Search("halden")
+        x.press(mut s, "escape")
+        assert s.view == .Inbox
+    }
+}
+
+test "a local match that Gmail does not list stays at the top of the results" {
+    provide { fax.app.Fake } {
+        let s = fax.app.State.demo()
+        fax.app.play(mut s, [.Show(.Label("SENT"))])
+        let x = opened(mut s)
+        x.input(mut s, "paym")
+        assert rows_of(s) == "contract | 0 | Searching"
+        x.press(mut s, "enter")
+        assert s.view == .Search("paym") && chosen(s) == "contract" && s.search.back == .Some(.Label("SENT"))
+        let .Some(all) = s.fixture.clone() else { assert false; return }
+        for i in 0..all.len() { for k in 0..all[i].messages.len() { all[i].messages[k].body = all[i].messages[k].body.replace("payment", "money") } }
+        s.fixture = .Some(all)
+        fax.app.play(mut s, [.Sync])
+        assert fax.session.ids(s) == "contract" && chosen(s) == "contract"
+        assert keep_pin(s, .Search("paym"), []).len() == 1 && keep_pin(s, .Search("pay"), []).is_empty()
+    }
+}
+
+test "the empty palette shows the operators, and Enter puts one in the field" {
+    provide { fax.app.Fake } {
+        let s = fax.app.State.demo()
+        let x = opened(mut s)
+        assert s.command.open is .Some(f) && f.completions.len() == fax.local_search.OPERATORS.len()
+        x.press(mut s, "down enter")
+        // The caret is after the colon.
+        x.input(mut s, "maya")
+        assert texts(s) == ("to:maya", "to:maya.okafor@example.com ")
+        assert s.command.open is .Some(f) && !f.rows.is_empty()
+    }
+}
+
+test "Enter opens the first thread while a word starts an operator" {
+    provide { fax.app.Fake } {
+        for text in ["in", "workshop in"] {
+            let s = fax.app.State.demo()
+            let x = opened(mut s)
+            x.input(mut s, text)
+            let .Some(f) = s.command.open.clone() else { assert false; return }
+            assert !f.completions.is_empty() && !f.rows.is_empty() && f.highlight == f.completions.len()
+            x.press(mut s, "enter")
+            assert rows_of(s) == "closed" && chosen(s) == f.rows[0].id
+        }
+    }
+}
+
+test "Tab, or up and Enter, completes the operator" {
+    provide { fax.app.Fake } {
+        for keys in ["tab", "up enter"] {
+            let s = fax.app.State.demo()
+            let x = opened(mut s)
+            x.input(mut s, "workshop in")
+            x.press(mut s, keys)
+            assert texts(s).0 == "workshop in:"
+        }
+    }
+}
+
+test "a completion keeps the words before it, and its operator applies" {
+    provide { fax.app.Fake } {
+        let s = fax.app.State.demo()
+        let x = opened(mut s)
+        x.input(mut s, "halden ha")
+        assert texts(s).1 == "has:attachment"
+        x.press(mut s, "tab")
+        assert texts(s) == ("halden has:attachment", "")
+        assert s.command.open is .Some(f) && f.query.tokens == [("has", "attachment")]
+        x.input(mut s, " from:hal")
+        assert texts(s).1 == "from:club@example.com "
+        x.press(mut s, "enter")
+        assert texts(s).0 == "halden has:attachment from:club@example.com "
+    }
+}
+
+test "Command-Enter opens the results view" {
+    provide { fax.app.Fake } {
+        let s = fax.app.State.demo()
+        let x = opened(mut s)
+        x.press(mut s, "⌘enter")
+        assert rows_of(s) != "closed"
+        x.input(mut s, "from:maya")
+        x.press(mut s, "⌘enter")
+        assert rows_of(s) == "closed" && s.view == .Search("from:maya")
+    }
+}
+
+test "an operator that local data cannot answer shows rows of Gmail only" {
+    provide { fax.app.Fake } {
+        let s = fax.app.State.demo()
+        let x = opened(mut s)
+        x.input(mut s, "halden newer_than:7d")
+        assert rows_of(s) == " | 0 | Searching"
+        assert s.command.open is .Some(f) && f.query.gmail_only && nothing(f) is .None
+    }
+}
+
+test "a sync below the palette keeps its query, highlight and rows" {
+    provide { fax.app.Fake } {
+        let s = fax.app.State.demo()
+        let x = opened(mut s)
+        x.input(mut s, "halden")
+        answer(mut s)
+        x.draw(s)
+        x.press(mut s, "down")
+        let before = rows_of(s)
+        let .Some(all) = s.fixture.clone() else { assert false; return }
+        for i in 0..all.len() { if all[i].id == "contract" { let t = all[i].clone(); t.id = "new"; let _ = try all.insert(0, t); break } }
+        s.fixture = .Some(all)
+        x.play(mut s, [.Sync])
+        assert s.mail.listed[0].id == "new" && rows_of(s) == before && texts(s).0 == "halden"
+        x.press(mut s, "enter")
+        assert chosen(s) == "contract"
+    }
+}
+
+test "Enter on a thread that left the memory opens the results" {
+    provide { fax.app.Fake } {
+        let s = fax.app.State.demo()
+        let x = opened(mut s)
+        x.input(mut s, "halden")
+        x.press(mut s, "down")
+        let _ = s.mail.data.remove("contract")
+        x.press(mut s, "enter")
+        assert rows_of(s) == "closed" && s.view == .Search("halden") && s.command.pin is .None
+    }
+}
+
+test "the list scrolls to the highlighted row" {
+    provide { fax.app.Fake } {
+        let s = fax.app.State.demo()
+        let x = opened(mut s)
+        x.input(mut s, "e")
+        let .Some(f) = s.command.open.clone() else { assert false; return }
+        assert f.rows.len() > 7
+        for _ in f.rows { x.press(mut s, "down") }
+        assert s.command.open is .Some(g) && g.list.offset() > 0
+        for _ in f.rows { x.press(mut s, "up") }
+        assert s.command.open is .Some(g) && g.list.offset() <= ui.engine.units(EDGE)
+    }
+}
+
+test "the palette does not open before a sign-in or over the composer, and feedback closes it" {
+    provide { fax.app.Fake } {
+        let s = fax.app.State.new()
+        fax.app.play(mut s, [.Command(.Open)])
+        assert rows_of(s) == "closed"
+        let d = fax.app.State.demo()
+        let _ = fax.composer_ui.open_new(mut d)
+        fax.app.press(mut d, "⌘k")
+        assert rows_of(d) == "closed"
+        fax.composer_ui.finish(mut d)
+        // In the reply box, it is the key of a link.
+        fax.app.play(mut d, [.Open("contract"), .Reply(.Open)])
+        fax.app.press(mut d, "⌘k")
+        assert rows_of(d) == "closed" && d.reply.open
+        fax.app.play(mut d, [.Reply(.Close)])
+        fax.app.play(mut d, [.Command(.Open), .Command(.Feedback)])
+        assert rows_of(d) == "closed"
+    }
+}
+
+test "the search asks Gmail for the threads that the app does not have" {
+    provide { fax.app.Fake } {
+        let s = fax.session.signed_in(["a", "b"])
+        let x = opened(mut s)
+        s.work = []
+        x.input(mut s, "zebra")
+        x.play(mut s, [.Command(.Paused(s.command.number))])
+        let asked = std.mem.take(mut s.work)
+        assert asked.len() == 1 && asked[0] is .Find(ask) && ask.query == "zebra" && ask.known.contains("a") && ask.known.len() == 2
+        assert current(s) == s.command.number
+        let z = fax.session.mail("z", "SENT")
+        let found: Vec<fax.find_job.Found> = [fax.find_job.Found { id: "z", data: .Some(fax.mailbox.Stored { thread: z.thread.clone(), history_id: "1", bodies: false }) }]
+        fax.session.take(mut s, .Found(fax.find_job.Answer { number: s.command.number, found }))
+        assert rows_of(s) == "z | 0 | Done(1)"
+        x.draw(s)
+        x.press(mut s, "enter")
+        assert s.view == .Search("zebra") && chosen(s) == "z" && fax.session.ids(s) == "z" && current(s) == 0
+        // Its bodies load, and a list without it keeps it.
+        assert s.mail.jobs.any({ j => j is .Body { id, .. } && id == "z" })
+        let run = if s.mail.run is .Some(r) { r.id } else { 0 }
+        fax.session.take(mut s, .Listed { run, listed: [fax.gmail.ThreadRef { id: "a", history_id: "1" }], next: .None })
+        assert fax.session.ids(s) == "z a" && chosen(s) == "z"
+    }
+}

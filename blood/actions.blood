@@ -1,0 +1,95 @@
+/// The actions on a thread: the requests that make them and the requests that undo them.
+namespace fax.actions
+
+@derive(Eq, Show)
+pub enum Kind {
+    Archive, MoveToInbox, Delete,
+    /// Out of the trash and into the inbox.
+    Restore,
+    Spam, NotSpam, MarkUnread, MarkRead,
+    /// Star or unstar.
+    Star,
+    /// Add or remove this label.
+    Label(str),
+}
+
+pub struct Plan {
+    pub ops: Vec<fax.gmail.Op>
+    pub undo: Vec<fax.gmail.Op>
+    pub text: str
+    /// The user took the thread out of the inbox. Jev must not label it again.
+    pub leaves_inbox: bool = false
+}
+
+fn labels(add: Vec<str>, remove: Vec<str>) -> Vec<fax.gmail.Op> { [.Labels { add: add.clone(), remove: remove.clone() }] }
+
+/// The plan of `kind` for `t`. `.None` when the action changes nothing.
+pub fn plan(kind: Kind, t: fax.gmail.Thread, label_name: str) -> Option<Plan> {
+    let none: Vec<str> = []
+    let inbox: Vec<str> = [fax.gmail.INBOX]
+    let spam: Vec<str> = [fax.gmail.SPAM]
+    let unread: Vec<str> = [fax.gmail.UNREAD]
+    let star: Vec<str> = [fax.gmail.STARRED]
+    let in_inbox = t.has_label(fax.gmail.INBOX)
+    match kind {
+        .Archive => {
+            if !in_inbox { return .None }
+            .Some(Plan { ops: labels(none, inbox), undo: labels(inbox, none), text: "Conversation archived", leaves_inbox: true })
+        }
+        .MoveToInbox => {
+            if in_inbox { return .None }
+            .Some(Plan { ops: labels(inbox, none), undo: labels(none, inbox), text: "Conversation moved to Inbox" })
+        }
+        .Delete => .Some(Plan { ops: [.Trash], undo: [.Untrash], text: "Conversation moved to Trash", leaves_inbox: true })
+        .Restore => {
+            // Untrash gives the messages back the labels that they had. A thread that was not in
+            // the inbox goes there, as "Move to inbox" says.
+            let ops: Vec<fax.gmail.Op> = [.Untrash]
+            let undo: Vec<fax.gmail.Op> = []
+            if !in_inbox {
+                ops.append_move(labels(inbox, none))
+                undo.append_move(labels(none, inbox))
+            }
+            undo.push(.Trash)
+            .Some(Plan { ops, undo, text: "Conversation moved to Inbox" })
+        }
+        .Spam => {
+            let had = if in_inbox { inbox.clone() } else { none.clone() }
+            .Some(Plan { ops: labels(spam, had), undo: labels(had, spam), text: "Conversation marked as spam", leaves_inbox: true })
+        }
+        .NotSpam => .Some(Plan { ops: labels(inbox, spam), undo: labels(spam, inbox), text: "Conversation moved to Inbox" })
+        .MarkUnread => {
+            if t.unread() { return .None }
+            .Some(Plan { ops: labels(unread, none), undo: labels(none, unread), text: "Conversation marked as unread" })
+        }
+        .MarkRead => {
+            if !t.unread() { return .None }
+            .Some(Plan { ops: labels(none, unread), undo: labels(unread, none), text: "Conversation marked as read" })
+        }
+        // As in Gmail: a star goes on the newest message, and unstar removes the star from each
+        // message. Undo puts back each star that it removed.
+        .Star => {
+            if !t.starred() {
+                let id = t.last().id.clone()
+                return .Some(Plan {
+                    ops: [.Message { id: id.clone(), add: star.clone(), remove: none.clone() }]
+                    undo: [.Message { id, add: none, remove: star }]
+                    text: "Conversation starred"
+                })
+            }
+            let undo: Vec<fax.gmail.Op> = []
+            for m in t.messages {
+                if m.has_label(fax.gmail.STARRED) { undo.push(.Message { id: m.id.clone(), add: star.clone(), remove: none.clone() }) }
+            }
+            .Some(Plan { ops: labels(none, star), undo, text: "Star removed" })
+        }
+        .Label(id) => {
+            let own: Vec<str> = [id.clone()]
+            if t.has_label(id) {
+                .Some(Plan { ops: labels(none, own), undo: labels(own, none), text: "Label $label_name removed" })
+            } else {
+                .Some(Plan { ops: labels(own, none), undo: labels(none, own), text: "Label $label_name added" })
+            }
+        }
+    }
+}

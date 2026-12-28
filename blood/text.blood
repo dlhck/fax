@@ -1,0 +1,169 @@
+/// Text helpers that the modules share. Offsets are bytes, as in `str`.
+namespace fax.text
+
+/// The offset of `needle` at or after `from`.
+pub fn find(s: str, needle: str, from: u64) -> Option<u64> {
+    if from > s.len() { return .None }
+    try { Option<u64>.Some(s.find_from(needle, from)?) } catch { NotFound {} => .None }
+}
+
+pub fn rfind(s: str, needle: str) -> Option<u64> {
+    try { Option<u64>.Some(std.text.rfind(s, needle)?) } catch { NotFound {} => .None }
+}
+
+pub fn is_space(b: u8) -> bool { b == ' ' || (b >= 9 && b <= 13) }
+pub fn is_alpha(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+pub fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+pub fn is_alnum(b: u8) -> bool { is_alpha(b) || is_digit(b) }
+
+/// ASCII letters in lower case. Other bytes stay, so each offset stays.
+pub fn lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+    }
+    out.into_str_lossy()
+}
+
+/// All letters in lower case. Offsets can change.
+pub fn lower_all(s: str) -> str {
+    let out: str = ""
+    for c in s.chars() { out.push_char(std.text.lower_char(std.text.Char(c))) }
+    out
+}
+
+/// The parts before and after the first `needle`.
+pub fn split_once(s: str, needle: str) -> Option<(str, str)> {
+    let .Some(at) = find(s, needle, 0) else { return .None }
+    .Some((s[0..at].clone(), s[at + needle.len()..].clone()))
+}
+
+/// Removes spaces, also the non-breaking space, from the end.
+pub fn trim_end_wide(s: str) -> str {
+    let end = s.len()
+    while end > 0 {
+        let at = std.text.char_start_before(s, end)
+        let c = std.text.scalar_at(s, at)
+        if c != 0xa0 && !std.text.is_whitespace(std.text.Char(c)) { break }
+        end = at
+    }
+    s[0..end].clone()
+}
+
+test "find, split and lower" {
+    assert find("a-b-c", "-", 2) == .Some(3)
+    assert find("abc", "x", 0) == .None
+    assert split_once("k=v=w", "=") == .Some(("k", "v=w"))
+    assert lower("ÄBc") == "Äbc" && lower_all("ÄBc") == "äbc"
+    assert trim_end_wide("a \u{a0}\n") == "a"
+}
+
+pub fn starts_with_any(s: str, list: [str]) -> bool {
+    for x in list {
+        if s.starts_with(x) { return true }
+    }
+    false
+}
+
+pub fn one_of(s: str, list: [str]) -> bool {
+    for x in list {
+        if s == x { return true }
+    }
+    false
+}
+
+/// The text after `prefix`.
+pub fn strip_prefix(s: str, prefix: str) -> Option<str> {
+    if s.starts_with(prefix) { .Some(s[prefix.len()..].clone()) } else { .None }
+}
+
+/// The text before `suffix`.
+pub fn strip_suffix(s: str, suffix: str) -> Option<str> {
+    if s.ends_with(suffix) { .Some(s[0..s.len() - suffix.len()].clone()) } else { .None }
+}
+
+/// Removes the ASCII bytes of `set` from the start.
+pub fn trim_start_set(s: str, set: str) -> str {
+    let at: u64 = 0
+    while at < s.len() && has_byte(set, s.byte(at)) { at += 1 }
+    s[at..].clone()
+}
+
+/// Removes the ASCII bytes of `set` from the end.
+pub fn trim_end_set(s: str, set: str) -> str {
+    let end = s.len()
+    while end > 0 && has_byte(set, s.byte(end - 1)) { end -= 1 }
+    s[0..end].clone()
+}
+
+pub fn has_byte(set: str, b: u8) -> bool {
+    for i in 0..set.len() {
+        if set.byte(i) == b { return true }
+    }
+    false
+}
+
+/// The number of characters.
+pub fn char_count(s: str) -> u64 {
+    let n: u64 = 0
+    for _ in s.chars() { n += 1 }
+    n
+}
+
+pub fn is_ascii(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) > 127 { return false }
+    }
+    true
+}
+
+/// A carriage return and a line feed each become a space.
+pub fn one_line(s: str) -> str { s.replace("\r", " ").replace("\n", " ") }
+
+pub fn hex_value(b: u8) -> Option<u8> {
+    if is_digit(b) { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10) }
+    .None
+}
+
+/// Percent-decodes. A `%` without two hex digits stays.
+pub fn percent_bytes(s: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '%' && i + 2 < s.len() {
+            if hex_value(s.byte(i + 1)) is .Some(high) {
+                if hex_value(s.byte(i + 2)) is .Some(low) {
+                    out.push_byte(high * 16 + low)
+                    i += 3
+                    continue
+                }
+            }
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out
+}
+
+/// Adds `%XX` for `b`.
+pub fn push_percent(mut out: str, b: u8) {
+    let digits: str = "0123456789ABCDEF"
+    let high = (b >> 4).to_u64()
+    let low = (b & 15).to_u64()
+    out.push("%")
+    out.push(digits[high..high + 1])
+    out.push(digits[low..low + 1])
+}
+
+test "trim, count and percent" {
+    assert trim_start_set("..a.", ". ") == "a." && trim_end_set("a>>", ">") == "a"
+    assert char_count("äb") == 2 && !is_ascii("ä")
+    assert percent_bytes("a%20%C3%A4%zz%4").into_str_lossy() == "a ä%zz%4"
+    let s: str = ""
+    push_percent(mut s, 0xc3)
+    assert s == "%C3"
+}

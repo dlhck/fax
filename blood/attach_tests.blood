@@ -1,0 +1,121 @@
+namespace fax.attach
+
+bundle Disk = { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live }
+
+fn error_of(result: Result<Vec<fax.mime.File>, Problem>) -> str {
+    match result { .Ok(_) => "", .Err(error) => error.text.clone() }
+}
+
+fn refusal(path: str) -> str needs { std.sys.Fs } {
+    match try file(path) { .Ok(_) => "", .Err(error) => error.text.clone() }
+}
+
+test "attaches a file and reads it at send" {
+    provide { Disk } {
+        let dir = std.r#test.TempDir.with_prefix("fax-attach")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = "${std.r#test.TempDir.path(dir)}/Übersicht März.pdf"
+        std.sys.Fs.write(path, std.bytes.of_str("%PDF-1.7 demo"))?
+        let file = file(path)?
+        assert file.name == "Übersicht März.pdf" && file.mime_type == "application/pdf" && file.size == 13
+        let loaded = load([file], [])?
+        assert std.text.from_utf8_lossy(loaded[0].data) == "%PDF-1.7 demo" && loaded[0].name == "Übersicht März.pdf"
+        let kept = file_in_memory(path, 13)?
+        assert kept.source is .Bytes(_)
+        assert (try file_in_memory(path, 12)) is .Err(_)
+    }
+}
+
+test "refuses a file that changed or is gone" {
+    provide { Disk } {
+        let dir = std.r#test.TempDir.with_prefix("fax-attach")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = "${std.r#test.TempDir.path(dir)}/notes.txt"
+        std.sys.Fs.write(path, std.bytes.of_str("one"))?
+        let attached = file(path)?
+        std.sys.Fs.write(path, std.bytes.of_str("one two"))?
+        assert error_of(try load([attached.clone()], [])) == "notes.txt changed after you attached it. Remove it and attach it again"
+        // The same size, but a later change.
+        std.sys.Fs.write(path, std.bytes.of_str("two"))?
+        std.sys.Fs.set_times(path, .Now, .At(std.time.Timestamp { ns: 1000000000 }))?
+        assert error_of(try load([attached.clone()], [])) == "notes.txt changed after you attached it. Remove it and attach it again"
+        std.sys.Fs.remove(path)?
+        assert error_of(try load([attached.clone()], [])) == "notes.txt is gone. Remove it or attach it again"
+    }
+}
+
+test "refuses links, folders and large files with the name only" {
+    provide { Disk } {
+        let dir = std.r#test.TempDir.with_prefix("fax-attach")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.r#test.TempDir.path(dir)
+        std.sys.Fs.write("$root/target.txt", std.bytes.of_str("x"))?
+        std.sys.Fs.symlink("$root/target.txt", "$root/link.txt")?
+        std.sys.Fs.make_dir_all("$root/Fotos")?
+        let big = std.sys.Fs.open("$root/film.mov", .CreateNew)?
+        let grown = try std.sys.Fs.truncate(big, MAX_FILES + 1)
+        std.sys.Fs.close(move big)?
+        assert grown is .Ok(_)
+        let errors: Vec<str> = []
+        for name in ["link.txt", "Fotos", "film.mov", "missing.pdf"] { errors.push(refusal("$root/$name")) }
+        assert errors == [
+            "link.txt is a link. Attach the file that it points to"
+            "Fotos is a folder. Fax attaches files only"
+            "film.mov has 25.0 MB. Gmail sends at most 25.0 MB of files. Share it from Google Drive"
+            "missing.pdf is not attached: it is gone"
+        ]
+        for error in errors { assert !error.contains(root) }
+    }
+}
+
+test "refuses an unreadable file" {
+    provide { Disk } {
+        let dir = std.r#test.TempDir.with_prefix("fax-attach")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = "${std.r#test.TempDir.path(dir)}/secret.txt"
+        std.sys.Fs.close(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0)?)?
+        let error = refusal(path)
+        // A process of root can read it anyway.
+        assert error == "" || error == "secret.txt is not attached: Fax has no permission to read it"
+    }
+}
+
+test "takes the local files that can go and gives the first error" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/a.txt", std.bytes.of_str("a"))?
+        let (files, error) = from_paths(["/x.txt", "/a.txt", "/y.txt"], false)
+        assert files.len() == 1 && error == .Some("x.txt is not attached: it is gone")
+        let (none, demo) = from_paths(["/a.txt"], true)
+        assert none.is_empty() && demo == .Some("Demo mode attaches no files of this Mac")
+    }
+}
+
+test "waits for forwarded files and keeps the limit" {
+    provide { std.sys.MemFs } {
+        let file = Attached { source: .Loading { message: "m", part: "1" }, ..in_memory("plan.pdf", "application/pdf", []) }
+        assert problem([file.clone()]) == .Some("Loading 1 attachment…")
+        assert problem([file.clone(), file.clone()]) == .Some("Loading 2 attachments…")
+        file.source = .Failed("HTTP 404")
+        assert problem([file.clone()]) == .Some("plan.pdf did not load. Remove it to send")
+        let big = Attached { size: 20000000, ..in_memory("a.bin", "application/octet-stream", []) }
+        assert problem([big.clone()]) == .None
+        let image = fax.mime.File { name: "logo.png", mime_type: "image/png", content_id: .Some("logo"), data: Vec.filled(6000000, 0) }
+        assert error_of(try load([big.clone()], [image])).starts_with("The files have 26.0 MB. Gmail sends at most 25.0 MB.")
+    }
+}
+
+fn part(id: str, body: fax.gmail.AttachmentBody) -> fax.gmail.Attachment {
+    fax.gmail.Attachment { part_id: id.clone(), name: "../$id.pdf", mime_type: "application/pdf", size: 9, body: body.clone() }
+}
+
+test "the bytes of a forwarded file load" {
+    let files = forwarded("m", [part("1", .Data([1, 2])), part("2", .Id("x")), part("3", .Id("y"))])
+    assert files[0].name == "1.pdf" && files[0].source == .Bytes([1, 2])
+    assert problem(files) == .Some("Loading 2 attachments…")
+    loaded(mut files, "other", "2", .Ok([7]))
+    assert problem(files) == .Some("Loading 2 attachments…")
+    loaded(mut files, "m", "2", .Ok([7, 8, 9]))
+    assert files[1].size == 3 && files[1].source == .Bytes([7, 8, 9])
+    loaded(mut files, "m", "3", .Err("HTTP 404"))
+    assert problem(files) == .Some("3.pdf did not load. Remove it to send")
+}

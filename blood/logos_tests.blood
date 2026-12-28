@@ -1,0 +1,76 @@
+namespace fax.logos
+
+/// The header of a PNG of this size.
+fn png(width: u8, height: u8) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for b in PNG { out.push(b) }
+    for b in [0u8, 0, 0, 13, 0x49, 0x48, 0x44, 0x52, 0, 0, 0, width, 0, 0, 0, height] { out.push(b) }
+    out
+}
+
+fn reply(status: u16, body: Vec<u8>) -> Option<fax.os.Reply> { .Some(fax.os.Reply { status, body: body.clone() }) }
+
+test "the domain is that of the organization" {
+    for (email, want) in [
+        ("news@example.com", "example.com"),
+        ("a@Mail.Notify.Example.com", "example.com"),
+        ("a@news.example.co.uk", "example.co.uk"),
+        ("a@example.de", "example.de"),
+        ("ann@gmail.com", ""),
+        ("ann@co.uk", ""),
+        ("ann@localhost", ""),
+        ("ann@../../etc.com", ""),
+        ("ann@exa mple.com", ""),
+        ("ann@bücher.example", ""),
+        ("ann", ""),
+        ("", ""),
+    ] {
+        std.test.assert_eq(email, domain(email) ?? "", want)
+    }
+}
+
+test "without a network the request fails" {
+    provide { fax.os.Http.Offline } { assert (try fetch("example.com")) == .Err(.NotReached("No network")) }
+}
+
+test "a request has only the domain" {
+    provide { fax.os.Http.Script } {
+        fax.os.HttpTape.push(reply(200, png(64, 64)))
+        fax.os.HttpTape.push(reply(404, png(64, 64)))
+        fax.os.HttpTape.push(reply(200, std.bytes.of_str("<svg>")))
+        fax.os.HttpTape.push(reply(500, []))
+        assert fetch("example.com")? == png(64, 64)
+        // Without a logo, and with an answer that is not an image, the bytes are empty.
+        assert (fetch("example.com")?).is_empty()
+        assert (fetch("example.com")?).is_empty()
+        assert (try fetch("example.com")) == .Err(.Other("HTTP 500"))
+        assert fax.os.HttpTape.requests()[0].headers.is_empty()
+        assert fax.os.HttpTape.sent()[0] == "GET https://www.google.com/s2/favicons?domain=example.com&sz=64\n"
+    }
+}
+
+test "only a PNG or a JPEG in the limits is a logo" {
+    assert is_logo(png(32, 64))
+    assert !is_logo(png(16, 64)) && is_image(png(16, 64))
+    assert !is_image(png(0, 64))
+    let jpeg: Vec<u8> = [0xFF, 0xD8, 0xFF, 0xE0, 0, 4, 1, 2, 0xFF, 0xC0, 0, 17, 8, 0, 48, 0, 64]
+    assert size(jpeg) == .Some((64, 48))
+    // A header that is cut gives no size.
+    for n in 0..jpeg.len() { assert size(jpeg.view_of()[0..n]) == .None }
+    let large = png(64, 64)
+    while large.len() <= MAX_BYTES { large.push(0) }
+    assert !is_image(large)
+}
+
+test "a saved logo is there until it is old" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        let account = fax.accounts.FIRST
+        assert saved(account, "example.com") == .None
+        save(account, "example.com", png(64, 64))
+        save(account, "example.org", [])
+        assert saved(account, "example.com") == .Some(png(64, 64))
+        assert saved(account, "example.org") == .Some([])
+        delete(account)
+        assert saved(account, "example.com") == .None
+    }
+}

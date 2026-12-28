@@ -1,0 +1,182 @@
+namespace fax.calendar
+
+fn json(text: str) -> std.json.Value fails { std.json.Bad } { std.json.Value.parse(text)? }
+fn at(text: str) -> i64 { let t: Option<std.time.Timestamp> = try std.time.parse_rfc3339(text); if t is .Some(v) { v.ns / 1_000_000_000 } else { 0 } }
+fn event_of(text: str) -> Event fails { std.json.Bad } {
+    if found(json(text)?) is .Event(e) { e.clone() } else { Event { id: "no event", email: "", answer: .NeedsAction } }
+}
+
+test "the event and the answer of the user come from the list" {
+    let list = json("{\"items\": [{\"id\": \"evt1\", \"status\": \"confirmed\", \"attendees\": [{\"email\": \"theo.brandt@example.com\", \"organizer\": true, \"responseStatus\": \"accepted\"}, {\"email\": \"alex@example.com\", \"self\": true, \"responseStatus\": \"tentative\"}]}]}")?
+    assert found(list) == .Event(Event { id: "evt1", email: "alex@example.com", answer: .Tentative })
+}
+
+test "the times of the event come from the list" {
+    let event = event_of("{\"items\": [{\"id\": \"evt1\", \"start\": {\"dateTime\": \"2026-12-10T08:30:00-05:00\", \"timeZone\": \"America/New_York\"}, \"end\": {\"dateTime\": \"2026-12-10T14:00:00+01:00\"}, \"attendees\": [{\"email\": \"alex@example.com\", \"self\": true}]}]}")?
+    assert event.start == .Some(at("2026-12-10T13:30:00Z")) && event.end == .Some(at("2026-12-10T13:00:00Z"))
+    // An event of a whole day has a date and no time.
+    let day = event_of("{\"items\": [{\"id\": \"e\", \"start\": {\"date\": \"2026-12-10\"}, \"attendees\": [{\"email\": \"alex@example.com\", \"self\": true}]}]}")?
+    assert day.id == "e" && day.start == .None
+}
+
+/// An error reply in the shape that Google sends when the project does not have the Calendar API.
+/// The message has a URL and the project number.
+const API_OFF_REPLY: str = "{\"error\": {\"code\": 403, \"message\": \"Google Calendar API has not been used in project 123456 before or it is disabled. Enable it by visiting https://console.developers.google.com/apis/api/calendar-json.googleapis.com/overview?project=123456 then retry.\", \"errors\": [{\"message\": \"Google Calendar API has not been used in project 123456\", \"domain\": \"usageLimits\", \"reason\": \"accessNotConfigured\", \"extendedHelp\": \"https://console.developers.google.com\"}], \"status\": \"PERMISSION_DENIED\", \"details\": [{\"@type\": \"type.googleapis.com/google.rpc.ErrorInfo\", \"reason\": \"SERVICE_DISABLED\", \"domain\": \"googleapis.com\", \"metadata\": {\"consumer\": \"projects/123456\", \"service\": \"calendar-json.googleapis.com\"}}]}}"
+/// A reply with only the reason of the details.
+const DETAILS_REPLY: str = "{\"error\": {\"code\": 403, \"status\": \"PERMISSION_DENIED\", \"details\": [{\"reason\": \"SERVICE_DISABLED\"}]}}"
+
+test "a project without the calendar API is named and the log has no reply text" {
+    let failure = refused(403, API_OFF_REPLY)
+    assert failure.api_off()
+    let line = failure.text()
+    assert line == "HTTP 403 accessNotConfigured"
+    assert !line.contains("123456") && !line.contains("https")
+    assert refused(403, DETAILS_REPLY) == .Http(403, "SERVICE_DISABLED")
+    assert refused(403, DETAILS_REPLY).api_off()
+}
+
+test "other failures say their kind and are not the API note" {
+    let scope = "{\"error\": {\"code\": 403, \"message\": \"Request had insufficient authentication scopes.\", \"errors\": [{\"reason\": \"insufficientPermissions\"}], \"status\": \"PERMISSION_DENIED\"}}"
+    assert refused(403, scope).text() == "HTTP 403 insufficientPermissions"
+    assert refused(400, "{\"error\": {\"code\": 400, \"message\": \"Bad\", \"status\": \"INVALID_ARGUMENT\"}}").text() == "HTTP 400 INVALID_ARGUMENT"
+    assert refused(502, "<html>Bad Gateway for alex@example.com</html>").text() == "HTTP 502"
+    // A hostile reason is cut to a short word.
+    assert refused(400, "{\"error\": {\"errors\": [{\"reason\": \"a b\\nc<script>\"}]}}").text() == "HTTP 400 abcscript"
+    assert !refused(403, scope).api_off()
+    assert !refused(404, API_OFF_REPLY).api_off()
+    let failures: Vec<Failure> = [.Auth, .Network, .Offline, .Parse("syntax")]
+    for f in failures { assert !f.api_off() }
+    assert failures[0].text() == "auth" && failures[1].text() == "network"
+    let eof: Failure = .Parse("eof")
+    assert eof.text() == "parse eof"
+    assert (try parse("{\"items\": [")) == .Err(.Parse("eof"))
+    assert (try parse("Spring workshop")) == .Err(.Parse("syntax"))
+    assert (try parse("{}")) == .Ok(.Missing)
+}
+
+test "no event, a cancelled event and no entry of the user have no buttons" {
+    assert found(json("{\"items\": []}")?) == .Missing
+    assert found(json("{}")?) == .Missing
+    assert found(json("{\"items\": [{\"id\": \"e\", \"status\": \"cancelled\"}]}")?) == .Missing
+    assert found(json("{\"items\": [{\"id\": \"e\", \"attendees\": [{\"email\": \"x@example.com\"}]}]}")?) == .NotInvited
+    assert found(json("{\"items\": [{\"id\": \"e\"}]}")?) == .NotInvited
+}
+
+test "the patch changes only the answer of the user" {
+    assert std.json.encode(patch("alex@example.com", .Declined, "", false)) == "{\"attendeesOmitted\":true,\"attendees\":[{\"email\":\"alex@example.com\",\"responseStatus\":\"declined\",\"comment\":\"\"}]}"
+}
+
+test "the note and the optional flag go with the answer in the patch" {
+    assert std.json.encode(patch("alex@example.com", .Tentative, "I can join after 10:30.", true)) == "{\"attendeesOmitted\":true,\"attendees\":[{\"email\":\"alex@example.com\",\"responseStatus\":\"tentative\",\"comment\":\"I can join after 10:30.\",\"optional\":true}]}"
+}
+
+test "the note and the optional flag of the user come from the list" {
+    let event = event_of("{\"items\": [{\"id\": \"e\", \"attendees\": [{\"email\": \"theo.brandt@example.com\", \"comment\": \"Not mine\", \"optional\": true}, {\"email\": \"alex@example.com\", \"self\": true, \"optional\": true, \"comment\": \"Late\\nby 5 minutes\"}]}]}")?
+    assert event.optional && event.comment == "Late by 5 minutes"
+}
+
+test "the agenda drops cancelled and declined events and keeps free ones" {
+    let nine = "\"start\": {\"dateTime\": \"2027-01-14T09:00:00Z\"}, \"end\": {\"dateTime\": \"2027-01-14T10:00:00Z\"}"
+    let list: Vec<str> = [
+        "{\"iCalUID\": \"a@example.com\", \"summary\": \"Release freeze\", \"start\": {\"date\": \"2027-01-14\"}, \"end\": {\"date\": \"2027-01-15\"}}",
+        "{\"iCalUID\": \"b@example.com\", \"summary\": \"Daily standup\", \"start\": {\"dateTime\": \"2027-01-14T08:30:00+01:00\"}, \"end\": {\"dateTime\": \"2027-01-14T08:45:00+01:00\"}, \"attendees\": [{\"self\": true, \"responseStatus\": \"accepted\"}]}",
+        "{\"iCalUID\": \"c@example.com\", \"summary\": \"Gone\", \"status\": \"cancelled\", $nine}",
+        "{\"iCalUID\": \"d@example.com\", \"summary\": \"No thanks\", $nine, \"attendees\": [{\"self\": true, \"responseStatus\": \"declined\"}]}",
+        "{\"iCalUID\": \"e@example.com\", \"summary\": \"Lunch\\u202e walk\", \"transparency\": \"transparent\", \"start\": {\"dateTime\": \"2027-01-14T11:30:00Z\"}, \"end\": {\"dateTime\": \"2027-01-14T12:00:00Z\"}}",
+        "{\"iCalUID\": \"f@example.com\", \"summary\": \"No time\"}",
+    ]
+    let first = std.time.parse_date("2027-01-14")?
+    let after = std.time.parse_date("2027-01-15")?
+    let wanted: Vec<Item> = [
+        Item { uid: "a@example.com", title: "Release freeze", span: .Days(first, after), free: false },
+        Item { uid: "b@example.com", title: "Daily standup", span: .Time(at("2027-01-14T07:30:00Z"), at("2027-01-14T07:45:00Z")), free: false },
+        Item { uid: "e@example.com", title: "Lunch walk", span: .Time(at("2027-01-14T11:30:00Z"), at("2027-01-14T12:00:00Z")), free: true },
+    ]
+    assert items(json("{\"items\": [${std.text.join(list, ", ")}]}")?) == wanted
+    // A day event without an end lasts one day.
+    let one = items(json("{\"items\": [{\"start\": {\"date\": \"2027-01-14\"}}]}")?)
+    assert one.len() == 1 && one[0].span == .Days(first, after)
+    assert items(json("{}")?).is_empty()
+}
+
+// ---- the requests ----
+
+layer NoRandom: std.sys.Random { fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } { Vec.filled(n, 0) } }
+bundle FakeWeb = { fax.os.Http.Script, std.sys.Clock.Test, NoRandom, std.sys.Stdio.Null }
+
+fn reply(status: u16, body: str) needs { fax.os.HttpTape } { fax.os.HttpTape.push(.Some(fax.os.Reply { status, body: std.bytes.of_str(body) })) }
+fn token(name: str) needs { fax.os.HttpTape } { reply(200, "{\"access_token\": \"$name\", \"expires_in\": 3600}") }
+
+fn session() -> fax.gmail.Gmail {
+    fax.gmail.connect(fax.oauth.auth(fax.config.Config { google_client_id: "client", google_client_secret: "secret", client_from: .Keychain, own: false, typesafe_api_key: .None, jev_key_from: .None }, "refresh"))
+}
+
+fn bearer(r: fax.os.Request) -> str {
+    for h in r.headers { if h.0 == "Authorization" { return h.1.clone() } }
+    ""
+}
+
+test "demo mode sends no request" {
+    provide { FakeWeb } {
+        let g = fax.gmail.connect(fax.oauth.offline())
+        assert (try find(g, "uid")) == .Err(.Offline)
+        assert (try day(g, 0, 0)) == .Err(.Offline)
+        assert (try answer(g, Event { id: "e", email: "a@example.com", answer: .NeedsAction }, .Accepted, "Note")) is .Err(_)
+        assert fax.os.HttpTape.sent().is_empty()
+        g.release()
+    }
+}
+
+test "the search and the agenda ask the primary calendar" {
+    provide { FakeWeb } {
+        let g = session()
+        token("one")
+        reply(200, "{}")
+        reply(200, "{\"items\": [{\"start\": {\"date\": \"2027-01-14\"}}]}")
+        assert (try find(g, "a+b@example.com")) == .Ok(.Missing)
+        assert (try day(g, at("2027-01-14T00:00:00Z"), at("2027-01-15T00:00:00Z"))) is .Ok(agenda) && agenda.len() == 1
+        let sent = fax.os.HttpTape.requests()
+        assert sent[1].url == "$EVENTS?iCalUID=a%2Bb%40example.com&maxResults=10" && bearer(sent[1]) == "Bearer one"
+        assert sent[2].url == "$EVENTS?timeMin=2027-01-14T00%3A00%3A00Z&timeMax=2027-01-15T00%3A00%3A00Z&singleEvents=true&orderBy=startTime&maxAttendees=1&maxResults=250&fields=${fax.net.encode(DAY_FIELDS)}"
+        g.release()
+    }
+}
+
+test "a failed search keeps the reason of the last reply" {
+    provide { FakeWeb } {
+        let g = session()
+        token("one")
+        reply(403, DETAILS_REPLY)
+        assert (try find(g, "uid")) == .Err(.Http(403, "SERVICE_DISABLED"))
+        fax.os.HttpTape.push(.None)
+        assert (try find(g, "uid")) == .Err(.Network)
+        // A refused token gets one more try with a new token.
+        reply(401, "")
+        token("two")
+        reply(200, "{}")
+        assert (try find(g, "uid")) == .Ok(.Missing)
+        let sent = fax.os.HttpTape.requests()
+        assert bearer(sent[sent.len() - 1]) == "Bearer two"
+        reply(401, "")
+        reply(400, "{\"error\": \"invalid_grant\"}")
+        assert (try find(g, "uid")) == .Err(.Auth)
+        g.release()
+    }
+}
+
+test "the answer is one patch that is not sent again" {
+    provide { FakeWeb } {
+        let g = session()
+        let event = Event { id: "e/1", email: "alex@example.com", answer: .NeedsAction }
+        token("one")
+        reply(200, "{}")
+        assert (try answer(g, event, .Accepted, "Hi")) is .Ok(_)
+        let sent = fax.os.HttpTape.requests()
+        assert sent[1].method == "PATCH" && sent[1].url == "$EVENTS/e%2F1?sendUpdates=all"
+        assert std.text.from_utf8_lossy(sent[1].body) == std.json.encode(patch("alex@example.com", .Accepted, "Hi", false))
+        reply(503, "")
+        assert (try answer(g, event, .Accepted, "Hi")) is .Err(.Unsure { .. })
+        assert fax.os.HttpTape.requests().len() == 3
+        g.release()
+    }
+}

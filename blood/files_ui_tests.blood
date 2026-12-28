@@ -1,0 +1,216 @@
+namespace fax.files_ui
+
+/// The state with an open thread of a real session, whose message has two files.
+fn real(files: Vec<fax.gmail.Attachment>, html: Option<str>) -> fax.app.State needs { fax.app.World, std.sys.Env.TestControl } {
+    std.sys.Env.Test.set("HOME", "/home")
+    std.sys.Env.Test.set("TMPDIR", "/tmp")
+    let s = fax.app.State.new()
+    s.session.on = true
+    s.token = TOKEN.clone()
+    for id in ["b", "c"] {
+        let m = fax.gmail.Message { id: "m-$id", subject: "Report", html: html.clone(), attachments: if id == "b" { files.clone() } else { [] }, label_ids: ["INBOX"] }
+        s.mail.listed.push(fax.gmail.ThreadRef { id: id.clone() })
+        s.mail.data.insert(id.clone(), fax.mailbox.Stored { thread: fax.gmail.Thread { id: id.clone(), messages: [m] }, history_id: "", bodies: true })
+    }
+    fax.app.play(mut s, [.Open("b")])
+    s.work = []
+    s
+}
+
+const TOKEN: str = "0123456789abcdef"
+
+fn part(id: str, name: str, mime: str) -> fax.gmail.Attachment {
+    fax.gmail.Attachment { part_id: id.clone(), name: name.clone(), mime_type: mime.clone(), size: 4, body: .Data(b"data".to_vec()) }
+}
+
+fn two() -> Vec<fax.gmail.Attachment> { [part("1", "report.pdf", "application/pdf"), part("2", "tool.command", "application/octet-stream")] }
+
+fn image(id: str, move body: fax.gmail.AttachmentBody) -> fax.gmail.Attachment {
+    fax.gmail.Attachment { part_id: "9", name: "$id.png", mime_type: "image/png", size: 8, content_id: .Some(id.clone()), inline: true, body }
+}
+
+const PNG: [u8; 8] = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
+
+fn first() -> Key { Key { message: "m-b", part: "1" } }
+
+/// The part of the file that the panel shows or loads.
+fn previewed(s: fax.app.State) -> str { if s.files.preview is .Some(p) { p.key.part.clone() } else { "none" } }
+
+/// The answer of the worker for the preview that loads: a file with four bytes.
+fn arrives(mut s: fax.app.State) -> str needs { fax.app.World } {
+    let path = "/tmp/fax-blood-preview/${previewed(s)}.pdf"
+    let made = try fax.os.write_private(path, b"data")
+    assert made is .Ok(_)
+    let key = if s.files.preview is .Some(p) { p.key.clone() } else { first() }
+    fax.app.play(mut s, [.Answer(.Files(.Previewed { key, path: path.clone() }))])
+    path
+}
+
+fn there(path: str) -> bool needs { std.sys.Fs } { fax.os.read(path) is .Some(_) }
+
+test "the file list opens with v and hides the mail" {
+    provide { fax.app.Fake } {
+        let s = real(two(), .None)
+        fax.app.play(mut s, [.Open("c"), .Files(.Open)])
+        assert !s.files.open && s.mail.status == "No attachments"
+        fax.app.play(mut s, [.Open("b"), .Files(.Open)])
+        assert s.files.open && s.dialog_open()
+        fax.app.play(mut s, [.Escape])
+        assert !s.files.open && s.mail.selected == .Some("b")
+    }
+}
+
+test "only the rows of the page open or save a file" {
+    provide { fax.app.Fake } {
+        let s = real(two(), .None)
+        let before = s.mail.status.clone()
+        fax.app.play(mut s, [.Link("fax-attachment:00000000000000000000/save/m-b/1"), .Link("fax-attachment:/open/m-b/1")])
+        assert s.mail.status == before && s.work.is_empty()
+        fax.app.play(mut s, [.Link("fax-attachment:$TOKEN/save/m-b/1")])
+        assert s.mail.status == "Saving report.pdf…" && s.work.len() == 1
+        assert s.work[0] is .Files(.Write { dir, action: .Save, .. }) && dir == "/home/Downloads"
+        // The same file again does nothing.
+        fax.app.play(mut s, [.Link("fax-attachment:$TOKEN/save/m-b/1")])
+        assert s.work.len() == 1
+        // A click shows each type in Quick Look.
+        fax.app.play(mut s, [.Link("fax-attachment:$TOKEN/open/m-b/2")])
+        assert previewed(s) == "2" && s.work.len() == 2
+        assert s.work[1] is .Files(.Preview { dir, .. }) && dir == "/tmp/fax-blood-preview"
+        fax.app.play(mut s, [.Answer(.Files(.NotPreviewed { key: Key { message: "m-b", part: "2" }, error: "no" }))])
+        assert previewed(s) == "none" && s.mail.status == "Not shown: no"
+    }
+}
+
+test "open takes documents only and save takes each type" {
+    provide { fax.app.Fake } {
+        let s = real(two(), .None)
+        fax.app.play(mut s, [.Files(.Open), .Files(.InApp(1))])
+        assert s.mail.status == "Fax does not open .command files. Save it with ⌘↵ in the file list (V)" && s.work.is_empty()
+        assert s.files.highlight == 1
+        fax.app.play(mut s, [.Files(.InApp(0))])
+        assert s.mail.status == "Opening report.pdf…"
+        assert s.work[0] is .Files(.Write { dir, action: .Open, .. }) && dir == "/tmp/fax-blood-attachments"
+        fax.app.play(mut s, [.Answer(.Files(.NotWritten { key: first(), action: .Open, error: "no" }))])
+        assert s.mail.status == "Not opened: no" && s.files.busy.is_empty()
+        fax.app.play(mut s, [.Files(.Save(1)), .Answer(.Files(.Written { key: Key { message: "m-b", part: "2" }, action: .Save, path: "/home/Downloads/tool (1).command" }))])
+        assert s.mail.status == "Saved to ~/Downloads/tool (1).command" && s.files.busy.is_empty()
+        assert s.notice is .Some(n) && n.text == "Saved tool (1).command" && n.reveal == .Some("/home/Downloads/tool (1).command")
+    }
+}
+
+test "enter and escape end the preview and remove its file" {
+    provide { fax.app.Fake } {
+        let s = real(two(), .None)
+        fax.app.play(mut s, [.Files(.Open), .Files(.Preview(0))])
+        let path = arrives(mut s)
+        assert there(path)
+        fax.app.play(mut s, [.Files(.Preview(0))])
+        assert previewed(s) == "none" && !there(path) && s.files.open
+        // Escape ends the preview first, then it closes the list.
+        fax.app.play(mut s, [.Files(.Preview(0))])
+        let again = arrives(mut s)
+        fax.app.play(mut s, [.Escape])
+        assert previewed(s) == "none" && !there(again) && s.files.open
+        fax.app.play(mut s, [.Escape])
+        assert !s.files.open && s.mail.selected is .Some(_)
+    }
+}
+
+test "the keys of the panel move and end the preview" {
+    provide { fax.app.Fake } {
+        let s = real(two(), .None)
+        // Without a preview, the keys of the panel do nothing.
+        fax.app.play(mut s, [.Files(.Open), .Link("app:preview-down")])
+        assert s.files.highlight == 0
+        fax.app.play(mut s, [.Files(.Preview(0))])
+        let path = arrives(mut s)
+        fax.app.play(mut s, [.Files(.Move(1))])
+        assert s.files.highlight == 1 && previewed(s) == "2" && !there(path)
+        fax.app.play(mut s, [.Link("app:preview-up")])
+        assert s.files.highlight == 0 && previewed(s) == "1"
+        let second = arrives(mut s)
+        fax.app.play(mut s, [.Link("app:preview-close")])
+        assert previewed(s) == "none" && !there(second)
+    }
+}
+
+test "another thread and a closed list end the preview" {
+    provide { fax.app.Fake } {
+        let s = real(two(), .None)
+        fax.app.play(mut s, [.Files(.Open), .Files(.Preview(0))])
+        let path = arrives(mut s)
+        fax.app.play(mut s, [.Files(.Close)])
+        assert !there(path)
+        fax.app.play(mut s, [.Files(.Open), .Files(.Preview(0))])
+        let next = arrives(mut s)
+        fax.app.play(mut s, [.Open("c")])
+        assert previewed(s) == "none" && !there(next)
+        // A late answer removes its file.
+        assert !there(arrives(mut s))
+    }
+}
+
+test "the filter finds a part of the name and moves to the first row" {
+    provide { fax.app.Fake } {
+        let s = real(two(), .None)
+        fax.app.play(mut s, [.Files(.Open), .Files(.Move(5)), .Files(.Filter(" TOOL"))])
+        assert s.files.highlight == 0 && shown(s).len() == 1 && shown(s)[0].1.name == "tool.command"
+        fax.app.play(mut s, [.Files(.Filter("x")), .Files(.Move(1)), .Files(.Preview(0))])
+        assert previewed(s) == "none"
+    }
+}
+
+test "demo mode writes no file" {
+    provide { fax.app.Fake } {
+        std.sys.Env.Test.set("HOME", "/home")
+        let s = fax.app.State.demo()
+        fax.app.play(mut s, [.Open("roadmap"), .Files(.Open), .Files(.Preview(0)), .Files(.InApp(0)), .Files(.Filter("checklist")), .Files(.Save(0))])
+        assert s.work.is_empty() && s.mail.status == "Saved to ~/Downloads/launch-checklist.txt" && previewed(s) == "none"
+        fax.app.play(mut s, [.Files(.Reveal)])
+        assert s.mail.status == "Demo mode saves no files"
+    }
+}
+
+test "the images of a new message of the open thread load" {
+    provide { fax.app.Fake } {
+        let s = real([image("first", .Data(PNG.to_vec()))], .Some("<img src=\"cid:first\">"))
+        assert s.files.inline.len() == 1
+        let .Some(t) = s.thread() else { assert false; return }
+        t.messages.push(fax.gmail.Message { id: "m-2", html: .Some("<img src=\"cid:second\"><img src=\"cid:third\">"), attachments: [image("second", .Data(PNG.to_vec())), image("third", .Id("x"))] })
+        s.mail.data.insert("b", fax.mailbox.Stored { thread: t, history_id: "", bodies: true })
+        s.page += 1
+        fax.app.play(mut s, [.Nothing])
+        assert s.files.inline.len() == 2 && s.work.len() == 1
+        // An image that did not load loads with the next page, not at once.
+        let missing = Key { message: "m-2", part: "third" }
+        s.work = []
+        fax.app.play(mut s, [.Answer(.Files(.Images { thread: "b", found: [], missing: [missing.clone()], error: .Some("no") }))])
+        assert s.mail.status == "Images not loaded: no" && s.work.is_empty()
+        s.page += 1
+        fax.app.play(mut s, [.Nothing])
+        assert s.work.len() == 1
+        let page = s.page
+        fax.app.play(mut s, [.Answer(.Files(.Images { thread: "b", found: [(missing.clone(), "data:")], missing: [], error: .None }))])
+        assert s.files.inline.len() == 3 && s.page == page + 1
+        // An answer for another thread is dropped.
+        fax.app.play(mut s, [.Open("c"), .Answer(.Files(.Images { thread: "b", found: [(missing, "data:")], missing: [], error: .None }))])
+        assert s.files.inline.is_empty()
+    }
+}
+
+test "the worker writes a new file for each save" {
+    provide { fax.app.Fake, fax.os.Http.Offline, std.sys.Net.Live } {
+        let g = fax.gmail.connect(fax.oauth.offline())
+        let made = try std.sys.Fs.make_dir_all("/tmp")
+        assert made is .Ok(_)
+        for name in ["report.pdf", "report (1).pdf"] {
+            let e = perform(g, .Write { key: first(), file: part("1", "../a/report.pdf", "application/pdf"), action: .Open, dir: "/tmp/new" })
+            assert e is .Written { path, .. } && path == "/tmp/new/$name"
+            assert fax.os.read("/tmp/new/$name") == .Some("data")
+        }
+        // A file that only Gmail has needs the network.
+        let e = perform(g, .Preview { key: first(), file: fax.gmail.Attachment { body: .Id("x"), ..part("1", "a.pdf", "application/pdf") }, dir: "/tmp/new" })
+        assert e is .NotPreviewed { .. }
+        g.release()
+    }
+}

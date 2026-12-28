@@ -1,0 +1,143 @@
+/// The sidebar.
+namespace fax.draw
+
+fn sidebar(s: fax.app.State, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    v.col("sidebar", ui.Box { w: .Fixed(fax.app.SIDEBAR), h: .Fill }) { mut v =>
+        v.row("strip", ui.Box { w: .Fill, h: .Fixed(48.0), align: .Center, justify: .End, pad: ui.Insets { right: 9.75 } }) { mut v =>
+            let round = v.style(ui.Style { bg: .Some(p.elevated), hover_bg: .Some(ui.Color.over_srgb(p.elevated, p.accent, 1.0)), radius: 15.0, shadow_blur: 3.0, shadow_dy: 1.0, shadow_alpha: fax.draw.shade(if p.dark { 0.5 } else { 0.16 }) })
+            v.row("compose", ui.Box { style: round, ..slot(30.0, 30.0) }) { mut v =>
+                v.on_click(.Composer(.Open))
+                v.describe_click_label("New message")
+                icon(mut v, "icon", "square-pen", ICON, p.text)
+            }
+            tip(mut v, "New message", "C")
+        }
+        v.row("profile", ui.Box { w: .Fill, h: .Fixed(44.0), align: .Center, pad: ui.Insets { left: 7.0, right: 6.5 } }) { mut v =>
+            let hover = v.style(ui.Style { hover_bg: .Some(p.hover), pressed_bg: .Some(p.accent), radius: fax.theme.RADIUS_8 })
+            v.row("accounts", ui.Box { w: .Fill, h: .Fixed(40.0), gap: 3.25, align: .Center, pad: ui.Insets { left: 6.0, right: 4.0 }, style: hover }) { mut v =>
+                v.on_click(.Accounts(.Open))
+                v.describe_click_label("Accounts")
+                let (first, second) = fax.account_ui.lines(s.name, s.me)
+                let calls = fax.account_ui.calls(s)
+                let room = fax.app.SIDEBAR - 13.5 - 10.0 - 28.0 - 6.5 - 3.25 - 12.0 - (if calls { 9.25 } else { 0.0 })
+                v.row("profile", ui.Box { w: .Fill, h: .Hug, gap: 6.5, align: .Center }) { mut v =>
+                    fax.account_ui.avatar(s, mut v, p, first, s.session.photo)
+                    fax.account_ui.who(mut v, p, first, second, ui.FACE_SEMIBOLD, p.text_tertiary, room)
+                }
+                if calls {
+                    let red = v.style(ui.Style { bg: .Some(p.destructive_text), radius: 3.0 })
+                    v.col("calls", ui.Box { w: .Fixed(6.0), h: .Fixed(6.0), style: red }) { mut _v => () }
+                }
+                icon(mut v, "more", "chevrons-up-down", 12.0, p.text_tertiary)
+            }
+        }
+        v.scroll("nav", ui.Box { w: .Fill, h: .Fill, gap: 1.0, pad: ui.Insets { left: 6.5, right: 6.5, top: 6.5 } }) { mut v =>
+            if fax.unified.has(s) { item(mut v, s, p, .Unified, "nav-unified") }
+            item(mut v, s, p, .Inbox, "nav-inbox")
+            item(mut v, s, p, .Action, "nav-action")
+            item(mut v, s, p, .Rest, "nav-rest")
+            let line = v.style(ui.Style { bg: .Some(p.border) })
+            v.col("rule", ui.Box { w: .Fill, h: .Fixed(14.0), pad: ui.Insets.xy(6.5, 6.5) }) { mut v =>
+                v.col("line", ui.Box { w: .Fill, h: .Fixed(1.0), style: line }) { mut _v => () }
+            }
+            for (id, _, symbol) in fax.views.SYSTEM {
+                item(mut v, s, p, .Label(id.clone()), symbol)
+                if id == fax.gmail.DRAFT && !s.later.schedule.entries.is_empty() { item(mut v, s, p, .Scheduled, "nav-scheduled") }
+            }
+            item(mut v, s, p, .All, "nav-all")
+            title(mut v, p, "Categories") { mut _v => () }
+            for c in fax.jev.ALL { item(mut v, s, p, .Category(c), "") }
+            fax.smart_ui.nav(s, p, mut v)
+            title(mut v, p, "Labels") { mut v => icon_button(mut v, p, "plus", "New label", "⇧L", p.text_tertiary, .LabelEdit(.Open), 16.25) }
+            let tree = fax.views.tree(s.labels)
+            for i in 0..tree.len() { label(mut v, s, p, s.labels[i], tree[i]) }
+        }
+        fax.notify_ui.demo_mail(s, p, mut v)
+        fax.update_ui.line(s, p, mut v)
+        fax.outbox_ui.line(s, p, mut v)
+        v.row("footer", ui.Box { w: .Fill, h: .Hug, min_h: 32.5, gap: 6.5, align: .Center, pad: ui.Insets { left: 13.0, right: 6.5, top: 3.25, bottom: 3.25 } }) { mut v =>
+            status(s, p, mut v)
+            icon_button(mut v, p, "settings", "Settings", "⌘,", p.text_tertiary, .Settings(.Toggle))
+            icon_button(mut v, p, "funnel", "Filters", "⇧F", p.text_tertiary, .Filters(.Open))
+        }
+    }
+}
+
+/// The last thing that happened. Without a key, Jev has the place of the status.
+fn status(s: fax.app.State, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    let small = Ink { color: p.text_tertiary, pt: 12.0 }
+    let reads = s.session.running + s.session.waiting.len()
+    if reads == 0 && fax.setup.jev_key(s) is .None {
+        v.row("jev off", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+            v.row("line", ui.Box { w: .Hug, h: .Hug, gap: 3.25 }) { mut v =>
+                v.on_click(.Settings(.Toggle))
+                v.describe_click_label("Jev is off. Add key")
+                text(mut v, "off", "Jev is off.", small)
+                v.text("add", "Add key", v.style(ui.Style { color: .Some(p.text_secondary), hover_color: .Some(p.text), inherit_hover: true, font: font(small) }))
+            }
+        }
+        return
+    }
+    // A long status wraps, so that the user can read all of it.
+    let room = fax.app.SIDEBAR - 19.5 - 56.0 - 13.0
+    let sentence: Option<str> = if reads > 0 { .None } else { fax.net.plain(s.mail.status) }
+    let line: str = if reads > 0 { "Jev sorts $reads threads…" } else { sentence.clone() ?? s.mail.status }
+    fax.control.paragraph(mut v, "status", fit(mut v, line, small, room * 2.7), p.text_tertiary, 12.0)
+    if sentence is .Some(_) { tip(mut v, s.mail.status, "") }
+}
+
+/// The title of a section. `more` is at the right of it.
+pub fn title(mut v: ui.View<fax.app.Msg>, p: fax.theme.Palette, name: str, more: (mut ui.View<fax.app.Msg>) -> ()) {
+    v.row(name, ui.Box { w: .Fill, h: .Fixed(36.6), align: .Center, pad: ui.Insets { left: 6.5, top: 16.25, bottom: 3.25 } }) { mut v =>
+        v.row("name", ui.Box { w: .Fill, h: .Hug }) { mut v => text(mut v, "title", name, Ink { color: p.text_tertiary, pt: 12.0, face: ui.FACE_SEMIBOLD }) }
+        more(mut v)
+    }
+}
+
+/// A view in the sidebar. A category has no symbol but a dot in its color.
+fn item(mut v: ui.View<fax.app.Msg>, s: fax.app.State, p: fax.theme.Palette, view: fax.views.View, symbol: str) {
+    let active = s.settings is .None && s.view == view
+    let name = view.title(s.labels)
+    let count = if view is .Unified { fax.unified.count(s) } else if view == fax.draft_ui.view() { s.drafts.count } else if view is .Scheduled { s.later.schedule.entries.len() } else { fax.views.count(view, s.mail, s.triage) }
+    v.row("view $name", nav_box(mut v, p, active, 6.5)) { mut v =>
+        v.on_click(.Show(view.clone()))
+        v.describe_click_label(name)
+        v.row("icon", slot(ICON, ICON)) { mut v =>
+            if view is .Category(c) { dot(mut v, "dot", category_color(p, c)) }
+            else { icon(mut v, "symbol", symbol, ICON, if active { p.text } else { ui.Color.over_srgb(p.bg, p.text_secondary, 0.6) }) }
+        }
+        nav_text(mut v, p, name, active, 160.0)
+        if count > 0 { text(mut v, "count", "$count", Ink { color: p.text_tertiary, pt: 12.0 }) }
+    }
+}
+
+/// A label of the user. A nested label shows its last part, to the right of its parent.
+fn label(mut v: ui.View<fax.app.Msg>, s: fax.app.State, p: fax.theme.Palette, l: fax.gmail.Label, place: (u64, str)) {
+    let active = s.settings is .None && s.view == .Label(l.id.clone())
+    let left = 14.0 * place.0.to_f32()
+    v.row("label ${l.id}", ui.Box { pad: ui.Insets { left: 6.5 + left, right: 3.25 }, ..nav_box(mut v, p, active, 6.5) }) { mut v =>
+        v.on_click(.Show(.Label(l.id.clone())))
+        v.describe_click_label(l.name)
+        v.row("icon", slot(ICON, ICON)) { mut v => dot(mut v, "dot", label_color(p, l)) }
+        let hot = active || v.hover_within(v.scope_id())
+        nav_text(mut v, p, place.1, active, (if hot { 157.5 } else { 190.0 }) - left)
+        if hot {
+            v.row("controls", ui.Box { w: .Hug, h: .Hug }) { mut v =>
+                icon_button(mut v, p, "pencil", "Rename label", "⇧R", p.text_tertiary, .LabelEdit(.Edit(.Rename(l.id.clone()))), 16.25)
+                icon_button(mut v, p, "trash", "Delete label", "⇧D", p.text_tertiary, .LabelEdit(.Edit(.Delete(l.id.clone()))), 16.25)
+            }
+        }
+    }
+}
+
+fn nav_box(mut v: ui.View<fax.app.Msg>, p: fax.theme.Palette, active: bool, left: f32) -> ui.Box {
+    let bg: Option<ui.Color> = if active { .Some(p.sidebar_active) } else { .None }
+    let style = v.style(ui.Style { bg, hover_bg: .Some(if active { p.sidebar_active } else { p.hover }), radius: fax.theme.RADIUS_8 })
+    ui.Box { h: .Fixed(30.0), gap: 6.5, align: .Center, style, pad: ui.Insets { left, right: 6.5 } }
+}
+
+fn nav_text(mut v: ui.View<fax.app.Msg>, p: fax.theme.Palette, name: str, active: bool, room: f32) {
+    let ink = Ink { color: if active { p.text } else { p.text_secondary }, face: ui.FACE_MEDIUM }
+    v.row("name", ui.Box { w: .Fill, h: .Hug }) { mut v => text(mut v, "text", fit(mut v, name, ink, room), ink) }
+}
+

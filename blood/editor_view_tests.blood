@@ -1,0 +1,19 @@
+namespace fax.editor_view
+
+test "the window takes files for the composer, and the box takes them for the reply" {
+    provide { fax.app.Fake } {
+        let s = fax.app.State.demo()
+        let page = Frame { x: 700.0, y: 500.0, w: 400.0, h: 100.0 }
+        let none: [Option<Frame>; 3] = [.None, .None, .None]
+        assert drop_zone(s, none).1.w == 0.0
+        fax.app.play(mut s, [.Open("contract"), .Reply(.Open)])
+        let (own, box) = drop_zone(s, [.None, .Some(page), .None])
+        assert own == slot(s, .Reply) && box.x < page.x && box.y < page.y && box.x + box.w > page.x + page.w && box.y + box.h > page.y + page.h && box.y + box.h < s.h
+        fax.app.play(mut s, [.Composer(.Open)])
+        let (at, all) = drop_zone(s, [.Some(page), .Some(page), .None])
+        assert at == slot(s, .Compose) && all == (Frame { x: 0.0, y: 0.0, w: s.w, h: s.h })
+        // A dialog over the composer keeps the files out.
+        fax.app.play(mut s, [.Question(.Ask(.SignOut))])
+        assert drop_zone(s, [.Some(page), .Some(page), .None]).1.w == 0.0
+    }
+}

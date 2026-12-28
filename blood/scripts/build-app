@@ -1,0 +1,64 @@
+#!/bin/bash
+# Build "Fax Blood.app": a release binary in an app bundle with an ad hoc signature.
+#
+#   scripts/build-app [--out <dir>]
+#
+# The default <dir> is dist/. `blood` must be in PATH. With FAX_GOOGLE_CLIENT_ID and
+# FAX_GOOGLE_CLIENT_SECRET, the bundle carries this Google client: only for a private build. The
+# script never prints the values. The bundle has its own identifier and link scheme, so
+# it can stay on the same Mac as the Rust app. Both use the same data. It has no share extension.
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+out="$root/dist"
+if [ "${1:-}" = --out ]; then out=$2; elif [ $# -gt 0 ]; then echo "usage: scripts/build-app [--out <dir>]" >&2; exit 2; fi
+if [ -n "${FAX_GOOGLE_CLIENT_ID:-}" ] && [ -z "${FAX_GOOGLE_CLIENT_SECRET:-}" ] || [ -z "${FAX_GOOGLE_CLIENT_ID:-}" ] && [ -n "${FAX_GOOGLE_CLIENT_SECRET:-}" ]; then
+    echo "Set both FAX_GOOGLE_CLIENT_ID and FAX_GOOGLE_CLIENT_SECRET, or neither." >&2; exit 1
+fi
+version=$(sed -n 's/^pub const VERSION: str = "\(.*\)"/\1/p' "$root/update.blood")
+app="$out/Fax Blood.app"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+(cd "$root" && blood build -o "$app/Contents/MacOS/Fax")
+icon="$root/../assets/icon/Fax.icns"
+if [ -f "$icon" ]; then cp "$icon" "$app/Contents/Resources/Fax.icns"; fi
+plist="$app/Contents/Info.plist"
+cat > "$plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key><string>en</string>
+    <key>CFBundleDisplayName</key><string>Fax Blood</string>
+    <key>CFBundleExecutable</key><string>Fax</string>
+    <key>CFBundleIdentifier</key><string>io.github.dlhck.fax.blood</string>
+    <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+    <key>CFBundleName</key><string>Fax Blood</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>$version</string>
+    <key>CFBundleVersion</key><string>${version%%-*}</string>
+    <key>CFBundleIconFile</key><string>Fax</string>
+    <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
+    <key>LSMinimumSystemVersion</key><string>13.0</string>
+    <key>NSHighResolutionCapable</key><true/>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleURLName</key><string>io.github.dlhck.fax.blood.actions</string>
+            <key>CFBundleTypeRole</key><string>Viewer</string>
+            <key>CFBundleURLSchemes</key><array><string>fax-blood</string></array>
+        </dict>
+    </array>
+</dict>
+</plist>
+EOF
+if [ -n "${FAX_GOOGLE_CLIENT_ID:-}" ]; then
+    python3 - "$plist" <<'EOF'
+import os, plistlib, sys
+with open(sys.argv[1], "rb") as f: p = plistlib.load(f)
+p["FaxGoogleClientID"], p["FaxGoogleClientSecret"] = os.environ["FAX_GOOGLE_CLIENT_ID"], os.environ["FAX_GOOGLE_CLIENT_SECRET"]
+with open(sys.argv[1], "wb") as f: plistlib.dump(p, f)
+EOF
+fi
+plutil -lint "$plist"
+codesign --force --sign - "$app"
+codesign --verify --strict "$app"
+echo "$app"

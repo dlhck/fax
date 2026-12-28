@@ -1,0 +1,42 @@
+namespace fax.from
+
+priv fn alias(email: str, default: bool, primary: bool) -> fax.gmail.Alias {
+    fax.gmail.Alias { email: email.clone(), default, primary }
+}
+
+fn picked(aliases: Vec<fax.gmail.Alias>, from: str, to: str, cc: str) -> str {
+    let message = fax.gmail.Message { id: "m", from_email: from.clone(), to: to.clone(), cc: cc.clone() }
+    if alias_for(aliases, message) is .Some(alias) { alias.email.clone() } else { "" }
+}
+
+test "an answer uses the address that got the message" {
+    let aliases: Vec<fax.gmail.Alias> = [
+        alias("me@example.com", false, true)
+        alias("team@example.com", true, false)
+        alias("billing@example.com", false, false)
+    ]
+    assert picked(aliases, "ann@example.com", "Ann <ann@example.com>, BILLING@example.com", "me@example.com") == "billing@example.com"
+    assert picked(aliases, "ann@example.com", "list@example.com", "me@example.com") == "me@example.com"
+    // A message that the user sent from an address.
+    assert picked(aliases, "billing@example.com", "ann@example.com", "") == "billing@example.com"
+    // Not to an address of the user: the default address.
+    assert picked(aliases, "ann@example.com", "list@example.com", "") == "team@example.com"
+    assert picked([], "ann@example.com", "list@example.com", "") == ""
+}
+
+test "the headers of an address" {
+    let team = alias("team@example.com", false, false)
+    assert headers(.None) == (.None, .None)
+    assert headers(.Some(team.clone())) == (.Some("team@example.com"), .None)
+    team.name = "Halden, Team"
+    team.reply_to = .Some("help@example.com")
+    assert headers(.Some(team.clone())) == (.Some("\"Halden, Team\" <team@example.com>"), .Some("help@example.com"))
+    assert label(team) == "Halden, Team <team@example.com>"
+}
+
+test "the keys of the list" {
+    let picker = Picker.open(0)
+    assert picker.key("up", 3) == .Some(.Moved) && picker.highlighted == 2
+    assert picker.key("down", 3) == .Some(.Moved) && picker.highlighted == 0
+    assert picker.key("enter", 3) == .Some(.Pick(0)) && picker.key("escape", 3) == .Some(.Close) && picker.key("x", 3) == .None
+}

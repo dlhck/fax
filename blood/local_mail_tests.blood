@@ -1,0 +1,315 @@
+namespace fax.local_mail
+
+const ME: str = "me@example.com"
+
+bundle Memory = { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Stdio.Null }
+
+fn sample(id: str) -> fax.gmail.Thread {
+    fax.gmail.Thread { id: id.clone(), messages: [fax.gmail.Message {
+        id: "$id-1", from_name: "Ann Lee", from_email: "ann@example.com", to: ME, subject: "Subject $id"
+        date: 1_700_000_000_000, body: "First line\nSecond line", label_ids: ["INBOX"]
+    }] }
+}
+
+fn fetched(id: str, history_id: str, full: bool) -> fax.gmail.Fetched {
+    let thread = sample(id)
+    if !full { thread.messages[0].body = "" }
+    fax.gmail.Fetched { thread, history_id: history_id.clone(), full }
+}
+
+fn listed(id: str, history_id: str) -> fax.gmail.ThreadRef { fax.gmail.ThreadRef { id: id.clone(), history_id: history_id.clone() } }
+
+/// The data of the thread `i` of the list.
+fn at(b: fax.mailbox.Mailbox, i: u64) -> fax.gmail.Thread {
+    let ids = b.ids()
+    if b.data.get_cloned(ids[i]) is .Some(x) { x.thread } else { sample("none") }
+}
+
+fn show(mut b: fax.mailbox.Mailbox, listed: Vec<fax.gmail.ThreadRef>, fetched: Vec<fax.gmail.Fetched>) {
+    b.set_listed(listed)
+    b.place(fetched)
+}
+
+fn rows(v: fax.mailbox.Mailbox) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in v.listed { out.push(r.id.clone()) }
+    out
+}
+
+/// The inbox with the threads "a", "b" and "c".
+fn inbox() -> fax.mailbox.Mailbox {
+    let v = fax.mailbox.Mailbox {}
+    show(mut v, [listed("a", "1"), listed("b", "1"), listed("c", "1")], [fetched("a", "1", true), fetched("b", "1", true), fetched("c", "1", true)])
+    v
+}
+
+fn versioned(t: fax.gmail.Thread, history_id: str) -> fax.mail_store.Versioned { fax.mail_store.Versioned { thread: t.clone(), history_id: history_id.clone() } }
+
+fn with_body(id: str, body: str) -> fax.gmail.Thread {
+    let t = sample(id)
+    t.messages[0].body = body.clone()
+    t
+}
+
+fn stores(mut s: fax.mail_store.MailStore, id: str) -> bool needs { std.sys.Fs } { s.get(ME, id) is .Some(_) }
+
+test "trash and spam throw a thread away" {
+    assert throws_away([.Trash])
+    assert throws_away([.Labels { add: ["SPAM"], remove: ["INBOX"] }])
+    assert !throws_away([.Labels { add: [], remove: ["INBOX"] }])
+    assert !throws_away([.Untrash])
+}
+
+test "undo of a failed undo reverses it" {
+    let ops: Vec<fax.gmail.Op> = [.Untrash, .Labels { add: ["INBOX"], remove: [] }]
+    let undo: Vec<fax.gmail.Op> = [.Labels { add: [], remove: ["INBOX"] }, .Trash]
+    assert undo_of(ops) == undo
+}
+
+test "a view shows the threads that belong in it" {
+    let t = sample("a")
+    assert fax.mailbox.in_view(t, .Label("INBOX")) && fax.mailbox.in_view(t, .All) && !fax.mailbox.in_view(t, .Label("L1"))
+    t.messages[0].label_ids = ["INBOX", "TRASH"]
+    assert !fax.mailbox.in_view(t, .Label("INBOX")) && !fax.mailbox.in_view(t, .All) && fax.mailbox.in_view(t, .Label("TRASH"))
+    assert !fax.mailbox.in_view(t, .Search("ann")) && fax.mailbox.in_view(t, .Search("in:trash ann")) && fax.mailbox.in_view(t, .Search("in:anywhere ann"))
+    assert !fax.mailbox.in_view(t, .Search("in:spam ann"))
+    t.messages[0].label_ids = ["L1"]
+    assert !fax.mailbox.in_view(t, .Search("in:inbox ann"))
+    // With OR or a group, `in:inbox` can be one choice of several.
+    assert fax.mailbox.in_view(t, .Search("in:inbox OR label:l1")) && fax.mailbox.in_view(t, .Search("{in:inbox from:ann}"))
+}
+
+test "a stored thread opens with its bodies and sends no request" {
+    provide { Memory } {
+        let s = fax.mail_store.MailStore.memory()?
+        defer fax.mail_store.MailStore.close(move s)
+        let _ = s.put(ME, [versioned(with_body("a", "Stored body"), "5")])
+        let v = inbox()
+        show(mut v, [listed("a", "5"), listed("b", "5")], [fetched("a", "5", false), fetched("b", "5", false)])
+        assert v.partial("a")
+        open_from_disk(mut v, mut s, ME, "a")
+        assert !v.partial("a")
+        assert at(v, 0).last().body == "Stored body"
+    }
+}
+
+test "a stored thread with an older history id shows and then is replaced" {
+    provide { Memory } {
+        let s = fax.mail_store.MailStore.memory()?
+        defer fax.mail_store.MailStore.close(move s)
+        let t = Tickets {}
+        let _ = s.put(ME, [versioned(with_body("a", "Old body"), "5")])
+        // A new message came. The headers do not change the stored thread.
+        let headers = fetched("a", "6", false)
+        headers.thread.messages.push(sample("a").messages[0].clone())
+        headers.thread.messages[1].id = "a-2"
+        headers.thread.messages[1].body = ""
+        let v = inbox()
+        show(mut v, [listed("a", "6")], [headers])
+        open_from_disk(mut v, mut s, ME, "a")
+        assert at(v, 0).messages[0].body == "Old body" && at(v, 0).messages[1].body == ""
+        // The load from Gmail must run.
+        assert v.partial("a")
+        let new = fetched("a", "6", true)
+        new.thread.messages[0].body = "New body"
+        new.thread.messages.push(at(v, 0).messages[1].clone())
+        assert v.not_older(new)
+        assert keep_on_disk(t, mut s, ME, [fax.gmail.Fetched { thread: new.thread.clone(), history_id: "6", full: true }], t.tick) > 0
+        v.place([new])
+        assert at(v, 0).messages[0].body == "New body" && !v.partial("a")
+        let .Some(stored) = s.get(ME, "a") else { assert false; return }
+        assert stored.history_id == "6" && stored.thread.messages[0].body == "New body"
+    }
+}
+
+test "a sync writes a thread once" {
+    provide { Memory } {
+        let s = fax.mail_store.MailStore.memory()?
+        defer fax.mail_store.MailStore.close(move s)
+        let t = Tickets {}
+        assert keep_on_disk(t, mut s, ME, [fetched("a", "5", true)], t.tick) > 0
+        assert keep_on_disk(t, mut s, ME, [fetched("a", "5", true)], t.tick) == 0
+        // New headers with other labels change the labels of the stored thread.
+        let labeled = fetched("a", "7", false)
+        labeled.thread.messages[0].label_ids.push("L1")
+        assert keep_on_disk(t, mut s, ME, [labeled], t.tick) == 0
+        let .Some(stored) = s.get(ME, "a") else { assert false; return }
+        assert stored.history_id == "7" && stored.thread.has_label("L1") && !stored.thread.messages[0].body.is_empty()
+        // Data without a history id, as an undo puts it back, does not go into the store.
+        assert keep_on_disk(t, mut s, ME, [fetched("a", "", true)], t.tick) == 0
+        // A sync that shows the thread in Trash takes it out of the store.
+        let trashed = fetched("a", "8", false)
+        trashed.thread.messages[0].label_ids = ["TRASH"]
+        let _ = keep_on_disk(t, mut s, ME, [trashed], t.tick)
+        assert !stores(mut s, "a")
+        // Before the address is known, nothing goes into the store.
+        assert keep_on_disk(t, mut s, "", [fetched("a", "9", true)], t.tick) == 0
+    }
+}
+
+test "an answer that began before clear or trash writes nothing" {
+    provide { Memory } {
+        let s = fax.mail_store.MailStore.memory()?
+        defer fax.mail_store.MailStore.close(move s)
+        let t = Tickets {}
+        // A bodies load and a caching run began before Clear.
+        let ticket = t.tick
+        let run = t.run
+        t.clear()
+        assert keep_on_disk(t, mut s, ME, [fetched("a", "5", true)], ticket) == 0
+        assert take_cached(t, mut s, ME, run, ticket, "b", .Ok(.Some(fetched("b", "5", true)))) == .Stopped
+        assert !stores(mut s, "a") && !stores(mut s, "b")
+        // A load that begins after Clear writes.
+        assert keep_on_disk(t, mut s, ME, [fetched("a", "5", true)], t.tick) > 0
+
+        // Gmail confirmed a move to Trash. The thread leaves the store, and an answer that began
+        // before cannot put it back.
+        let before = t.tick
+        thrown_on_disk(mut t, mut s, ME, ["a"])
+        assert !stores(mut s, "a")
+        let _ = keep_on_disk(t, mut s, ME, [fetched("a", "5", true)], before)
+        assert !stores(mut s, "a")
+        // After an undo, a new load stores it again.
+        assert keep_on_disk(t, mut s, ME, [fetched("a", "6", true)], t.tick) > 0
+
+        // Gmail no longer has "b" (HTTP 404). The run goes on with the next thread.
+        let _ = s.put(ME, [versioned(sample("b"), "5")])
+        assert take_cached(t, mut s, ME, t.run, t.tick, "b", .Ok(.None)) == .Wrote(0)
+        assert !stores(mut s, "b")
+        assert take_cached(t, mut s, ME, t.run, t.tick, "b", .Err(.Other("HTTP 500"))) == .Failed
+    }
+}
+
+test "a load that a sync overtook is not loaded again" {
+    let v = inbox()
+    show(mut v, [listed("a", "5")], [fetched("a", "5", false)])
+    // A sync finished while Gmail answered. The answer is as new as the list.
+    show(mut v, [listed("a", "5")], [])
+    assert v.not_older(fetched("a", "5", true))
+    // An answer older than the list loads again.
+    show(mut v, [listed("a", "9")], [fetched("a", "9", false)])
+    assert !v.not_older(fetched("a", "8", true))
+    // An answer for a thread that the view does not list.
+    assert !v.not_older(fetched("z", "9", true))
+}
+
+test "the caching run takes the newest threads first" {
+    provide { Memory } {
+        let s = fax.mail_store.MailStore.memory()?
+        defer fax.mail_store.MailStore.close(move s)
+        let _ = s.put(ME, [versioned(sample("b"), "1")])
+        let trashed = fetched("c", "1", false)
+        trashed.thread.messages[0].label_ids = ["TRASH"]
+        let v = fax.mailbox.Mailbox {}
+        show(mut v, [listed("a", "1"), listed("b", "1"), listed("c", "1"), listed("d", "1"), listed("e", "1")],
+            [fetched("a", "1", false), fetched("b", "1", false), trashed])
+        // Gmail lists the newest first. "b" is stored and "c" is in Trash.
+        assert caching_plan(v, mut s, ME) == ["a", "d", "e"]
+        v.loading.insert("d", 0)
+        assert caching_plan(v, mut s, ME) == ["a", "e"]
+        assert wants_bodies(v, mut s, ME, "a") && !wants_bodies(v, mut s, ME, "d")
+        assert !wants_bodies(v, mut s, ME, "b") && !wants_bodies(v, mut s, ME, "gone")
+    }
+}
+
+/// A start of the app: the view is empty, and the store has the inbox with the threads "x" and "y"
+/// ("x" is newest) and their headers.
+fn store_inbox(mut s: fax.mail_store.MailStore) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    s.put_heads(ME, [versioned(with_body("x", "Body"), "7"), versioned(sample("y"), "6")])
+    // "z" has no headers in the store.
+    s.put_list(ME, "INBOX", fax.mail_store.List { threads: [listed("x", "7"), listed("y", "6"), listed("z", "5")], history_id: "40" })
+}
+
+fn stored_rows(mut s: fax.mail_store.MailStore, account: str) -> Option<u64> needs { std.sys.Fs } {
+    let .Some(l) = s.list(account, "INBOX") else { return .None }
+    .Some(l.threads.len())
+}
+
+test "the stored list shows at the start before the address is known" {
+    provide { Memory } {
+        let s = fax.mail_store.MailStore.memory()?
+        defer fax.mail_store.MailStore.close(move s)
+        store_inbox(mut s)
+        let v = fax.mailbox.Mailbox {}
+        v.tickets.start()
+        show_stored(mut v, mut s)
+        assert v.tickets.shown == .Some(ME)
+        // The first sync is a history sync from the base of the stored list.
+        assert v.base == .Some("40")
+        // "z" shows as a row that loads.
+        assert rows(v) == ["x", "y", "z"] && v.ids() == ["x", "y"]
+        // Headers only: the bodies load on demand.
+        assert v.partial("x") && at(v, 0).messages[0].body.is_empty()
+        // Before the address is known, nothing goes into the store.
+        save_list(v, mut s, "", v.tickets.tick)
+        assert stored_rows(mut s, ME) == .Some(3)
+        // Gmail gives the same address: the list stays.
+        assert account_known(mut v, mut s, ME)
+        assert v.tickets.shown is .None && v.listed.len() == 3
+        // A sync keeps the new list.
+        v.take_out("y")
+        save_list(v, mut s, ME, v.tickets.tick)
+        assert stored_rows(mut s, ME) == .Some(2)
+    }
+}
+
+test "the stored list of another account goes" {
+    provide { Memory } {
+        let s = fax.mail_store.MailStore.memory()?
+        defer fax.mail_store.MailStore.close(move s)
+        store_inbox(mut s)
+        let v = fax.mailbox.Mailbox {}
+        show_stored(mut v, mut s)
+        assert v.data.len() == 2
+        assert !account_known(mut v, mut s, "other@example.com")
+        assert v.listed.is_empty() && v.data.len() == 0 && v.base is .None
+        // Nothing of it goes to the other account.
+        assert stored_rows(mut s, "other@example.com") is .None
+    }
+}
+
+test "the first start keeps the headers and the list" {
+    provide { Memory } {
+        let s = fax.mail_store.MailStore.memory()?
+        defer fax.mail_store.MailStore.close(move s)
+        // The inbox loaded "a", "b" and "c" before the address was known.
+        let v = inbox()
+        assert s.last_account() is .None
+        assert account_known(mut v, mut s, ME)
+        save_list(v, mut s, ME, v.tickets.tick)
+        assert s.heads(ME, v.listed).len() == 3
+        // A list of a search, of Trash or of Spam does not go in.
+        assert view_key(.Search("from:ann")) is .None && view_key(.Label("TRASH")) is .None && view_key(.Label("SPAM")) is .None
+        assert view_key(.All) == .Some("ALL") && view_key(.Label("L1")) == .Some("L1")
+        assert s.last_account() == .Some(ME)
+    }
+}
+
+test "a sync whose last piece began before a clear keeps no list" {
+    provide { Memory } {
+        let s = fax.mail_store.MailStore.memory()?
+        defer fax.mail_store.MailStore.close(move s)
+        let v = inbox()
+        let ticket = v.tickets.tick
+        v.tickets.clear()
+        save_list(v, mut s, ME, ticket)
+        assert stored_rows(mut s, ME) is .None
+        save_list(v, mut s, ME, v.tickets.tick)
+        assert stored_rows(mut s, ME) == .Some(3)
+    }
+}
+
+test "a view that the session did not open shows its stored list" {
+    provide { Memory } {
+        let s = fax.mail_store.MailStore.memory()?
+        defer fax.mail_store.MailStore.close(move s)
+        let labeled = sample("x")
+        labeled.messages[0].label_ids = ["L1"]
+        // "y" lost the label, so it does not show.
+        s.put_heads(ME, [versioned(labeled, "7"), versioned(sample("y"), "7")])
+        s.put_list(ME, "L1", fax.mail_store.List { threads: [listed("x", "7"), listed("y", "7")], history_id: "" })
+        let v = fax.mailbox.Mailbox { loaded: .Label("L1") }
+        show_from_disk(mut v, mut s, ME)
+        assert rows(v) == ["x"] && v.ids() == ["x"] && v.base is .None
+    }
+}

@@ -1,0 +1,18 @@
+#!/bin/bash
+# Play the check scenes in the real web views: scripts/check-editor [<scene>...]
+# Run it after a build and outside the sandbox. It prints `ok` or `FAIL` for each scene.
+cd "$(dirname "$0")/.." || exit 1
+mkdir -p shots
+out=$(mktemp -d); trap 'rm -rf "$out"' EXIT
+scenes=("$@")
+[ $# = 0 ] && scenes=($(grep -o '"check-[a-z0-9-]*"' scenes_write.blood | tr -d '"' | sort -u))
+check() {
+    [ -e "$2/stop" ] && exit 0
+    if FAX_LOOK=dark FAX_SCENE=$1 FAX_CHECK=$PWD/shots/$1-dark.png timeout 45 ./fax > "$2/$1" 2>&1 && ! grep -q "script failed" "$2/$1"; then echo "ok   $1"
+    else echo "FAIL $1"; grep -v "^ok" "$2/$1" | cut -c1-900 | sed 's/^/     /'; touch "$2/failed"; fi
+    # No scene may start after one that took the focus.
+    if grep -q "took the focus" "$2/$1"; then touch "$2/stop"; fi
+}
+export -f check
+printf '%s\n' "${scenes[@]}" | xargs -P 8 -I{} bash -c 'check "$1" "$2"' _ {} "$out"
+[ ! -e "$out/failed" ]

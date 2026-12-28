@@ -1,0 +1,532 @@
+/// The search palette (`⌘K`). The threads in memory that match show at each key. After a pause in
+/// typing, the same query goes to Gmail unchanged, and its results add to the rows when they arrive.
+/// Enter opens the highlighted thread, `⌘↵` opens the results view of the query, and Escape closes
+/// the palette. The operators show as rows: all of them while the field is empty, and the operator
+/// or the values that complete the last word while the user types. Tab or Enter completes.
+namespace fax.command_ui
+
+/// The pause in typing before the query goes to Gmail.
+const PAUSE: std.time.Duration = std.time.Duration { ns: 300_000_000 }
+/// The time that the search of demo mode takes, and that of a slow one.
+const DEMO_TIME: std.time.Duration = std.time.Duration { ns: 800_000_000 }
+const SLOW_TIME: std.time.Duration = std.time.Duration { ns: 60_000_000_000 }
+const WIDTH: f32 = 600.0
+const ROW: f32 = 60.0
+const COMPLETION: f32 = 32.0
+/// The space above and below the rows.
+const EDGE: f32 = 4.0
+/// Six rows show without a scroll.
+const LIST: f32 = 368.0
+
+/// The palette and the thread that it opened in a results view.
+pub struct Part {
+    open: Option<Finder> = .None
+    /// The query and the thread that Enter opened in the results view of the query. The thread stays
+    /// in the list of that view, also when Gmail does not list it.
+    pub pin: Option<(str, str)> = .None
+    /// Counts the queries. An answer for an older one is dropped.
+    number: u64 = 0
+    /// Demo mode: the search of Gmail takes a minute, so that a scene can show it.
+    pub slow: bool = false
+}
+
+/// The part of a search that Gmail does.
+@derive(Eq, Show)
+enum Remote {
+    /// No query.
+    Idle,
+    /// The query waits for the pause in typing, or for the answer of Gmail.
+    Searching,
+    /// Gmail gave this many threads.
+    Done(u64),
+    Failed(str),
+}
+
+struct Finder {
+    /// The text of the field, and the same without the space around it.
+    value: str = ""
+    text: str = ""
+    index: fax.local_search.Index
+    query: fax.local_search.Query = fax.local_search.Query {}
+    /// The rows of the operators, above the rows of the threads.
+    completions: Vec<fax.local_search.Completion>
+    rows: Vec<fax.local_search.Hit> = []
+    /// The highlighted row: a completion, or a thread after the completions.
+    highlight: u64 = 0
+    remote: Remote = .Idle
+    /// Threads that Gmail found and that are not in memory.
+    fetched: std.Map<str, fax.mailbox.Stored> = []
+    /// The dates of the rows by the id of the thread.
+    dates: std.Map<str, str> = []
+    list: ui.VList
+}
+
+pub enum Msg {
+    /// `⌘K`: open the palette, or close it.
+    Open, Close,
+    Text(str),
+    /// The pause after the query with this number is over.
+    Paused(u64),
+    Found(fax.find_job.Answer),
+    Move(i64),
+    /// Enter: the highlighted row.
+    Enter,
+    /// A click on a row.
+    Choose(u64),
+    /// Tab.
+    Complete,
+    /// `⌘↵`: the results view of the query.
+    Results,
+    Wheel(f32),
+    /// The feedback dialog replaces the palette.
+    Feedback,
+}
+
+fn field() -> ui.Id { ui.key("root").child("palette").child("box").child("query").child("field") }
+
+pub fn update(mut s: fax.app.State, m: Msg, mut cmds: ui.Cmds<fax.app.Msg>) needs { fax.app.World } {
+    match m {
+        .Open => {
+            if s.command.open is .Some(_) { let _ = close(mut s); back(s, mut cmds); return }
+            if !opens(s) { return }
+            open(mut s)
+            cmds.focus(field())
+        }
+        .Close => if close(mut s) { back(s, mut cmds) }
+        .Text(value) => changed(mut s, value, mut cmds)
+        .Paused(number) => ask(mut s, number, mut cmds)
+        .Found(answer) => take(mut s, answer)
+        .Move(delta) => {
+            let .Some(f) = s.command.open.take() else { return }
+            let count = (f.completions.len() + f.rows.len()).to_i64()
+            if count > 0 { f.highlight = std.num.clamp(f.highlight.to_i64() + delta, 0, count - 1).to_u64(); reveal(mut f) }
+            s.command.open = .Some(f)
+        }
+        .Enter => if s.command.open is .Some(f) { choose(mut s, f.highlight, mut cmds) }
+        .Choose(at) => choose(mut s, at, mut cmds)
+        .Complete => if s.command.open is .Some(f) { complete(mut s, if f.highlight < f.completions.len() { f.highlight } else { 0 }, mut cmds) }
+        .Results => results(mut s)
+        .Wheel(dy) => {
+            let .Some(f) = s.command.open.take() else { return }
+            let _ = f.list.scroll_by(dy)
+            s.command.open = .Some(f)
+        }
+        .Feedback => { let _ = close(mut s); cmds.send(.Feedback(.Open)) }
+    }
+}
+
+fn open(mut s: fax.app.State) {
+    let names: Map<str, str> = Map.new()
+    for l in s.labels { names.put(l.id.clone(), l.name.clone()) }
+    let threads: Vec<fax.gmail.Thread> = []
+    for r in s.mail.listed { if s.mail.data.get_view(r.id) is .Some(x) { threads.push(x.thread.clone()) } }
+    s.mail.store.for_each { _id, x => threads.push(x.thread.clone()) }
+    let index = fax.local_search.Index.new(threads, names)
+    let f = Finder { completions: fax.local_search.complete("", index), index, list: ui.VList.from(1, 0, [], [], LIST, LIST) }
+    layout(mut f)
+    s.command.open = .Some(f)
+}
+
+/// Escape. The result is true when something closed.
+pub fn close(mut s: fax.app.State) -> bool { s.command.open.take() is .Some(_) }
+
+/// The focus goes back to the search field, if that is open.
+pub fn back(s: fax.app.State, mut cmds: ui.Cmds<fax.app.Msg>) { if s.search.open { cmds.focus(fax.search_ui.field()) } }
+
+/// The number of the query that shows, for the worker of an older one, which stops.
+pub fn current(s: fax.app.State) -> u64 { if s.command.open is .Some(_) { s.command.number } else { 0 } }
+
+/// The text changed: the completions and the local rows show at once, and the search of Gmail starts
+/// after the pause in typing.
+fn changed(mut s: fax.app.State, value: str, mut cmds: ui.Cmds<fax.app.Msg>) needs { std.sys.Clock } {
+    let .Some(f) = s.command.open.take() else { return }
+    let completions = fax.local_search.complete(value, f.index)
+    let text = value.trim().clone()
+    f.value = value.clone()
+    let new = text != f.text
+    if new || completions != f.completions {
+        f.completions = completions
+        if new {
+            f.query = fax.local_search.Query.parse(text)
+            f.rows = f.index.search(f.query)
+            f.text = text
+            s.command.number += 1
+            f.remote = if f.query.is_empty() { .Idle } else { .Searching }
+        }
+        // A word can start the name of an operator by chance ("invoice"), so Enter opens the first
+        // thread. The values of an operator ("from:") stay first.
+        let last: str = ""
+        for word in std.text.split_whitespace(value) { last = word.clone() }
+        let values = last.contains(":") && value.ends_with(last)
+        f.highlight = if values || f.rows.is_empty() { 0 } else { f.completions.len() }
+        layout(mut f)
+        reveal(mut f)
+        if new && f.remote == .Searching { cmds.after(PAUSE, .Command(.Paused(s.command.number))) }
+    }
+    s.command.open = .Some(f)
+    date(mut s)
+}
+
+/// The query is the same after the pause: send it to Gmail. Demo mode searches the fixture.
+fn ask(mut s: fax.app.State, number: u64, mut cmds: ui.Cmds<fax.app.Msg>) {
+    let .Some(f) = s.command.open else { return }
+    if number != s.command.number { return }
+    let query = f.text.clone()
+    if s.fixture is .Some(all) {
+        let junk = fax.gmail.query_places(query).any({ place => fax.text.one_of(place, ["spam", "trash", "anywhere"]) })
+        let answer = fax.find_job.Answer { number }
+        for t in all {
+            if answer.found.len() == fax.find_job.RESULTS { break }
+            if !fax.app.matches(t, .Search(query.clone())) || !(junk || fax.mailbox.in_view(t, .All)) { continue }
+            answer.found.push(fax.find_job.Found { id: t.id.clone(), data: .Some(fax.mailbox.Stored { thread: t.clone(), history_id: "", bodies: true }) })
+        }
+        cmds.after(if s.command.slow { SLOW_TIME } else { DEMO_TIME }, .Command(.Found(answer)))
+        return
+    }
+    let known: std.Set<str> = []
+    s.mail.data.for_each { id, _x => let _ = known.insert(id.clone()) }
+    s.mail.store.for_each { id, _x => let _ = known.insert(id.clone()) }
+    f.fetched.for_each { id, _x => let _ = known.insert(id.clone()) }
+    s.work.push(.Find(fax.find_job.Ask { number, query, known }))
+}
+
+pub fn take(mut s: fax.app.State, answer: fax.find_job.Answer) needs { std.sys.Clock } {
+    if answer.number != s.command.number { return }
+    let .Some(f) = s.command.open.take() else { return }
+    if answer.error is .Some(e) { f.remote = .Failed(e.text()); s.command.open = .Some(f); return }
+    for x in answer.found { if x.data is .Some(d) { f.fetched.insert(x.id.clone(), d.clone()) } }
+    f.remote = .Done(answer.found.len())
+    let hits: Vec<fax.local_search.Hit> = []
+    for x in answer.found { if thread(s, f, x.id) is .Some(t) { hits.push(fax.local_search.Hit { id: x.id.clone(), tier: fax.local_search.GMAIL, date: t.last().date }) } }
+    fax.local_search.merge(mut f.rows, hits)
+    layout(mut f)
+    s.command.open = .Some(f)
+    date(mut s)
+}
+
+/// The search of demo mode fails with `error`.
+pub fn fail_with(mut s: fax.app.State, error: str) needs { std.sys.Clock } { take(mut s, fax.find_job.Answer { number: s.command.number, error: .Some(.Other(error.clone())) }) }
+
+/// The data of a thread of the palette: from the open view, the store, or Gmail.
+fn thread(s: fax.app.State, f: Finder, id: str) -> Option<fax.gmail.Thread> {
+    if s.mail.data.get_view(id) is .Some(x) { return .Some(x.thread.clone()) }
+    if s.mail.store.get_view(id) is .Some(x) { return .Some(x.thread.clone()) }
+    if f.fetched.get_view(id) is .Some(x) { .Some(x.thread.clone()) } else { .None }
+}
+
+fn date(mut s: fax.app.State) needs { std.sys.Clock } {
+    let .Some(f) = s.command.open.take() else { return }
+    for hit in f.rows { if !f.dates.contains(hit.id) { f.dates.insert(hit.id.clone(), fax.dates.short(hit.date, s.now)) } }
+    s.command.open = .Some(f)
+}
+
+/// The text in place of the rows.
+fn nothing(f: Finder) -> Option<str> {
+    if !f.rows.is_empty() || f.query.is_empty() { return .None }
+    if f.remote is .Done(_) { return .Some("No conversations match this search") }
+    // The note above the list says it.
+    if f.query.gmail_only { .None } else { .Some("No loaded conversation matches") }
+}
+
+/// The heights of the rows, with the space above and below them.
+fn heights(f: Finder) -> Vec<f32> {
+    let out: Vec<f32> = [EDGE]
+    for _ in f.completions { out.push(COMPLETION) }
+    for _ in f.rows { out.push(ROW) }
+    if nothing(f) is .Some(_) { out.push(40.0) }
+    if out.len() == 1 { return [] }
+    out.push(EDGE)
+    out
+}
+
+fn list_h(f: Finder) -> f32 {
+    let sum: f32 = 0.0
+    for h in heights(f) { sum += h }
+    std.num.min(sum, LIST)
+}
+
+fn layout(mut f: Finder) {
+    let units: Vec<i64> = []
+    let heads: Vec<bool> = []
+    for h in heights(f) { units.push(ui.engine.units(h)); heads.push(false) }
+    let offset = f.list.offset()
+    f.list = ui.VList.from(std.num.max(units.len(), 1), 0, units, heads, list_h(f), LIST)
+    let _ = f.list.scroll_to(offset)
+}
+
+/// Scroll so that all of the highlighted row shows.
+fn reveal(mut f: Finder) {
+    let all = heights(f)
+    if f.highlight + 1 >= all.len() { return }
+    let top: f32 = 0.0
+    for i in 0..f.highlight + 1 { top += all[i] }
+    let bottom = ui.engine.units(top + all[f.highlight + 1] - list_h(f))
+    if f.list.offset() > ui.engine.units(top) { let _ = f.list.scroll_to(ui.engine.units(top)) }
+    if f.list.offset() < bottom { let _ = f.list.scroll_to(bottom) }
+}
+
+/// Complete with the row `at`, or open its thread. A thread of the open view opens in place. Another
+/// one opens in the results view of the query and stays in its list. Escape on the list then goes
+/// back to the view before.
+fn choose(mut s: fax.app.State, at: u64, mut cmds: ui.Cmds<fax.app.Msg>) needs { fax.app.World } {
+    let .Some(f) = s.command.open.clone() else { return }
+    if at < f.completions.len() { complete(mut s, at, mut cmds); return }
+    let row = at - f.completions.len()
+    if row >= f.rows.len() { return }
+    let id = f.rows[row].id.clone()
+    // A sync took the thread out of memory after the search: Gmail lists it again in the results, if
+    // it still matches.
+    if thread(s, f, id) is .None { results(mut s); return }
+    let _ = close(mut s)
+    s.settings = .None
+    if !s.mail.data.contains(id) {
+        if !(s.view is .Search(_)) { s.search.back = .Some(s.view.clone()) }
+        s.command.pin = .Some((f.text.clone(), id.clone()))
+        s.show(.Search(f.text.clone()))
+        pin(mut s, id, f.fetched.get_cloned(id))
+    }
+    s.open(id)
+}
+
+/// Put the completion `at` in place of the last word.
+fn complete(mut s: fax.app.State, at: u64, mut cmds: ui.Cmds<fax.app.Msg>) needs { std.sys.Clock } {
+    let .Some(f) = s.command.open else { return }
+    if at >= f.completions.len() { return }
+    let value = fax.local_search.apply(f.value, f.completions[at].insert)
+    changed(mut s, value, mut cmds)
+    cmds.focus(field())
+}
+
+/// Put the thread `id` at the top of the open view, when the view does not have it.
+fn pin(mut s: fax.app.State, id: str, fetched: Option<fax.mailbox.Stored>) needs { std.sys.Clock } {
+    if s.mail.data.contains(id) { return }
+    let stored = s.mail.store.remove(id)
+    let .Some(x) = (if stored is .Some(_) { stored } else { fetched.clone() }) else { return }
+    let listed: Vec<fax.gmail.ThreadRef> = [fax.gmail.ThreadRef { id: id.clone(), history_id: x.history_id.clone() }]
+    listed.append_move(std.mem.take(mut s.mail.listed))
+    s.mail.listed = listed
+    s.mail.data.insert(id.clone(), x)
+    s.refresh(.None)
+}
+
+/// A new first page of `source` keeps the pinned thread at its top.
+pub fn keep_pin(s: fax.app.State, source: fax.gmail.Source, listed: Vec<fax.gmail.ThreadRef>) -> Vec<fax.gmail.ThreadRef> {
+    let .Some((query, id)) = s.command.pin else { return listed.clone() }
+    if source != .Search(query.clone()) || listed.any({ r => r.id == id }) { return listed.clone() }
+    let out: Vec<fax.gmail.ThreadRef> = [fax.gmail.ThreadRef { id: id.clone() }]
+    for r in listed { out.push(r.clone()) }
+    out
+}
+
+fn results(mut s: fax.app.State) needs { fax.app.World } {
+    let .Some(f) = s.command.open else { return }
+    let text = f.text.clone()
+    if text.is_empty() { return }
+    let _ = close(mut s)
+    if !(s.view is .Search(_)) { s.search.back = .Some(s.view.clone()) }
+    if s.view == .Search(text.clone()) { s.settings = .None; s.sync() } else { s.show(.Search(text)) }
+}
+
+/// In the composer and in the reply box, `⌘K` is the key of a link.
+fn opens(s: fax.app.State) -> bool {
+    s.signed_in() && !s.dialog_open() && s.composer.composer is .None && !(s.mail_shows() && s.editors.keys == .Some(.Reply))
+}
+
+/// The keys while no dialog is open and a list shows.
+pub fn keys(s: fax.app.State, mut v: ui.View<fax.app.Msg>) {
+    if opens(s) { v.key(.Char { ch: 'k' }, ui.Mods { cmd: true }, .Command(.Open)) }
+}
+
+pub fn covers(s: fax.app.State) -> bool { s.command.open is .Some(_) }
+
+pub fn draw(s: fax.app.State, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    let .Some(f) = s.command.open else { return }
+    fax.control.dialog(mut v, p, "palette", "Search", fax.control.Frame { w: WIDTH, top: 96.0, radius: 16.0, subtle: true }, .Command(.Close), { mut v, p =>
+        let cmd = ui.Mods { cmd: true }
+        v.key(.Char { ch: 'k' }, cmd, .Command(.Close))
+        v.key(.Char { ch: 'i' }, ui.Mods { cmd: true, shift: true }, .Command(.Feedback))
+        v.key(.Char { ch: 'r' }, cmd, .Sync)
+        v.row("query", ui.Box { w: .Fill, h: .Fixed(43.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+            fax.draw.icon(mut v, "icon", "search", fax.draw.ICON, p.text_tertiary)
+            fax.control.bare_field(mut v, p, "field", "Search mail…", f.value, { move text => .Command(.Text(move text)) })
+            v.on_key(.Enter, ui.Mods {}, .Command(.Enter))
+            v.on_key(.Enter, cmd, .Command(.Results))
+            v.on_key(.Down, ui.Mods {}, .Command(.Move(1)))
+            v.on_key(.Up, ui.Mods {}, .Command(.Move(-1)))
+            v.on_key(.Char { ch: 'n' }, ui.Mods { ctrl: true }, .Command(.Move(1)))
+            v.on_key(.Char { ch: 'p' }, ui.Mods { ctrl: true }, .Command(.Move(-1)))
+            if !f.completions.is_empty() { v.on_key(.Tab, ui.Mods {}, .Command(.Complete)) }
+            fax.draw.text(mut v, "key", "Esc", fax.draw.Ink { color: p.text_tertiary, pt: 12.0, face: ui.FACE_MEDIUM })
+        }
+        fax.draw.hline(mut v, p)
+        let mini = fax.draw.Ink { color: p.text_tertiary, pt: 12.0 }
+        if !f.query.tokens.is_empty() { tokens(f, p, mut v) }
+        if f.text.is_empty() {
+            v.row("filters", ui.Box { w: .Fill, h: .Fixed(28.0), align: .Center, pad: ui.Insets { left: 16.0, top: 4.0 } }) { mut v => fax.draw.text(mut v, "text", "Filters", fax.draw.Ink { face: ui.FACE_MEDIUM, ..mini }) }
+        }
+        if f.query.gmail_only {
+            v.col("note", ui.Box { w: .Fill, h: .Fixed(32.0) }) { mut v =>
+                v.row("line", ui.Box { w: .Fill, h: .Fixed(31.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+                    fax.draw.icon(mut v, "icon", "info", 12.0, p.text_tertiary)
+                    fax.draw.text(mut v, "text", "Gmail only: Fax cannot check an operator of this search in loaded mail", mini)
+                }
+                fax.draw.hline(mut v, p)
+            }
+        }
+        rows(s, f, p, mut v)
+        foot(f, p, mut v)
+    })
+}
+
+/// The operators of the query that the local search applies.
+fn tokens(f: Finder, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    v.col("tokens", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+        v.row("line", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, pad: ui.Insets.xy(16.0, 8.0) }) { mut v =>
+            fax.draw.icon(mut v, "icon", "list-filter", 12.0, p.text_tertiary)
+            for i in 0..f.query.tokens.len() {
+                let (key, value) = f.query.tokens[i]
+                let style = v.style(ui.Style { border: .Some(p.border_strong), border_w: 1.0, radius: 8.125, pad: ui.Insets.xy(7.5, 0.0) })
+                v.row_ix(i, ui.Box { w: .Hug, h: .Fixed(16.25), align: .Center, style }) { mut v =>
+                    fax.draw.text(mut v, "key", "$key:", fax.draw.Ink { color: p.text_tertiary, pt: 12.0 })
+                    fax.draw.text(mut v, "value", value, fax.draw.Ink { color: p.text, pt: 12.0 })
+                }
+            }
+        }
+        fax.draw.hline(mut v, p)
+    }
+}
+
+fn rows(s: fax.app.State, f: Finder, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    let count = heights(f).len()
+    if count == 0 { return }
+    v.list("list", ui.Box { w: .Fill, h: .Fixed(list_h(f)) }, f.list.shown()) { mut v =>
+        let shown = f.list.shown()
+        for i in shown.first..shown.end {
+            if i == 0 || i + 1 == count { v.row_ix(i, ui.Box { w: .Fill, h: .Fixed(EDGE) }) { mut _v => () }; continue }
+            let at = i - 1
+            if at < f.completions.len() { completion(f, at, p, mut v) }
+            else if at - f.completions.len() < f.rows.len() { found(s, f, at, p, mut v) }
+            else if nothing(f) is .Some(text) {
+                v.row_ix(i, ui.Box { w: .Fill, h: .Fixed(40.0), align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v => fax.draw.text(mut v, "text", text, fax.draw.Ink { color: p.text_tertiary }) }
+            }
+        }
+    }
+    v.on_input { move e => match e.kind { .Wheel { dy, .. } => .Send(.Command(.Wheel(dy))), _ => .Pass } }
+}
+
+/// A row that the pointer can choose.
+fn line(mut v: ui.View<fax.app.Msg>, p: fax.theme.Palette, f: Finder, at: u64, h: f32, name: str, body: (mut ui.View<fax.app.Msg>) -> ()) {
+    let on = at == f.highlight
+    let style = v.style(ui.Style { bg: if on { .Some(p.selected) } else { .None }, hover_bg: .Some(p.hover), pressed_bg: .Some(p.accent), radius: fax.theme.RADIUS_6 })
+    v.row_ix(at + 1, ui.Box { w: .Fill, h: .Fixed(h), pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+        v.row("row", ui.Box { w: .Fill, h: .Fill, gap: 8.0, align: .Center, style, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+            v.on_click(.Command(.Choose(at)))
+            v.describe_click_label(name)
+            body(mut v)
+        }
+    }
+}
+
+/// The operator, what it does, and an example.
+fn completion(f: Finder, at: u64, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    let c = f.completions[at]
+    let insert = fax.text.trim_end_wide(c.insert)
+    line(mut v, p, f, at, COMPLETION, insert, { mut v =>
+        let bold = fax.draw.Ink { color: p.text, face: ui.FACE_MEDIUM }
+        let plain = fax.draw.Ink { color: p.text_tertiary }
+        let mini = fax.draw.Ink { pt: 12.0, ..plain }
+        let room = 520.0 - v.measure_text(insert, fax.draw.font(bold)) - v.measure_text(c.example, fax.draw.font(mini))
+        fax.draw.icon(mut v, "icon", "list-filter", 14.0, p.text_tertiary)
+        fax.draw.text(mut v, "insert", insert, bold)
+        v.row("detail", ui.Box { w: .Fill, h: .Hug }) { mut v => fax.draw.text(mut v, "text", fax.draw.fit(mut v, c.detail, plain, room), plain) }
+        fax.draw.text(mut v, "example", c.example, mini)
+    })
+}
+
+/// A thread: the sender, the subject with two labels, and the line that has the words.
+fn found(s: fax.app.State, f: Finder, at: u64, base: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    let id = f.rows[at - f.completions.len()].id
+    let .Some(t) = thread(s, f, id) else { return }
+    let last = t.last()
+    let unread = t.unread()
+    let sender = if last.from_name.is_empty() { last.from_email.clone() } else { last.from_name.clone() }
+    let from: Vec<str> = f.query.words.clone()
+    for w in f.query.from { from.push(w.clone()) }
+    let subject: Vec<str> = f.query.words.clone()
+    for w in f.query.subject { subject.push(w.clone()) }
+    // A mark mixes with the color of its row.
+    let accent = s.palette().accent
+    let p = if at == f.highlight { fax.theme.Palette { accent: ui.Color.over_srgb(base.selected, accent, accent.a), ..base } } else { base }
+    // The row without its padding.
+    let w = WIDTH - 34.0
+    line(mut v, p, f, at, ROW, "$sender, ${last.subject}", { mut v =>
+        v.col("text", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+            let mini = fax.draw.Ink { color: p.text_tertiary, pt: 12.0 }
+            v.row("sender", ui.Box { w: .Fill, h: .Fixed(20.0), gap: 6.5, align: .Center }) { mut v =>
+                let when = f.dates.get_cloned(id) ?? ""
+                fax.draw.dot(mut v, "dot", if unread { p.brand } else { ui.Color.clear() })
+                let room = w - 19.5 - v.measure_text(when, fax.draw.font(mini)) - (if t.starred() { 18.5 } else { 0.0 }) - (if t.has_attachment() { 18.5 } else { 0.0 })
+                marked(mut v, p, "name", sender, from, fax.draw.Ink { color: p.text, face: if unread { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM } }, room)
+                if t.starred() { fax.draw.icon(mut v, "star", "star-fill", 12.0, p.yellow) }
+                if t.has_attachment() { fax.draw.icon(mut v, "files", "paperclip", 12.0, p.text_tertiary) }
+                fax.draw.text(mut v, "date", when, mini)
+            }
+            v.row("subject", ui.Box { w: .Fill, h: .Fixed(20.0), gap: 6.5, align: .Center, pad: ui.Insets { left: 13.0 } }) { mut v =>
+                let labels = s.labels.filter({ l => t.has_label(l.id) })
+                labels.truncate(2)
+                let room = w - 13.0
+                for l in labels { room -= 35.0 + v.measure_text(l.name, fax.draw.font(mini)) }
+                marked(mut v, p, "text", last.subject, subject, fax.draw.Ink { color: p.text_secondary }, room)
+                for i in 0..labels.len() { fax.draw.pill(mut v, p, "label $i", labels[i].name, fax.draw.label_color(p, labels[i]), true) }
+            }
+            v.row("line", ui.Box { w: .Fill, h: .Fixed(17.0), align: .Center, pad: ui.Insets { left: 13.0 } }) { mut v => marked(mut v, p, "text", fax.local_search.excerpt(t, f.query), f.query.words, mini, w - 13.0) }
+        }
+    })
+}
+
+/// `text` with a mark on each word that a word of `query` starts.
+fn marked(mut v: ui.View<fax.app.Msg>, p: fax.theme.Palette, key: str, text: str, query: Vec<str>, ink: fax.draw.Ink, room: f32) {
+    let fits = fax.draw.fit(mut v, text, ink, room)
+    v.row(key, ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+        let from: u64 = 0
+        for m in fax.local_search.marks(fits, query) {
+            if m.start > from { fax.draw.text(mut v, "text $from", fits[from..m.start], ink) }
+            let style = v.style(ui.Style { bg: .Some(p.accent) })
+            v.row("mark ${m.start}", ui.Box { w: .Hug, h: .Hug, style }) { mut v => fax.draw.text(mut v, "text", fits[m.start..m.end], fax.draw.Ink { color: p.text, ..ink }) }
+            from = m.end
+        }
+        if from < fits.len() { fax.draw.text(mut v, "text $from", fits[from..], ink) }
+    }
+}
+
+/// The state of the search of Gmail, and the keys.
+fn state_line(f: Finder) -> str {
+    match f.remote {
+        .Idle => "Type to search mail"
+        .Searching => "Searching Gmail…"
+        .Done(count) => if count == 0 { "No results from Gmail" } else if count == 1 { "1 result from Gmail" } else { "$count results from Gmail" }
+        .Failed(error) => fax.net.plain(error) ?? "Gmail: $error"
+    }
+}
+
+fn foot(f: Finder, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    fax.draw.hline(mut v, p)
+    let mini = fax.draw.Ink { color: p.text_tertiary, pt: 12.0 }
+    let completing = f.highlight < f.completions.len()
+    v.row("foot", ui.Box { w: .Fill, h: .Fixed(35.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+        let ink = if f.remote is .Failed(_) { fax.draw.Ink { color: p.destructive_text, ..mini } } else { mini }
+        v.row("state", ui.Box { w: .Fill, h: .Hug }) { mut v => fax.draw.text(mut v, "text", fax.draw.fit(mut v, state_line(f), ink, 300.0), ink) }
+        if !completing && !f.completions.is_empty() {
+            fax.draw.text(mut v, "complete", "Complete", mini)
+            fax.draw.kbd(mut v, p, "Tab")
+        }
+        if completing || !f.rows.is_empty() {
+            fax.draw.text(mut v, "enter", if completing { "Complete" } else { "Open" }, mini)
+            fax.draw.kbd(mut v, p, "↵")
+        }
+        if !f.text.is_empty() {
+            fax.draw.text(mut v, "all", "All results", mini)
+            fax.draw.kbd(mut v, p, "⌘↵")
+        }
+    }
+}

@@ -1,0 +1,114 @@
+/// Search (`/`): a field in the header of the list. Enter sends the query to Gmail unchanged. The
+/// results are a view of their own. Escape leaves the field. On the list of the results, Escape goes
+/// back to the view before the search.
+namespace fax.search_ui
+
+pub struct Part {
+    pub open: bool = false
+    pub text: str = ""
+    /// The view before the first search, for the way back.
+    pub back: Option<fax.views.View> = .None
+    /// The query that Gmail did not accept.
+    refused: Option<str> = .None
+}
+
+pub enum Msg {
+    Open, Close,
+    Text(str),
+    /// Enter in the field.
+    Run,
+    /// Go back from the results to the view before the search.
+    Leave,
+}
+
+pub fn field() -> ui.Id { ui.key("root").child("main").child("around").child("panel").child("threads").child("header").child("find").child("search").child("field") }
+
+pub fn update(mut s: fax.app.State, m: Msg, mut cmds: ui.Cmds<fax.app.Msg>) needs { fax.app.World } {
+    match m {
+        .Open => {
+            // In the results of a search, the field has the query.
+            if s.external.query.take() is .Some(q) { s.search.text = q }
+            else if !s.search.open { s.search.text = if s.view is .Search(q) { q.clone() } else { "" } }
+            s.search.open = true
+            cmds.focus(field())
+        }
+        .Close => { let _ = close(mut s) }
+        .Text(text) => s.search.text = text.clone()
+        .Run => run(mut s)
+        .Leave => leave(mut s)
+    }
+}
+
+/// Fill the field. Only Enter in the field runs the query.
+pub fn fill(mut s: fax.app.State, query: str, mut cmds: ui.Cmds<fax.app.Msg>) {
+    s.search.open = true
+    s.search.text = query.clone()
+    cmds.focus(field())
+}
+
+/// Show the results of the query. The field stays open, so that a query that Gmail refuses can be
+/// corrected.
+fn run(mut s: fax.app.State) needs { fax.app.World } {
+    let query = s.search.text.trim().clone()
+    if query.is_empty() || !s.search.open { return }
+    if !(s.view is .Search(_)) { s.search.back = .Some(s.view.clone()) }
+    s.search.refused = .None
+    if s.view == .Search(query.clone()) { s.sync() } else { s.show(.Search(query)) }
+}
+
+pub fn leave(mut s: fax.app.State) needs { std.sys.Clock } {
+    let back = s.search.back.take() ?? .Inbox
+    s.search.refused = .None
+    s.show(back)
+}
+
+/// Escape. The result is true when something closed.
+pub fn close(mut s: fax.app.State) -> bool {
+    let was = s.search.open
+    s.search.open = false
+    was
+}
+
+/// A sync of the open view ended. Gmail answers 400 to a query that it does not accept.
+pub fn synced(mut s: fax.app.State, error: str) {
+    let .Search(query) = s.view else { return }
+    if error.is_empty() { s.search.refused = .None } else if error.starts_with("HTTP 400") { s.search.refused = .Some(query.clone()) }
+}
+
+pub fn keys(_s: fax.app.State, mut v: ui.View<fax.app.Msg>) { fax.draw.typed(mut v, '/', .Search(.Open)) }
+
+/// The icon and the text of an empty list.
+pub fn empty(s: fax.app.State) -> (str, str) {
+    let .Search(query) = s.view else { return ("inbox", if s.view is .Unified { "No conversations" } else { "No mail here" }) }
+    if s.search.refused == .Some(query.clone()) { ("search-x", "Gmail did not accept this search") } else { ("search", "No conversations match this search") }
+}
+
+/// The space at the left of the header. The field and the back button are further left than the title.
+pub fn inset(s: fax.app.State) -> f32 { if s.search.open { 7.0 } else if s.view is .Search(_) { 5.0 } else { 13.0 } }
+
+/// The title of the list, or the field in its place.
+pub fn head(s: fax.app.State, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    let small = fax.draw.Ink { color: p.text_tertiary }
+    if s.search.open {
+        let style = v.style(ui.Style { bg: .Some(p.field), border: .Some(p.field_border), border_w: 1.0, radius: fax.theme.RADIUS_8 })
+        v.row("find", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { right: 3.25 } }) { mut v =>
+            v.row("search", ui.Box { w: .Fill, h: .Fixed(32.0), gap: 6.5, align: .Center, style, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                fax.draw.icon(mut v, "icon", "search", fax.draw.ICON, p.text_tertiary)
+                fax.control.bare_field(mut v, p, "field", "Search mail…", s.search.text, { move text => .Search(.Text(move text)) })
+                v.on_key(.Enter, ui.Mods {}, .Search(.Run))
+                fax.draw.text(mut v, "key", "Esc", fax.draw.Ink { pt: 12.0, face: ui.FACE_MEDIUM, ..small })
+            }
+        }
+        return
+    }
+    let results = s.view is .Search(_)
+    if results {
+        v.row("back", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { right: 3.25 } }) { mut v => fax.draw.icon_button(mut v, p, "arrow-left", "Back", "Esc", p.text_tertiary, .Search(.Leave)) }
+    }
+    let bold = fax.draw.Ink { color: p.text, face: ui.FACE_SEMIBOLD }
+    let count = if s.view is .Inbox || s.view is .Unified { 0 } else { s.rows.count({ r => r is .Thread { .. } }) }
+    v.row("head", ui.Box { w: .Fill, h: .Hug, gap: 6.5, align: .Center }) { mut v =>
+        fax.draw.text(mut v, "title", fax.draw.fit(mut v, fax.smart_ui.title(s, s.view), bold, s.list_w() - (if results { 183.0 } else { 160.0 })), bold)
+        if count > 0 { fax.draw.text(mut v, "count", "$count", small) }
+    }
+}

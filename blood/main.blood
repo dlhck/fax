@@ -1,0 +1,191 @@
+namespace fax
+
+fn shell(s: fax.app.State, wake: i32, w: f32, h: f32, mut sh: ui.app.Shell<ui.app.Main, fax.app.Msg>) {
+    sh.window_with(ui.app.MAIN, "Fax", ui.app.WindowSpec {
+        kind: .Standard {
+            initial_size: ui.app.Size { w, h }, min: .Some(ui.app.Size { w: 960.0, h: 520.0 }),
+            toolbar: .Unified { sidebar_w: fax.app.SIDEBAR },
+        },
+        theme: if s.dark { .Dark } else { .Light },
+    })
+    sh.on_change({ info => fax.app.Msg.Size { w: info.w, h: info.h } })
+    sh.fd(wake, .Woken)
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, fax.web.Web, fax.editor_view.Views, fax.check.Checks, fax.jobs.Wake.Native, fax.os.Http.Native, fax.os.LimitedHttp.Native, fax.os.Keychain.Native, fax.os.Desktop.Native, fax.picture.Decoder.Native, fax.panel.Files, fax.notify.Mac, fax.jobs.Tls, fax.native.Native.Mac, fax.native.Hooks, fax.area.Native, fax.update.Access.Mac, std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, fax.disk.Disk.File } {
+        fax.web.Web.guard()
+        fax.native.Hooks.links()
+        fax.native.Hooks.built_client()
+        fax.web.Web.install_icons()
+        if fax.key_log.on() {
+            fax.native.Hooks.key_log()
+            std.sys.Stdio.eprintln("fax key: log on")
+        }
+        // `FAX_LOOK` is `dark` or `light`. Without it, the app follows macOS.
+        match std.sys.Env.var_non_empty("FAX_LOOK") ?? "" {
+            "dark" => fax.web.Web.force_look(1)
+            "light" => fax.web.Web.force_look(0)
+            _ => ()
+        }
+        let r = ui.app.Runner.open<ui.app.Main, fax.app.Msg>()
+        defer r.close()
+        // Demo mode reads no file, no keychain and no network. A capture always uses it.
+        let demo = std.sys.Env.var_non_empty("FAX_SCENE") is .Some(_) || std.sys.Env.var_non_empty("FAX_DEMO") is .Some(_)
+        if !demo && fax.native.Hooks.alone() == 0 { return 0 }
+        let s = if demo { fax.app.State.demo() } else { fax.app.State.new() }
+        // Without random bytes the token stays empty, and then no link of the page works.
+        let random: Option<Vec<u8>> = try std.sys.Random.bytes(16)
+        for b in random ?? [] { s.token.push("$b") }
+        s.dark = fax.web.Web.dark() == 1
+        if !demo {
+            fax.panic_log.collect()
+            fax.native.Hooks.panic(std.bytes.of_str(fax.panic_log.notes()), std.bytes.of_str(fax.update.VERSION))
+            if fax.native.Native.shares() is .Some(root) { fax.share.remove_expired(root) }
+        }
+        // `FAX_SCENE` is the name of a scene of `fax.scenes`.
+        let scene: str = std.sys.Env.var_non_empty("FAX_SCENE") ?? ""
+        let (w, h) = fax.scenes.size(scene)
+        if demo { s.scene = fax.scenes.steps(scene) } else { fax.account_ui.start(mut s) }
+        let pool = fax.jobs.Pool.start()
+        let lines: Vec<fax.jobs.Line> = Vec.new_linear()
+        let wake = fax.jobs.Wake.fd()
+        let attached = false
+        let starts = true
+        let mail = Mail {}
+        let badge: u64 = 0
+        fax.setup.load_logos(mut s)
+        let editors = fax.editor_view.Shown {}
+        // The height of the reply box in the last drawing.
+        let below: f32 = 0.0
+        let frames: [Option<fax.editor_view.Frame>; 3] = [.None, .None, .None]
+        while r.next(mut s, { s, mut sh => shell(s, wake, w, h, mut sh) }, { _id, s, mut v => fax.draw.draw(s, mut v); frames = fax.editor_view.frames(s, mut v); below = fax.reply_ui.height(s, mut v) }, { mut s, move msg, mut cmds => update(mut s, move msg, mut cmds) }) {
+            if !attached {
+                attached = fax.web.Web.attach(r.window_handle(ui.app.MAIN)) == 1
+                if attached { fax.panel.Files.start(); fax.notify.Mac.start(); fax.native.Hooks.menu() }
+            }
+            if !attached { continue }
+            fax.jobs.Wake.drain()
+            let news: Vec<fax.app.Msg> = if starts { [.Scene, .Updates(.Tick)] } else { [] }
+            starts = false
+            for a in move pool.answers() { news.push(if a.session == s.session.number || a.event is .Update(_) { .Answer(a.event) } else { .Accounts(.Elsewhere { session: a.session, event: a.event }) }) }
+            while fax.web.next_link() is .Some(url) { news.push(.Link(url)) }
+            while fax.editor_view.next_message(s.session.account) is .Some(told) { news.push(move told) }
+            while fax.panel.next() is .Some(m) { news.push(m.clone()) }
+            for m in move fax.notify.news(s) { news.push(m) }
+            let dark = fax.web.Web.dark() == 1
+            if dark != s.dark { news.push(.Dark(dark)) }
+            let changed = !news.is_empty()
+            for m in move news { let _ = r.send(mut s, ui.app.MAIN, move m, { mut s, move msg, mut cmds => update(mut s, move msg, mut cmds) }) }
+            if s.setup_file.ask.take() is .Some(panel) { if panel == .Open { fax.panel.Files.open() } else { fax.panel.Files.save() } }
+            fax.panel.Files.drops(if fax.setup_file_ui.takes_drop(s) { 1 } else { 0 })
+            let (slot, z) = fax.editor_view.drop_zone(s, frames)
+            fax.panel.Files.zone(slot, z.x, z.y, z.w, z.h)
+            fax.notify.show(mut s, mut badge)
+            let live: Vec<u64> = [s.session.number]
+            connect(mut s, mut lines, mut pool)
+            for o in mut s.accounts.hub.others { live.push(o.session.number); connect(mut o, mut lines, mut pool) }
+            lines = still_open(move lines, live)
+            if s.accounts.hub.pictures.load(mut r) { r.invalidate(ui.app.MAIN) }
+            mail.show(mut s, below, mut r)
+            fax.check.run(mut s)
+            editors.show(mut s, frames, mut r)
+            fax.area.show(s)
+            fax.logo_ui.show(mut s, mut r)
+            if changed { r.invalidate(ui.app.MAIN) }
+        }
+        lines.drain_with { move l => l.close() }
+        fax.jobs.Tls.end()
+        pool.close()
+        if !demo { fax.files_ui.remove_previews() }
+        0
+    }
+}
+
+/// Give the work of an account to the workers. A new session gets a new connection.
+fn connect(mut s: fax.app.State, mut lines: Vec<fax.jobs.Line>, mut pool: fax.jobs.Pool) needs { std.sys.Threads, fax.jobs.Tls, fax.jobs.Wake, fax.os.Http, std.sys.Clock, std.sys.Stdio } {
+    let at: Option<u64> = .None
+    for i in 0..lines.len() { if lines[i].session == s.session.number { at = .Some(i) } }
+    if at is .None {
+        lines.push_linear(fax.jobs.Line.open(s.session.number, s.session.connect.take() ?? fax.oauth.offline()))
+        at = .Some(lines.len() - 1)
+    }
+    let .Some(i) = at else { return }
+    let work = std.mem.take(mut s.work)
+    for job in move std.mem.take(mut s.mail.jobs) { work.push(.Mail(job)) }
+    let run = if s.mail.run is .Some(x) { x.id } else { 0 }
+    let (attempt, cache, removed) = (s.session.attempt, s.mail.tickets.run, s.session.removed.clone())
+    let find = fax.command_ui.current(s)
+    lines[i].tell({ mut n => n = fax.jobs.Now { run, cache, attempt, find, removed: removed.clone() } })
+    pool.send(lines[i], move work)
+    if std.mem.replace(mut s.notify.instant.asks, false) { pool.listen(lines[i], s.me) }
+}
+
+/// Close the connections of the sessions that ended.
+fn still_open(move lines: Vec<fax.jobs.Line>, live: Vec<u64>) -> Vec<fax.jobs.Line> {
+    let out: Vec<fax.jobs.Line> = Vec.new_linear()
+    lines.drain_with { move l => if live.contains(l.session) { out.push_linear(move l) } else { l.close() } }
+    out
+}
+
+const PAGE_TIME: std.time.Duration = std.time.Duration { ns: 50_000_000 }
+
+/// Something of Blood is over the mail.
+fn covered(s: fax.app.State) -> bool { s.dialog_open() || fax.reply_ui.popup_open(s) }
+
+/// A dialog that opens takes an image of the page before the window draws the dialog.
+fn update(mut s: fax.app.State, move msg: fax.app.Msg, mut cmds: ui.Cmds<fax.app.Msg>) needs { fax.app.World, fax.web.Web } {
+    // A scene opens its dialog after the page is there.
+    if msg is .Scene && s.mail_shows() && !s.dialog_open() && fax.web.Web.drawn() == 0 { cmds.after(PAGE_TIME, .Scene); return }
+    let (open, page, thread) = (covered(s), s.page, s.mail.selected.clone())
+    fax.app.update(mut s, msg, mut cmds)
+    if !open && covered(s) && s.mail_shows() && s.page == page && s.mail.selected == thread { fax.web.Web.take_still() }
+}
+
+/// What the web view shows.
+struct Mail {
+    /// The thread of the page and the number of the page.
+    id: str = ""
+    page: u64 = 0
+    /// The dialog opened without an image, for example before the page. The web view makes one.
+    asked: bool = false
+}
+
+/// Shows the page of the open thread. While a dialog is open, a still image takes its place,
+/// because the web view draws over all that Blood draws.
+fn Mail.show(mut m: Mail, mut s: fax.app.State, below: f32, mut r: ui.app.Runner<ui.app.Main, fax.app.Msg>) needs { fax.web.Web, ui.WindowHost, std.sys.Clock } {
+    let shows = s.mail_shows()
+    let covered = shows && covered(s)
+    if !covered && s.still is .Some(image) {
+        r.with_window(ui.app.MAIN) { mut w => w.release_image(image) }
+        s.still = .None
+        r.invalidate(ui.app.MAIN)
+    }
+    if !covered { m.asked = false }
+    if !shows { fax.web.Web.hide(); m.id = ""; return }
+    if s.still is .Some(_) { fax.web.Web.hide(); return }
+    let (x, y, w, h) = s.mail_frame(if s.thread() is .Some(t) { fax.draw.above(s, t) } else { 0.0 }, below)
+    fax.web.Web.place(x, y, w, h)
+    // Two accounts can have a thread with the same id.
+    let id = "${s.session.account.number}/${s.mail.selected.clone() ?? ""}"
+    if m.id != id || m.page != s.page {
+        if !s.fold.anchor.is_empty() { fax.web.Web.anchor(std.bytes.of_str(s.fold.anchor)); s.fold.anchor = "" }
+        if fax.web.page(s) is .Some(html) { fax.web.Web.load(std.bytes.of_str(html), if m.id == id { 1 } else { 0 }) }
+        m.id = id
+        m.page = s.page
+    }
+    if !covered { return }
+    let (iw, ih) = (fax.web.Web.still_width(), fax.web.Web.still_height())
+    if iw == 0 {
+        if !m.asked { m.asked = true; fax.web.Web.take_still() }
+        return
+    }
+    let pixels: Vec<u8> = Vec.filled(iw.to_u64() * ih.to_u64() * 4, 0)
+    fax.web.Web.still_copy(mut pixels.items.slice_mut(0, pixels.len()))
+    let image: Option<ui.ImageId> = .None
+    r.with_window(ui.app.MAIN) { mut w => image = .Some(w.upload_image(pixels, iw.to_u64(), ih.to_u64())) }
+    s.still = image
+    // The next turn draws the image. The one after it hides the web view.
+    r.invalidate(ui.app.MAIN)
+    r.wake_now()
+}

@@ -1,0 +1,530 @@
+/// Smart filters in the app, without the drawing: the matches, the editor, "more like this" (`m`),
+/// "not this" (`n`) and the log. A function that changes mail gives the changes back, and the app
+/// does them in its own data and in Gmail.
+namespace fax.ui_smart
+
+pub struct Smart {
+    pub store: fax.smart.SmartStore = fax.smart.SmartStore {}
+    /// The texts of the examples that loaded in this session, by message id.
+    pub texts: std.Map<str, fax.smart.ExampleText> = []
+    /// The texts of examples load.
+    pub loading: bool = false
+    /// The examples that Fax asked for since the last sync. One that failed waits for the next sync.
+    pub tried: Vec<str> = []
+    pub editor: Option<Editor> = .None
+    pub picker: Option<Picker> = .None
+    /// The changes that the filters made in Gmail.
+    pub log: fax.smart_log.Log = fax.smart_log.Log {}
+    /// The log shows, with this entry highlighted.
+    pub log_view: Option<u64> = .None
+}
+
+/// "More like this": the filters, and a new filter, for the open thread.
+@derive(Eq, Show)
+pub struct Picker {
+    pub thread: str
+    pub highlight: u64 = 0
+}
+
+/// The filter in the editor. Nothing of it is active before a save.
+@derive(Eq, Show)
+pub struct Editor {
+    /// `.None` for a new filter.
+    pub id: Option<u32>
+    pub name: str
+    pub description: str
+    pub mode: fax.smart.Mode
+    pub actions: fax.smart.Actions
+    pub examples: Vec<fax.smart.Example>
+    pub confirm_delete: bool = false
+}
+
+/// A label change for the app to do.
+@derive(Eq, Show)
+pub struct Change {
+    pub thread: str
+    pub add: Vec<str>
+    pub remove: Vec<str>
+    /// A filter took the thread out of the inbox, so it leaves an inbox view.
+    pub skipped: bool = false
+}
+
+/// The filters that go to Jev now: active, with the text of each example.
+pub fn Smart.ready(s: Smart) -> Vec<fax.smart.SmartFilter> {
+    let texts: view std.Map<str, fax.smart.ExampleText> = s.texts
+    s.store.active().filter(|f: fax.smart.SmartFilter| -> bool { f.ready(texts) })
+}
+
+/// The ids of the first inbox page, without those in `out`. Jev and the filters leave older pages
+/// alone, so that a scroll through old mail starts no requests.
+pub fn first_page(listed: Vec<str>, out: Vec<str>) -> Vec<str> {
+    let ids: Vec<str> = []
+    let end = if listed.len() < fax.gmail.PAGE_SIZE { listed.len() } else { fax.gmail.PAGE_SIZE }
+    for id in listed[..end] { if !out.contains(id) { ids.push(id.clone()) } }
+    ids
+}
+
+/// The answer of the filter `id` for the newest message of `thread`, of any revision.
+pub fn answer(cache: fax.store.TriageStore, id: u32, thread: fax.gmail.Thread) -> Option<fax.smart.Answer> {
+    cache.answer(thread.id, thread.last().id, id)
+}
+
+/// The thread matches the filter `id`.
+pub fn is_match(cache: fax.store.TriageStore, id: u32, thread: fax.gmail.Thread) -> bool {
+    if answer(cache, id, thread) is .Some(a) { a.probability >= fax.smart.MATCH } else { false }
+}
+
+/// The filter has an answer of its current revision for the thread.
+fn answered(cache: fax.store.TriageStore, f: fax.smart.SmartFilter, thread: fax.gmail.Thread) -> bool {
+    if answer(cache, f.id, thread) is .Some(a) { f.current(a) } else { false }
+}
+
+/// The job for Jev when the thread has no triage, or a filter of `ready` has no current answer for
+/// it. `partial` tells that the thread has no bodies.
+pub fn job(cache: fax.store.TriageStore, ready: Vec<fax.smart.SmartFilter>, t: fax.gmail.Thread, partial: bool) -> Option<fax.jev_job.Job> {
+    // A draft is not incoming mail.
+    if t.only_drafts() { return .None }
+    let triage = cache.get(t.id, t.last().id)
+    let filters = ready.filter(|f: fax.smart.SmartFilter| -> bool { !answered(cache, f, t) })
+    if triage is .Some(_) && filters.is_empty() { return .None }
+    .Some(fax.jev_job.Job { thread: t.clone(), partial, triage, filters })
+}
+
+/// Takes the answers of Jev for the message `last` of a thread. A missing answer is no match, so that Fax does not ask
+/// again.
+pub fn take_answers(mut cache: fax.store.TriageStore, thread: str, last: str, asked: fax.jev_job.Asked) {
+    for (id, revision) in asked.revisions {
+        let probability: Option<f64> = try asked.answers.get(id)
+        cache.set_answer(thread, last, id, fax.smart.Answer { revision, probability: probability ?? 0.0, acted: asked.acted.contains(id) })
+    }
+}
+
+// ---- the texts of the examples ----
+
+/// Starts to load the texts of the examples that this session does not have, and gives the message
+/// ids. Without a Jev key, the filters send no request.
+pub fn Smart.start_loading(mut s: Smart, jev_key: bool) -> Vec<str> {
+    let ids: Vec<str> = []
+    if !jev_key || s.loading { return ids }
+    for f in s.store.active() {
+        for e in f.examples { if !s.texts.contains(e.message_id) && !ids.contains(e.message_id) && !s.tried.contains(e.message_id) { ids.push(e.message_id.clone()) } }
+    }
+    s.loading = !ids.is_empty()
+    s.tried.append_cloned(ids)
+    ids
+}
+
+/// Loads the example messages. The result is the texts and the count that failed.
+pub fn fetch_examples(gmail: fax.gmail.Gmail, ids: Vec<str>) -> (Vec<(str, fax.smart.ExampleText)>, u64) needs { fax.gmail.Web } {
+    let texts: Vec<(str, fax.smart.ExampleText)> = []
+    let failed: u64 = 0
+    for id in ids {
+        let message: Option<fax.gmail.Message> = try gmail.message(id)
+        if message is .Some(m) { texts.push((id.clone(), fax.smart.text_of(m))) } else { failed += 1 }
+    }
+    (texts, failed)
+}
+
+/// Takes the loaded texts. The result is the status when some failed.
+pub fn Smart.take_examples(mut s: Smart, texts: Vec<(str, fax.smart.ExampleText)>, failed: u64) -> Option<str> {
+    s.loading = false
+    for (id, text) in texts { s.texts.insert(id.clone(), text.clone()) }
+    if failed > 0 { .Some("$failed examples of smart filters did not load") } else { .None }
+}
+
+// ---- the acts ----
+
+/// Does the actions of a filter that the user turned on, or whose actions changed, for its matches
+/// in `page` that have no action yet.
+pub fn Smart.act_on_matches(mut s: Smart, mut cache: fax.store.TriageStore, threads: Vec<fax.gmail.Thread>, page: Vec<str>, id: u32, time: i64) -> Vec<Change> needs { std.sys.Fs } {
+    let out: Vec<Change> = []
+    let .Some(filter) = s.store.get(id) else { return out }
+    for t in threads {
+        if !page.contains(t.id) || t.only_drafts() { continue }
+        let .Some(a) = answer(cache, id, t) else { continue }
+        if a.probability < fax.smart.MATCH || a.acted { continue }
+        if s.do_acts(mut cache, t, filter, a, time) is .Some(change) { out.push(change.clone()) }
+    }
+    cache.save()
+    out
+}
+
+/// Marks the answer as acted on, and writes the acts to the log. The acts that hide the thread need
+/// the sender of an example and a triage that needs no action.
+fn Smart.do_acts(mut s: Smart, mut cache: fax.store.TriageStore, t: fax.gmail.Thread, filter: fax.smart.SmartFilter, a: fax.smart.Answer, time: i64) -> Option<Change> needs { std.sys.Fs } {
+    let calm = if cache.get(t.id, t.last().id) is .Some(triage) { !triage.needs_action() } else { false }
+    let acts = fax.smart.decide(filter, .Some(a.probability), calm && fax.smart.known_sender(filter, s.texts, t.last().from_email))
+    if !fax.smart.changes_gmail(acts) { return .None }
+    cache.set_answer(t.id, t.last().id, filter.id, fax.smart.Answer { revision: a.revision, probability: a.probability, acted: true })
+    let done = fax.smart.effective(acts, |label: str| -> bool { t.has_label(label) || (label == fax.gmail.UNREAD && t.unread()) })
+    if done.is_empty() { return .None }
+    let (add, remove) = fax.smart.changes(done)
+    let skipped = s.log_acts(t.id, [(filter.id, done)], time)
+    .Some(Change { thread: t.id.clone(), add, remove, skipped })
+}
+
+// ---- the log ----
+
+/// Writes the acts that the filters did on a thread to the log. The result tells if one took the
+/// thread out of the inbox.
+pub fn Smart.log_acts(mut s: Smart, thread: str, done: Vec<(u32, Vec<fax.smart.Act>)>, time: i64) -> bool needs { std.sys.Fs } {
+    let skipped = false
+    for (filter, acts) in done {
+        if acts.is_empty() { continue }
+        if acts.contains(.SkipInbox) { skipped = true }
+        s.log.add(fax.smart_log.Entry { time, filter, thread: thread.clone(), acts: acts.clone() })
+    }
+    s.log.save()
+    skipped
+}
+
+/// `j` and `k` move in the log, Enter undoes the highlighted entry.
+pub fn Smart.log_key(mut s: Smart, key: str) -> Option<Change> needs { std.sys.Fs } {
+    let .Some(at) = s.log_view else { return .None }
+    match key {
+        "j" | "down" => if at + 1 < s.log.entries.len() { s.log_view = .Some(at + 1) },
+        "k" | "up" => if at > 0 { s.log_view = .Some(at - 1) },
+        "enter" => return s.undo_logged(at),
+        _ => (),
+    }
+    .None
+}
+
+/// Undoes the entry once: the labels that it added go, those that it removed come back.
+pub fn Smart.undo_logged(mut s: Smart, index: u64) -> Option<Change> needs { std.sys.Fs } {
+    if index >= s.log.entries.len() || s.log.entries[index].undone { return .None }
+    s.log.entries[index].undone = true
+    s.log.save()
+    let (add, remove) = fax.smart.undo(s.log.entries[index].acts)
+    .Some(Change { thread: s.log.entries[index].thread.clone(), add, remove })
+}
+
+/// The words for the acts of an entry, such as "Skipped the inbox, marked as read".
+pub fn log_text(acts: Vec<fax.smart.Act>, label: (str) -> Option<str>) -> str {
+    let words: Vec<str> = []
+    for act in acts {
+        match act {
+            .Label(id) => words.push("added the label ${label(id) ?? "a label"}"),
+            .Star => words.push("starred"),
+            .SkipInbox => words.push("skipped the inbox"),
+            .MarkRead => words.push("marked as read"),
+            .Show => (),
+        }
+    }
+    fax.filters.capital(std.text.join(words, ", "))
+}
+
+// ---- more like this, not this ----
+
+/// Opens the picker for a thread. The result is the status when the thread cannot be an example.
+pub fn Smart.open_picker(mut s: Smart, thread: fax.gmail.Thread) -> Option<str> {
+    if thread.only_drafts() { return .Some("A draft cannot be an example of a smart filter") }
+    s.picker = .Some(Picker { thread: thread.id.clone() })
+    .None
+}
+
+/// The rows of the picker: each filter, then `.None` for a new filter while there is room.
+pub fn Smart.picker_rows(s: Smart) -> Vec<Option<u32>> {
+    let rows: Vec<Option<u32>> = []
+    for f in s.store.filters { rows.push(.Some(f.id)) }
+    if s.store.can_add() { rows.push(.None) }
+    rows
+}
+
+@derive(Copy, Eq, Show)
+pub enum PickerKey {
+    /// The key is not for the picker.
+    Other,
+    Moved,
+    /// Enter on this row: `Smart.pick` does it.
+    Pick(Option<u32>),
+}
+
+pub fn Smart.picker_key(mut s: Smart, key: str) -> PickerKey {
+    let .Some(picker) = s.picker else { return .Other }
+    let rows = s.picker_rows()
+    let at = picker.highlight
+    let next = match key {
+        "j" | "down" => if at + 1 < rows.len() { at + 1 } else { at },
+        "k" | "up" => if at > 0 { at - 1 } else { 0 },
+        "enter" => return .Pick(rows[at]),
+        _ => return .Other,
+    }
+    s.picker = .Some(Picker { thread: picker.thread.clone(), highlight: next })
+    .Moved
+}
+
+/// What a new example did. `label` is a label that the filter added, for the app to take off with
+/// Undo.
+@derive(Eq, Show)
+pub struct Added {
+    pub notice: str
+    pub changes: Vec<Change> = []
+    pub label: Option<str> = .None
+}
+
+/// Takes the row of the picker: the thread is an example of that filter, or of a new filter in the
+/// editor.
+pub fn Smart.pick(mut s: Smart, mut cache: fax.store.TriageStore, threads: Vec<fax.gmail.Thread>, page: Vec<str>, row: Option<u32>, time: i64) -> Option<Added> needs { std.sys.Fs } {
+    let .Some(picker) = s.picker else { return .None }
+    let id = picker.thread.clone()
+    s.picker = .None
+    let at = thread_at(threads, id)?
+    let example = fax.smart.Example { thread_id: id, message_id: threads[at].last().id.clone(), matches: true }
+    if row is .Some(filter) { return s.add_example(mut cache, threads, page, filter, example, time) }
+    s.open_editor(.None, [example], threads, cache)
+    .None
+}
+
+/// Adds an example to the filter `id`. The thread shows in the view of the filter, or leaves it, at
+/// once: the user said what it is.
+fn Smart.add_example(mut s: Smart, mut cache: fax.store.TriageStore, threads: Vec<fax.gmail.Thread>, page: Vec<str>, id: u32, example: fax.smart.Example, time: i64) -> Option<Added> needs { std.sys.Fs } {
+    let at = s.store.at(id)?
+    let matches = example.matches
+    s.store.filters[at].add_example(example)
+    let name = s.store.filters[at].name.clone()
+    s.mark_examples(mut cache, threads, id)
+    s.store.save()
+    if matches {
+        .Some(Added { notice: "Added to $name as an example", changes: s.act_on_matches(mut cache, threads, page, id, time) })
+    } else {
+        .Some(Added { notice: "Not $name. Jev learns from this example" })
+    }
+}
+
+/// "Not this" in the view of the filter `id`: the thread is an example that does not match. When
+/// the filter added its label, the label goes.
+pub fn Smart.not_this(mut s: Smart, mut cache: fax.store.TriageStore, threads: Vec<fax.gmail.Thread>, id: u32, thread: str, label_name: (str) -> Option<str>) -> Option<Added> needs { std.sys.Fs } {
+    let at = thread_at(threads, thread)?
+    let t: view fax.gmail.Thread = threads[at]
+    let acted = if answer(cache, id, t) is .Some(a) { a.acted } else { false }
+    let filter = s.store.get(id)?
+    let added = s.add_example(mut cache, threads, [], id, fax.smart.Example { thread_id: thread.clone(), message_id: t.last().id.clone(), matches: false }, 0)?
+    if filter.actions.label is .Some(label) && acted && t.has_label(label) {
+        return .Some(Added { notice: "Not ${filter.name}. Label ${label_name(label) ?? ""} removed", label: .Some(label.clone()) })
+    }
+    .Some(added)
+}
+
+fn thread_at(threads: Vec<fax.gmail.Thread>, id: str) -> Option<u64> { threads.find_index(|t: fax.gmail.Thread| -> bool { t.id == id }) }
+
+/// The user said what each example is, so its thread has that answer at once.
+fn Smart.mark_examples(s: Smart, mut cache: fax.store.TriageStore, threads: Vec<fax.gmail.Thread>, id: u32) needs { std.sys.Fs } {
+    let .Some(filter) = s.store.get(id) else { return }
+    for e in filter.examples {
+        let .Some(at) = thread_at(threads, e.thread_id) else { continue }
+        let t: view fax.gmail.Thread = threads[at]
+        if t.last().id != e.message_id { continue }
+        let acted = if answer(cache, id, t) is .Some(a) { a.acted } else { false }
+        cache.set_answer(t.id, e.message_id, id, fax.smart.Answer { revision: filter.revision, probability: if e.matches { 1.0 } else { 0.0 }, acted })
+    }
+    cache.save()
+}
+
+// ---- the editor ----
+
+/// Opens the editor of the filter `id`, or of a new filter with `examples`.
+pub fn Smart.open_editor(mut s: Smart, id: Option<u32>, examples: Vec<fax.smart.Example>, threads: Vec<fax.gmail.Thread>, cache: fax.store.TriageStore) {
+    if id is .Some(known) {
+        let .Some(f) = s.store.get(known) else { return }
+        s.editor = .Some(Editor { id, name: f.name.clone(), description: f.description.clone(), mode: f.mode, actions: f.actions.clone(), examples: f.examples.clone() })
+    } else {
+        if !s.store.can_add() { return }
+        let description = s.suggestion(examples, threads, cache) ?? ""
+        s.editor = .Some(Editor { id, name: "", description, mode: .Preview, actions: fax.smart.Actions {}, examples: examples.clone() })
+    }
+    s.picker = .None
+}
+
+/// A description from local rules over the matching examples: their sender, their category and
+/// their subject words. The category counts only when each example has it.
+pub fn Smart.suggestion(s: Smart, examples: Vec<fax.smart.Example>, threads: Vec<fax.gmail.Thread>, cache: fax.store.TriageStore) -> Option<str> {
+    let category: Option<str> = .None
+    let same = true
+    for e in examples {
+        if !e.matches { continue }
+        let found: Option<str> = .None
+        if thread_at(threads, e.thread_id) is .Some(at) {
+            if cache.get(e.thread_id, threads[at].last().id) is .Some(triage) { found = .Some(triage.category.name()) }
+        }
+        if found is .None || (category is .Some(_) && category != found) { same = false }
+        category = found
+    }
+    fax.smart_suggest.suggest(s.example_texts(examples, threads), if same { category } else { .None })
+}
+
+/// The texts of the matching examples that loaded, or that a loaded thread has.
+fn Smart.example_texts(s: Smart, examples: Vec<fax.smart.Example>, threads: Vec<fax.gmail.Thread>) -> Vec<fax.smart.ExampleText> {
+    let out: Vec<fax.smart.ExampleText> = []
+    for e in examples { if e.matches { if s.example_text(e, threads) is .Some(text) { out.push(text.clone()) } } }
+    out
+}
+
+fn Smart.example_text(s: Smart, e: fax.smart.Example, threads: Vec<fax.gmail.Thread>) -> Option<fax.smart.ExampleText> {
+    let loaded: Option<fax.smart.ExampleText> = try s.texts.get(e.message_id)
+    if loaded is .Some(_) { return loaded }
+    let at = thread_at(threads, e.thread_id)?
+    for m in threads[at].messages { if m.id == e.message_id { return .Some(fax.smart.text_of(m)) } }
+    .None
+}
+
+/// The subject of an example in the editor.
+pub fn Smart.example_subject(s: Smart, e: fax.smart.Example, threads: Vec<fax.gmail.Thread>) -> str {
+    if s.example_text(e, threads) is .Some(text) { text.subject.clone() } else { "Loads in the next sync" }
+}
+
+/// The sender that the examples in the editor share, and the Gmail filter for it with the actions in
+/// the editor. No action gives no filter.
+pub fn Smart.editor_gmail_filter(s: Smart, threads: Vec<fax.gmail.Thread>) -> Option<(fax.smart_suggest.Sender, Option<fax.filters.Filter>)> {
+    let .Some(editor) = s.editor else { return .None }
+    let texts = s.example_texts(editor.examples, threads)
+    let sender = fax.smart_suggest.common_sender(texts)?
+    .Some((sender, fax.smart_suggest.gmail_filter(texts, editor.actions)))
+}
+
+/// The rule of that Gmail filter in plain words, or what it needs first.
+pub fn gmail_filter_text(sender: fax.smart_suggest.Sender, filter: Option<fax.filters.Filter>, label: (str) -> Option<str>) -> str {
+    let .Some(f) = filter else { return "Choose a label or an action above, and Gmail can do it for each new mail from ${sender.text()}." }
+    let action = f.action_text(label)
+    "${f.criteria_text()}: ${fax.text.lower(action[..1])}${action[1..]}."
+}
+
+/// The name and the description are set.
+pub fn Editor.complete(e: Editor) -> bool { !e.name.trim().is_empty() && !e.description.trim().is_empty() }
+
+/// A saved filter. When it `turned_on`, `Smart.act_on_matches` is due.
+@derive(Copy, Eq, Show)
+pub struct Saved {
+    pub id: u32
+    pub turned_on: bool
+}
+
+/// Saves the filter in the editor and closes the editor.
+pub fn Smart.save_editor(mut s: Smart, mut cache: fax.store.TriageStore, threads: Vec<fax.gmail.Thread>) -> Option<Saved> needs { std.sys.Fs, std.sys.Random } fails { fax.net.Error } {
+    let .Some(open) = s.editor else { return .None }
+    let editor = open.clone()
+    if !editor.complete() { return .None }
+    let at: Option<u64> = if editor.id is .Some(id) { s.store.at(id) } else { .None }
+    let saved = if at is .Some(i) {
+        let f = s.store.filters[i].clone()
+        let was_on = f.mode == .On && f.actions == editor.actions
+        f.set_text(editor.name, editor.description)
+        if f.examples != editor.examples {
+            f.examples = editor.examples.clone()
+            f.revision += 1
+        }
+        f.mode = editor.mode
+        f.actions = editor.actions.clone()
+        // A save here confirms the hiding actions that came through sync.
+        f.unconfirmed = false
+        s.store.filters[i] = f
+        Saved { id: s.store.filters[i].id, turned_on: !was_on && editor.mode == .On }
+    } else {
+        let f = fax.smart.new(s.store.next_id()?, editor.name, editor.description)
+        f.examples = editor.examples.clone()
+        f.mode = editor.mode
+        f.actions = editor.actions.clone()
+        let id = f.id
+        s.store.filters.push(f)
+        Saved { id, turned_on: false }
+    }
+    s.editor = .None
+    s.mark_examples(mut cache, threads, saved.id)
+    s.store.save()
+    .Some(saved)
+}
+
+/// "Delete filter": the first click asks, the second deletes. The result is the id of the filter
+/// that is gone.
+pub fn Smart.delete_filter(mut s: Smart, mut cache: fax.store.TriageStore) -> Option<u32> needs { std.sys.Fs } {
+    let .Some(open) = s.editor else { return .None }
+    let editor = open.clone()
+    let id = editor.id?
+    if !editor.confirm_delete {
+        editor.confirm_delete = true
+        s.editor = .Some(editor)
+        return .None
+    }
+    s.editor = .None
+    s.store.filters.retain(|f: fax.smart.SmartFilter| -> bool { f.id != id })
+    cache.forget(id)
+    cache.save()
+    s.store.save()
+    .Some(id)
+}
+
+// ---- texts of the view ----
+
+/// The strip above the list of a filter. The name of the label is between `start` and `end` as a
+/// pill.
+@derive(Eq, Show)
+pub struct Banner {
+    pub start: str
+    pub label: Option<str> = .None
+    pub end: str = ""
+    pub note: str
+}
+
+/// What the filter does, and that it runs only while Fax runs. `label` is the name of its label.
+pub fn banner(f: fax.smart.SmartFilter, label: Option<str>) -> Banner {
+    let hidden = if f.actions.skip_inbox && f.mode == .On { " Mail that skips the inbox leaves this view. ⇧H shows it." } else { "" }
+    let note = "Runs while Fax is open, on the ${fax.gmail.PAGE_SIZE} newest inbox threads.$hidden"
+    if f.mode == .Off { return Banner { start: "Off. Jev does not check new mail for this filter.", note } }
+    if f.mode == .Preview { return Banner { start: "Preview. Fax shows the matches and changes nothing in Gmail.", note } }
+    let words: Vec<str> = []
+    if f.actions.star { words.push("stars") }
+    if f.actions.skip_inbox { words.push("skips the inbox") }
+    if f.actions.mark_read { words.push("marks as read") }
+    let last = words.try_pop() ?? ""
+    let extra = if words.is_empty() { last } else { "${std.text.join(words, ", ")} and $last" }
+    if label is .Some(_) {
+        return Banner { start: "On. Adds the label", label: label.clone(), end: if extra.is_empty() { "in Gmail." } else { "in Gmail. Also $extra." }, note }
+    }
+    Banner { start: if extra.is_empty() { "On. Shows the matches in Fax." } else { "On. ${fax.filters.capital(extra)}." }, note }
+}
+
+/// The probability in the row of a filter view, such as `94%`.
+pub fn percent(probability: f64) -> str { "${(probability * 100.0).round_ties_even().to_u64()}%" }
+
+// ---- demo ----
+
+/// Demo mode has no Jev. A filter matches a thread when a word of its description is in the mail, or
+/// when the thread is a matching example. The changes are also done in `threads`.
+pub fn Smart.demo_answers(mut s: Smart, mut cache: fax.store.TriageStore, mut threads: Vec<fax.gmail.Thread>, page: Vec<str>, time: i64) -> Vec<Change> needs { std.sys.Fs } {
+    let filters = s.store.active()
+    for t in threads {
+        for f in filters {
+            if !answered(cache, f, t) { cache.set_answer(t.id, t.last().id, f.id, fax.smart.Answer { revision: f.revision, probability: demo_probability(f, t) }) }
+        }
+    }
+    let out: Vec<Change> = []
+    for f in filters {
+        if f.mode != .On { continue }
+        for change in s.act_on_matches(mut cache, threads, page, f.id, time) {
+            if thread_at(threads, change.thread) is .Some(at) { threads[at].apply(.Labels { add: change.add.clone(), remove: change.remove.clone() }) }
+            out.push(change.clone())
+        }
+    }
+    out
+}
+
+/// A high probability when a word of the description is in the mail.
+fn demo_probability(f: fax.smart.SmartFilter, thread: fax.gmail.Thread) -> f64 {
+    for e in f.examples { if e.thread_id == thread.id { return if e.matches { 0.97 } else { 0.02 } } }
+    let text: str = ""
+    for m in thread.messages { text.push("${m.from_email} ${m.subject} ${m.body} ") }
+    text = fax.text.lower_all(text)
+    let words = fax.text.lower_all(f.description)
+    let hits: u64 = 0
+    let start: u64 = 0
+    for i in 0..words.len() + 1 {
+        if i < words.len() {
+            let b = words.byte(i)
+            if fax.text.is_alnum(b) || b == '-' || b >= 128 { continue }
+        }
+        let word = words[start..i]
+        start = i + 1
+        if word.len() >= 4 && text.contains(fax.text.trim_end_set(word, "s")) { hits += 1 }
+    }
+    if hits == 0 { 0.08 } else if hits == 1 { 0.78 } else { 0.94 }
+}

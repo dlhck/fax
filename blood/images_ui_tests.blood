@@ -1,0 +1,57 @@
+namespace fax.images_ui
+
+fn labeled(id: str) -> fax.gmail.Thread { fax.gmail.Thread { id: "t", messages: [fax.gmail.Message { id: "m", html: .Some("<p>Text</p>"), label_ids: [id.clone()] }] } }
+
+test "spam and demo mode load no remote image" {
+    let t = labeled("INBOX")
+    assert allowed(true, t, false) && !allowed(false, t, false) && !allowed(true, t, true)
+    assert !allowed(true, labeled(fax.gmail.SPAM), false)
+    // Trash follows the setting.
+    assert allowed(true, labeled("TRASH"), false) && !allowed(false, labeled("TRASH"), false)
+    provide { fax.app.Fake } {
+        let s = fax.app.State.demo()
+        assert shown(s) && !remote(s, t)
+    }
+}
+
+test "the choice for the images is for the open thread only" {
+    provide { fax.app.Fake } {
+        let s = fax.app.State.demo()
+        fax.app.play(mut s, [.Open("weekly")])
+        let .Some(t) = s.thread() else { assert false; return }
+        let page = s.page
+        assert images_item(s, t) == .Some(("image-off", "Hide images"))
+        fax.app.play(mut s, [.Images(.Images)])
+        assert !shown(s) && s.page > page && images_item(s, t) == .Some(("image", "Show images")) && s.config.show_images
+        fax.app.play(mut s, [.Open("sale")])
+        assert shown(s)
+        // The open thread follows the setting at once.
+        fax.app.play(mut s, [.Images(.Images), .Settings(.Flag { name: "show_images", on: true })])
+        assert shown(s)
+        fax.app.play(mut s, [.Settings(.Flag { name: "show_images", on: false })])
+        assert !shown(s)
+        assert images_item(s, labeled(fax.gmail.SPAM)) is .None
+    }
+}
+
+test "the original colors are for the open thread only" {
+    provide { fax.app.Fake } {
+        let s = fax.app.State.demo()
+        s.dark = true
+        fax.app.play(mut s, [.Show(.All), .Images(.Design), .Open("festival")])
+        let .Some(t) = s.thread() else { assert false; return }
+        assert colors_item(s, t) == .Some(("palette", "Show original colors"))
+        fax.app.play(mut s, [.Images(.Colors)])
+        assert original(s, t) && !original(s, labeled("INBOX")) && colors_item(s, t) == .Some(("moon", "Show dark colors"))
+        assert (fax.web.page(s) ?? "").contains("<body class=\"original\">")
+        fax.app.play(mut s, [.Images(.Colors)])
+        assert !original(s, t)
+        // The light page shows the original colors, and a mail without HTML has none.
+        s.dark = false
+        assert colors_item(s, t) is .None
+        s.dark = true
+        fax.app.play(mut s, [.Open("contract")])
+        let .Some(plain) = s.thread() else { assert false; return }
+        assert colors_item(s, plain) is .None
+    }
+}

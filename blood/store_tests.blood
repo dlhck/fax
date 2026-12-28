@@ -1,0 +1,109 @@
+namespace fax.store
+
+const TRIAGE: fax.jev.Triage = fax.jev.Triage { action: 0.8, category: .Update }
+const FILE: str = "/data/triage.json"
+
+test "saves and loads in the data directory" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let store = load_from(FILE, "/none.json")
+        assert store.get("t1", "m1") is .None
+        store.insert("t1", "m1", TRIAGE)
+        store.save()
+        let loaded = load_from(FILE, "/none.json")
+        assert loaded.get("t1", "m1") == .Some(TRIAGE)
+        // A newer message voids the entry.
+        assert loaded.get("t1", "m2") is .None
+        // The write went through a temporary file, which is gone now.
+        assert !std.sys.Fs.exists("$FILE.new")?
+        loaded.delete()
+        assert !std.sys.Fs.exists(FILE)?
+    }
+}
+
+test "moves the old file once" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let old = "/cache/triage.json"
+        let store = load_from(old, "/none.json")
+        store.insert("t1", "m1", TRIAGE)
+        store.save()
+        assert load_from(FILE, old).get("t1", "m1") == .Some(TRIAGE)
+        assert std.sys.Fs.exists(FILE)? && !std.sys.Fs.exists(old)?
+        // When the new file exists, an old file is not read.
+        fax.os.write_private(old, std.bytes.of_str("{}"))?
+        assert load_from(FILE, old).get("t1", "m1") == .Some(TRIAGE)
+        assert std.sys.Fs.exists(old)?
+    }
+}
+
+test "a broken file gives an empty store" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        fax.os.write_private(FILE, std.bytes.of_str("{\"t1\": {\"message_id\""))?
+        let store = load_from(FILE, "/none.json")
+        assert store.get("t1", "m1") is .None
+        // The next save replaces the broken file.
+        store.insert("t2", "m2", TRIAGE)
+        store.save()
+        assert load_from(FILE, "/none.json").get("t2", "m2") == .Some(TRIAGE)
+    }
+}
+
+test "a failed write keeps the last file" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let store = load_from(FILE, "/none.json")
+        store.insert("t1", "m1", TRIAGE)
+        store.save()
+        // A directory in the place of the temporary file makes the write fail.
+        std.sys.Fs.make_dir_all("$FILE.new/x")?
+        store.insert("t2", "m2", TRIAGE)
+        store.save()
+        let loaded = load_from(FILE, "/none.json")
+        assert loaded.get("t1", "m1") == .Some(TRIAGE)
+        assert loaded.get("t2", "m2") is .None
+    }
+}
+
+test "keeps the answers of smart filters until a new message" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let store = load_from(FILE, "/none.json")
+        let answer = fax.smart.Answer { revision: 2, probability: 0.8, acted: true }
+        // Without a triage entry, there is no place for the answer.
+        store.set_answer("t1", "m1", 7, answer)
+        assert store.answer("t1", "m1", 7) is .None && store.get("t1", "m1") is .None
+        store.insert("t1", "m1", TRIAGE)
+        store.set_answer("t1", "m1", 7, answer)
+        store.set_answer("t1", "m0", 8, answer)
+        store.save()
+        let loaded = load_from(FILE, "/none.json")
+        assert loaded.answer("t1", "m1", 7) == .Some(answer)
+        assert loaded.answer("t1", "m1", 8) is .None && loaded.answer("t1", "m0", 8) is .None
+        // The same message keeps the answers. A new one drops them.
+        loaded.insert("t1", "m1", TRIAGE)
+        assert loaded.answer("t1", "m1", 7) == .Some(answer)
+        loaded.forget(7)
+        assert loaded.answer("t1", "m1", 7) is .None && loaded.get("t1", "m1") == .Some(TRIAGE)
+        loaded.set_answer("t1", "m1", 7, answer)
+        loaded.insert("t1", "m2", TRIAGE)
+        assert loaded.answer("t1", "m2", 7) is .None
+        // A file of an older version, without answers, loads.
+        fax.os.write_private(FILE, std.bytes.of_str(r#"{"t1": {"message_id": "m1", "triage": {"action": 0.8, "category": "update"}}}"#))?
+        assert load_from(FILE, "/none.json").get("t1", "m1") == .Some(TRIAGE)
+    }
+}
+
+test "drops the threads that left the inbox" {
+    let store = empty()
+    store.insert("t1", "m1", TRIAGE)
+    store.insert("t2", "m2", TRIAGE)
+    store.prune(["t2"])
+    assert store.get("t1", "m1") is .None && store.get("t2", "m2") == .Some(TRIAGE)
+}
+
+test "a store without a path writes nothing" {
+    provide { std.sys.MemFs } {
+        let store = empty()
+        store.insert("t1", "m1", TRIAGE)
+        store.save()
+        store.delete()
+        assert store.get("t1", "m1") == .Some(TRIAGE)
+    }
+}

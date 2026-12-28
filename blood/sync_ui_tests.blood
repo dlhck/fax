@@ -1,0 +1,82 @@
+namespace fax.sync_ui
+
+/// Demo mode with its filters and the records of another Mac.
+fn mac(kind: str) -> fax.app.State needs { fax.app.World } {
+    let s = fax.app.State.demo()
+    fax.app.play(mut s, [.Smart(.DemoFilters), .SmartSync(.Demo(kind.clone()))])
+    s
+}
+
+fn key(name: str) -> fax.app.Msg { .SmartSync(.Key(name.clone())) }
+
+fn filters(s: fax.app.State) -> Vec<fax.smart.SmartFilter> { s.smart.smart.store.filters.clone() }
+
+test "a sync change waits for review and its hiding actions wait for the editor" {
+    provide { fax.app.Fake } {
+        let s = mac("remote")
+        assert s.smart_sync.panel.found is .Some(.Review(_)) && s.smart_sync.panel.notice() == .Some("A sync change waits.")
+        assert s.smart.smart.store.get(7) is .None
+        fax.app.play(mut s, [.SmartSync(.Open), key("enter")])
+        assert s.smart_sync.panel.view is .Some(.Review { .. })
+        fax.app.play(mut s, [key("enter")])
+        assert s.smart_sync.panel.found is .None && s.mail.status == "Smart filters of the other Mac accepted"
+        let .Some(receipts) = s.smart.smart.store.get(7) else { assert false; return }
+        assert receipts.unconfirmed && fax.smart.decide(receipts, .Some(0.99), true) == [.Show]
+        fax.app.play(mut s, [.Escape])
+        assert !covers(s)
+        fax.app.play(mut s, [.Show(.Smart(7)), .Smart(.Edit), .Smart(.Save)])
+        let .Some(receipts) = s.smart.smart.store.get(7) else { assert false; return }
+        assert !receipts.unconfirmed && fax.smart.decide(receipts, .Some(0.99), true) == [.Show, .SkipInbox]
+        // The change went to the box, so this Mac is in sync.
+        assert s.smart_sync.panel.found is .None && s.smart_sync.panel.store.state.known is .Some(_)
+    }
+}
+
+test "a concurrent edit needs a choice and a decline changes nothing" {
+    provide { fax.app.Fake } {
+        let s = mac("conflict")
+        let before = filters(s)
+        fax.app.play(mut s, [.SmartSync(.Open), key("enter"), key("enter")])
+        assert s.smart_sync.panel.view is .Some(.Review { .. }) && filters(s) == before
+        fax.app.play(mut s, [key("d")])
+        assert filters(s) == before && s.smart_sync.panel.found is .None
+        assert s.smart_sync.panel.store.state.declined.len() == 1
+        // With a choice, Enter accepts.
+        let s = mac("conflict")
+        fax.app.play(mut s, [.SmartSync(.Review), .SmartSync(.Choose(1, .There)), key("enter")])
+        assert filters(s)[0].description == "Bookings, flights, hotels and check-in for my trips."
+    }
+}
+
+test "turn off trashes the message of this mac after a question" {
+    provide { fax.app.Fake } {
+        let s = mac("on")
+        fax.app.play(mut s, [.SmartSync(.Open), key("t")])
+        assert is_on(s) && s.smart_sync.memory.messages.len() == 1 && s.smart_sync.lines.len() == 3
+        // Escape goes back to the first page, and then it closes.
+        fax.app.play(mut s, [.Escape])
+        assert covers(s) && is_on(s)
+        fax.app.play(mut s, [key("t"), key("enter"), .Escape])
+        assert !covers(s) && !is_on(s) && s.smart_sync.memory.messages.is_empty() && filters(s).len() == 3
+    }
+}
+
+test "two heads are unclear and each one opens for review" {
+    provide { fax.app.Fake } {
+        let s = mac("fork")
+        assert s.smart_sync.panel.notice() == .Some("Sync needs you.")
+        fax.app.play(mut s, [.SmartSync(.Review)])
+        assert s.smart_sync.lines.len() == 2
+        fax.app.play(mut s, [.SmartSync(.Record(1))])
+        assert s.smart_sync.panel.view is .Some(.Review { .. })
+    }
+}
+
+test "an open editor blocks the restart" {
+    provide { fax.app.Fake } {
+        let s = mac("on")
+        assert blocks_restart(s) is .None
+        fax.app.play(mut s, [.Show(.Smart(1)), .Smart(.Edit)])
+        assert blocks_restart(s) == .Some("Save or close the smart filter first, then restart")
+    }
+}

@@ -1,0 +1,348 @@
+/// Archive or delete each conversation of the open view, also those that did not load. `⌘A` selects
+/// the loaded rows, and a second `⌘A` finds the messages of the whole view in Gmail. The change goes
+/// with `messages.batchModify`, 1,000 messages for one request, so it does not need the data of the
+/// threads. One Undo reverses it. Drafts stay, because Gmail refuses a label change of a draft.
+namespace fax.sweep
+
+/// The action can change thousands of messages, so its Undo stays longer than that of one thread.
+const NOTICE_TIME: std.time.Duration = std.time.Duration { ns: 20_000_000_000 }
+
+/// The selection of each conversation of the view in Gmail.
+pub enum Whole { Finding(Finding), Found(Found) }
+
+/// Gmail lists the messages of the view, then those of the inbox, then the drafts.
+pub struct Finding {
+    pub number: u64 = 0
+    /// The messages that arrived so far.
+    pub count: u64 = 0
+    /// The lists that did not arrive yet.
+    sources: Vec<fax.gmail.Source> = []
+    lists: Vec<Vec<fax.gmail.MessageRef>> = []
+}
+
+/// The conversations of a whole view and their messages in Gmail.
+@derive(Eq, Show)
+pub struct Found {
+    pub threads: std.Set<str> = []
+    /// Their messages that the action changes.
+    messages: Vec<str> = []
+    /// Those of `messages` that are in the inbox.
+    inbox: std.Set<str> = []
+    /// The conversations that have a message in the inbox.
+    pub in_inbox: std.Set<str> = []
+}
+
+/// The conversations of `view`, the messages that Gmail lists for the view. `inbox` has each message
+/// of the inbox. `only_inbox` keeps the conversations of the inbox only.
+fn found(view: Vec<fax.gmail.MessageRef>, inbox: Vec<fax.gmail.MessageRef>, drafts: std.Set<str>, only_inbox: bool) -> Found {
+    let listed: std.Set<str> = []
+    for m in inbox { listed.insert(m.thread.clone()) }
+    let wanted: std.Set<str> = []
+    for m in view { if !only_inbox || listed.contains(m.thread) { wanted.insert(m.thread.clone()) } }
+    let out = Found {}
+    let seen: std.Set<str> = []
+    for i in 0..inbox.len() + view.len() {
+        let here = i < inbox.len()
+        let m = if here { inbox[i] } else { view[i - inbox.len()] }
+        if !wanted.contains(m.thread) || drafts.contains(m.id) || !seen.insert(m.id.clone()) { continue }
+        if here { out.inbox.insert(m.id.clone()); out.in_inbox.insert(m.thread.clone()) }
+        out.threads.insert(m.thread.clone())
+        out.messages.push(m.id.clone())
+    }
+    out
+}
+
+/// One `messages.batchModify`.
+@derive(Eq, Show)
+struct Step { add: Vec<str>, remove: Vec<str>, ids: Vec<str> }
+
+fn steps(add: Vec<str>, remove: Vec<str>, ids: Vec<str>) -> Vec<Step> {
+    let out: Vec<Step> = []
+    let from: u64 = 0
+    while from < ids.len() {
+        let to = std.num.min(from + fax.gmail.BATCH_MESSAGES, ids.len())
+        out.push(Step { add: add.clone(), remove: remove.clone(), ids: ids.slice(from, to) })
+        from = to
+    }
+    out
+}
+
+/// An action on a whole view whose requests run, or the last one, which the notice can undo.
+pub struct Sweep {
+    number: u64
+    delete: bool
+    name: str
+    threads: std.Set<str>
+    /// The messages that were in the inbox before the action.
+    inbox: std.Set<str>
+    steps: Vec<Step>
+    /// The steps that went to Gmail. The last one can have failed without an answer. Its inverse is
+    /// also correct when Gmail did not do it.
+    sent: u64 = 0
+    /// The requests that reverse the action.
+    back: Vec<Step> = []
+    /// The step that runs, of `steps` or of `back`.
+    at: u64 = 0
+    running: bool = true
+    /// The user undid the action. The steps that did not go yet do not go.
+    undone: bool = false
+    reverses: bool = false
+}
+
+/// The action takes the thread out of the list of `source`. `t` is its data, when the app has it.
+fn Sweep.takes_out(x: Sweep, id: str, t: Option<fax.gmail.Thread>, source: fax.gmail.Source) -> bool {
+    if !x.threads.contains(id) { return false }
+    if t is .Some(thread) { !fax.mailbox.in_view(thread, source) } else { x.delete || source == .Label(fax.gmail.INBOX) }
+}
+
+fn Sweep.reverse(x: Sweep) -> Vec<Step> {
+    let inbox: Vec<str> = []
+    let rest: Vec<str> = []
+    for i in 0..x.sent { for id in x.steps[i].ids { if x.inbox.contains(id) { inbox.push(id.clone()) } else { rest.push(id.clone()) } } }
+    if !x.delete { return steps([fax.gmail.INBOX], [], inbox) }
+    let out = steps([fax.gmail.INBOX], [fax.gmail.TRASH], inbox)
+    out.append_move(steps([], [fax.gmail.TRASH], rest))
+    out
+}
+
+/// The list that has the whole open view in Gmail, when the view can have more conversations than
+/// the loaded rows. A category view shows only the first page of the inbox, so its whole is the
+/// label of the category, in the inbox. There is nothing to archive or delete in Trash and Spam, and
+/// drafts have their own delete.
+pub fn source(s: fax.app.State) -> Option<fax.gmail.Source> {
+    let whole = match s.view {
+        .Category(c) => return if s.session.fax_labels.get_cloned(c.label()) is .Some(id) { .Some(.Label(id)) } else { .None }
+        .Label(id) => id != fax.gmail.TRASH && id != fax.gmail.SPAM && id != "DRAFT"
+        .Search(query) => {
+            let places = fax.gmail.query_places(query)
+            !["trash", "spam", "anywhere"].any({ x => fax.gmail.contains(places, x) })
+        }
+        .Inbox | .All => true
+        _ => false
+    }
+    if whole && s.mail.next_page is .Some(_) { .Some(s.view.source()) } else { .None }
+}
+
+/// The messages of the fixture that `from` lists.
+fn list(s: fax.app.State, from: fax.gmail.Source) -> Vec<fax.gmail.MessageRef> {
+    let out: Vec<fax.gmail.MessageRef> = []
+    let .Some(all) = s.fixture else { return out }
+    for t in all {
+        if !fax.mailbox.in_view(t, from) || !fax.app.matches(t, from) { continue }
+        for m in t.messages { out.push(fax.gmail.MessageRef { id: m.id.clone(), thread: t.id.clone() }) }
+    }
+    out
+}
+
+/// Select each conversation of the open view in Gmail.
+pub fn find(mut s: fax.app.State) {
+    let .Some(from) = source(s) else { return }
+    let inbox: fax.gmail.Source = .Label(fax.gmail.INBOX)
+    if s.is_demo() { take_found(mut s, [list(s, from), list(s, inbox), []]); return }
+    if !s.session.on { return }
+    let number = s.next_action()
+    let sources: Vec<fax.gmail.Source> = [from.clone()]
+    if from != inbox { sources.push(inbox) }
+    sources.push(.Label("DRAFT"))
+    s.select.whole = .Some(.Finding(Finding { number, sources }))
+    s.work.push(.Bulk(fax.bulk.Ask { number, what: .Busy }))
+    s.work.push(.Bulk(fax.bulk.Ask { number, what: .List { source: from, page: .None } }))
+}
+
+/// `lists` has the messages of the view, those of the inbox, and the drafts.
+fn take_found(mut s: fax.app.State, lists: Vec<Vec<fax.gmail.MessageRef>>) {
+    let view = lists[0].clone()
+    let inbox = lists[lists.len() - 2]
+    let drafts: std.Set<str> = []
+    for m in lists[lists.len() - 1] { drafts.insert(m.id.clone()) }
+    let only_inbox = s.view is .Category(_)
+    // A row of a category view can miss its label in Gmail.
+    if only_inbox {
+        let rows = fax.select_ui.order(s)
+        for m in inbox { if fax.gmail.contains(rows, m.thread) { view.push(m.clone()) } }
+    }
+    let f = found(view, inbox, drafts, only_inbox)
+    if f.threads.is_empty() { s.select.whole = .None; s.mail.status = "No conversations to select" } else { s.select.whole = .Some(.Found(f)) }
+}
+
+/// The selection changed while Gmail lists the messages for it.
+pub fn dropped(s: fax.app.State, ask: fax.bulk.Ask) -> bool {
+    if !(ask.what is .List { .. }) { return false }
+    if s.select.whole is .Some(.Finding(f)) { f.number != ask.number } else { true }
+}
+
+fn idle(mut s: fax.app.State, number: u64) { s.work.push(.Bulk(fax.bulk.Ask { number, what: .Idle })) }
+
+pub fn take(mut s: fax.app.State, ask: fax.bulk.Ask, outcome: fax.bulk.Outcome) needs { fax.app.World } {
+    let number = ask.number
+    if !(ask.what is .List { .. }) { step_done(mut s, number, outcome); return }
+    if dropped(s, ask) { idle(mut s, number); return }
+    let .Some(.Finding(f)) = s.select.whole.clone() else { return }
+    if outcome is .Failed(e) {
+        s.select.whole = .None
+        s.mail.status = "Not selected: ${e.text()}"
+        idle(mut s, number)
+        return
+    }
+    let .Listed { messages, next } = outcome.clone() else { return }
+    f.count += messages.len()
+    let first = if ask.what is .List { page, .. } { page is .None } else { false }
+    if first { f.lists.push([]) }
+    f.lists[f.lists.len() - 1].append_move(messages)
+    if next is .None { let _ = f.sources.try_remove(0) }
+    if f.sources.is_empty() { idle(mut s, number); take_found(mut s, f.lists); return }
+    s.work.push(.Bulk(fax.bulk.Ask { number, what: .List { source: f.sources[0].clone(), page: next } }))
+    s.select.whole = .Some(.Finding(f))
+}
+
+fn tell(mut s: fax.app.State, text: str, undo: Option<u64>) {
+    s.tell(text, undo)
+    if s.notice.take() is .Some(n) { s.notice = .Some(fax.app.Notice { time: NOTICE_TIME, ..n }) }
+}
+
+/// Do `kind` on each conversation of the whole view. The rows change at once.
+pub fn act(mut s: fax.app.State, kind: fax.actions.Kind) needs { fax.app.World } {
+    let .Some(whole) = s.select.whole.clone() else { return }
+    let .Found(f) = whole else { s.mail.status = "Fax still finds the conversations"; return }
+    let delete = kind == .Delete
+    if !delete && kind != .Archive { s.mail.status = "On the whole view, Fax can only archive or delete"; return }
+    let threads = if delete { f.threads.clone() } else { f.in_inbox.clone() }
+    if threads.is_empty() { return }
+    let ids = if delete { f.messages.clone() } else { f.messages.filter({ id => f.inbox.contains(id) }) }
+    let todo = if delete { steps([fax.gmail.TRASH], [fax.gmail.INBOX], ids) } else { steps([], [fax.gmail.INBOX], ids) }
+    let (name, text) = fax.bulk.texts(kind, true, "", threads.len())
+    let number = s.next_action()
+    let x = Sweep { number, delete, name, threads: threads.clone(), inbox: f.inbox.clone(), steps: todo }
+    threads.for_each({ id => let _ = s.session.removed.insert(id.clone()) })
+    edit_all(mut s, threads, delete, false)
+    take_out_all(mut s, x)
+    s.select.sweeps.retain({ x => x.running })
+    s.select.sweeps.push(x)
+    tell(mut s, text, .Some(number))
+    start(mut s, number)
+    s.refresh(.None)
+}
+
+/// Change the local data of the threads. A thread keeps its inbox label in the trash, as the delete
+/// of one thread does.
+priv fn edit_all(mut s: fax.app.State, threads: std.Set<str>, delete: bool, undo: bool) {
+    let inbox: Vec<str> = [fax.gmail.INBOX]
+    let op: fax.gmail.Op = if delete { if undo { .Untrash } else { .Trash } } else if undo { .Labels { add: inbox, remove: [] } } else { .Labels { add: [], remove: inbox } }
+    threads.for_each({ id => s.mail.changed(id, op) })
+    // A fetch that began before has the old labels.
+    s.mail.epoch += 1
+    let .Some(all) = s.fixture.take() else { return }
+    for i in 0..all.len() { if threads.contains(all[i].id) { all[i].apply(op) } }
+    s.fixture = .Some(all)
+}
+
+/// Take the threads that left the open view out of the list, into the store.
+fn take_out_all(mut s: fax.app.State, x: Sweep) {
+    s.select.clear()
+    let gone: std.Set<str> = []
+    for r in s.mail.listed {
+        let t: Option<fax.gmail.Thread> = if s.mail.data.get_view(r.id) is .Some(d) { .Some(d.thread.clone()) } else { .None }
+        if x.takes_out(r.id, t, s.mail.loaded) { gone.insert(r.id.clone()) }
+    }
+    s.mail.listed.retain({ r => !gone.contains(r.id) })
+    gone.for_each({ id => if s.mail.data.remove(id) is .Some(d) { s.mail.store.insert(id.clone(), d) } })
+    if s.mail.selected is .Some(id) { if gone.contains(id) { s.mail.selected = .None } }
+    // An empty list would load page after page of the threads that leave.
+    if s.mail.listed.is_empty() { s.mail.next_page = .None }
+}
+
+fn index(s: fax.app.State, number: u64) -> Option<u64> { s.select.sweeps.find_index({ x => x.number == number }) }
+
+fn start(mut s: fax.app.State, number: u64) needs { fax.app.World } {
+    let .Some(i) = index(s, number) else { return }
+    if s.session.on { s.work.push(.Bulk(fax.bulk.Ask { number, what: .Busy })); next(mut s, number); return }
+    // Demo mode sends nothing.
+    s.select.sweeps[i].sent = s.select.sweeps[i].steps.len()
+    end(mut s, number, .None)
+}
+
+/// Send the next step, or end the action.
+fn next(mut s: fax.app.State, number: u64) needs { fax.app.World } {
+    let .Some(i) = index(s, number) else { return }
+    let x = s.select.sweeps[i].clone()
+    let todo = if x.reverses { x.back } else { x.steps }
+    if x.at >= todo.len() || (x.undone && !x.reverses) {
+        s.work.push(.Bulk(fax.bulk.Ask { number, what: .Idle }))
+        end(mut s, number, .None)
+        return
+    }
+    let (sent, total): (u64, u64) = (0, 0)
+    for n in 0..todo.len() { total += todo[n].ids.len(); if n < x.at { sent += todo[n].ids.len() } }
+    if !x.reverses { s.select.sweeps[i].sent += 1 }
+    s.mail.status = "${if x.reverses { "Undo" } else { x.name }}: $sent of $total messages done"
+    let step = todo[x.at]
+    s.work.push(.Bulk(fax.bulk.Ask { number, what: .Messages { ids: step.ids.clone(), add: step.add.clone(), remove: step.remove.clone() } }))
+}
+
+fn step_done(mut s: fax.app.State, number: u64, outcome: fax.bulk.Outcome) needs { fax.app.World } {
+    let .Some(i) = index(s, number) else { return }
+    if outcome is .Failed(e) {
+        s.work.push(.Bulk(fax.bulk.Ask { number, what: .Idle }))
+        end(mut s, number, .Some(e.text()))
+        return
+    }
+    s.select.sweeps[i].at += 1
+    next(mut s, number)
+}
+
+/// The steps went, or one failed.
+fn end(mut s: fax.app.State, number: u64, error: Option<str>) needs { fax.app.World } {
+    let .Some(i) = index(s, number) else { return }
+    s.select.sweeps[i].running = false
+    let x = s.select.sweeps[i].clone()
+    if x.reverses {
+        let _ = s.select.sweeps.try_remove(i)
+        tell(mut s, if error is .Some(e) { "Not all undone: $e" } else { "Action undone" }, .None)
+    } else if x.undone { reverse(mut s, number); return }
+    else if error is .Some(e) {
+        put_back(mut s, x)
+        tell(mut s, "${x.name} stopped: $e", .Some(number))
+    } else if x.delete {
+        let gone: Vec<str> = []
+        for id in x.threads.items_view() { gone.push(id.clone()) }
+        fax.storage.thrown(mut s, gone)
+    }
+    // The list of Gmail as it is now.
+    if !s.is_demo() { s.mail.status = "" }
+    s.sync()
+}
+
+/// Give the local data of the threads its state before the action.
+fn put_back(mut s: fax.app.State, x: Sweep) {
+    x.threads.for_each({ id => let _ = s.session.removed.remove(id) })
+    edit_all(mut s, x.threads, x.delete, true)
+}
+
+/// Undo the action `number`. A running one sends its inverse after its current step. The result is
+/// false when there is no such action.
+pub fn undo(mut s: fax.app.State, number: u64) -> bool needs { fax.app.World } {
+    let .Some(i) = index(s, number) else { return false }
+    if s.select.sweeps[i].undone { return true }
+    s.select.sweeps[i].undone = true
+    tell(mut s, "Undoing…", .None)
+    if !s.select.sweeps[i].running { reverse(mut s, number) }
+    true
+}
+
+fn reverse(mut s: fax.app.State, number: u64) needs { fax.app.World } {
+    let .Some(i) = index(s, number) else { return }
+    let x = s.select.sweeps[i].clone()
+    put_back(mut s, x)
+    s.select.sweeps[i].back = x.reverse()
+    s.select.sweeps[i].at = 0
+    s.select.sweeps[i].running = true
+    s.select.sweeps[i].reverses = true
+    start(mut s, number)
+}
+
+/// A running action took the thread `id` out of the open view, and Gmail can still list it.
+pub fn holds_out(s: fax.app.State, id: str) -> bool {
+    if s.select.sweeps.is_empty() { return false }
+    let t: Option<fax.gmail.Thread> = if s.mail.data.get_view(id) is .Some(x) { .Some(x.thread.clone()) } else if s.mail.store.get_view(id) is .Some(x) { .Some(x.thread.clone()) } else { .None }
+    s.select.sweeps.any({ x => x.running && !x.undone && x.takes_out(id, t, s.mail.loaded) })
+}

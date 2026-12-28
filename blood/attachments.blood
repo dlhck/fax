@@ -1,0 +1,457 @@
+/// Attachments of incoming mail: file names, the list of a message and `cid:` images.
+///
+/// A file name from a mail is hostile input. It is never a path: `safe_name` removes
+/// directory parts, control characters and leading dots.
+namespace fax.attachments
+
+/// The largest inline image that the mail page shows, in bytes.
+pub const MAX_IMAGE: u64 = 5_242_880
+/// The inline images of one thread together, in bytes. The images after it do not show.
+pub const MAX_IMAGES: u64 = 20_971_520
+/// The longest file name that `safe_name` gives, in bytes. macOS permits 255.
+pub const MAX_NAME: u64 = 200
+
+/// The extensions that "Open" gives to the default app of macOS. These are the groups that
+/// Safari opens after a download with "Open safe files": pictures, movies, sounds, PDF and text
+/// documents. Archives are not in the list, because Archive Utility unpacks them, and HTML and
+/// SVG are not in it, because a browser runs their script. All other files are only saved.
+/// The Office formats are those without macros. Mail and calendar files open in Mail and
+/// Calendar, which ask first.
+const SAFE_TO_OPEN: [str; 37] = [
+    "png", "jpg", "jpeg", "gif", "heic", "heif", "webp", "tif", "tiff", "bmp",
+    "mp4", "mov", "m4v", "mp3", "m4a", "wav", "aac", "aiff",
+    "pdf", "txt", "rtf", "csv", "md", "docx", "xlsx", "pptx", "doc", "xls", "ppt",
+    "pages", "numbers", "key", "odt", "ods", "odp",
+    "eml", "ics"
+]
+
+/// The attachments that the message lists: all parts except the inline images that its HTML
+/// shows with `cid:`.
+pub fn listed(m: fax.gmail.Message) -> Vec<fax.gmail.Attachment> { pick(m, false) }
+
+/// The inline images that the page of the message needs: those that `listed` leaves out.
+pub fn images(m: fax.gmail.Message) -> Vec<fax.gmail.Attachment> { pick(m, true) }
+
+priv fn pick(m: fax.gmail.Message, inline: bool) -> Vec<fax.gmail.Attachment> {
+    let shown = cid_refs(m.html ?? "")
+    let out: Vec<fax.gmail.Attachment> = []
+    for a in m.attachments {
+        if shows_inline(a, shown) == inline { out.push(a.clone()) }
+    }
+    out
+}
+
+pub fn any_listed(list: Vec<fax.gmail.Attachment>, html: Option<str>) -> bool {
+    let shown = cid_refs(html ?? "")
+    for a in list {
+        if !shows_inline(a, shown) { return true }
+    }
+    false
+}
+
+/// A calendar part: `text/calendar`, `application/ics` or an `.ics` file.
+pub fn is_calendar(a: fax.gmail.Attachment) -> bool {
+    let mime = fax.text.lower(a.mime_type)
+    mime == "text/calendar" || mime == "application/ics" || fax.text.lower(a.name).ends_with(".ics")
+}
+
+priv fn named(a: fax.gmail.Attachment) -> bool { a.name != fallback_name(a.mime_type) }
+
+priv fn same(a: fax.gmail.Attachment, b: fax.gmail.Attachment) -> bool {
+    if a.size != b.size { return false }
+    if a.body is .Data(x) {
+        if b.body is .Data(y) {
+            if !x.is_empty() && !y.is_empty() { return x == y }
+        }
+    }
+    true
+}
+
+/// Removes the calendar parts that repeat another calendar part of the same message. Gmail
+/// lists the inline `text/calendar` part of an invite, which has no file name, next to the
+/// `invite.ics` file with the same bytes. Two parts are the same file when their sizes are equal
+/// and, if both give their bytes, the bytes are equal. Gmail gives only an attachment id for a
+/// large part, so then the size is all that is known. Of two copies, the part with a real file
+/// name stays, else the first part. A calendar file with other content stays.
+pub fn drop_calendar_copies(mut list: Vec<fax.gmail.Attachment>) {
+    let kept: Vec<fax.gmail.Attachment> = []
+    for i in 0..list.len() {
+        let copy = false
+        if is_calendar(list[i]) {
+            for j in 0..list.len() {
+                if j == i || !is_calendar(list[j]) || !same(list[i], list[j]) { continue }
+                let (this, other) = (named(list[i]), named(list[j]))
+                if (other && !this) || (other == this && j < i) { copy = true }
+            }
+        }
+        if !copy { kept.push(list[i].clone()) }
+    }
+    list = kept
+}
+
+/// The page shows this part as an image, so the list leaves it out.
+pub fn shows_inline(a: fax.gmail.Attachment, shown: Vec<str>) -> bool {
+    if a.size > MAX_IMAGE || !image_type(a.mime_type) { return false }
+    if a.content_id is .Some(id) { fax.gmail.contains(shown, id) } else { false }
+}
+
+/// The image types that the page shows. Never SVG: an SVG file can hold script and links.
+priv fn image_type(mime_type: str) -> bool {
+    fax.text.one_of(fax.text.lower(mime_type), ["image/png", "image/jpeg", "image/jpg", "image/gif", "image/webp"])
+}
+
+/// The Content-IDs that the HTML refers to with `cid:`, percent-decoded.
+pub fn cid_refs(html: str) -> Vec<str> {
+    let refs: Vec<str> = []
+    let _ = replace_cids(html) { id =>
+        refs.push(id.clone())
+        Option<str>.None
+    }
+    refs
+}
+
+/// Replaces each `cid:` reference for which `data` gives a value. The other references stay.
+/// The page CSP blocks `cid:`, so they load nothing.
+pub fn replace_cids(html: str, data: str -> Option<str>) -> str {
+    let lower = fax.text.lower(html)
+    let out: str = ""
+    let rest: u64 = 0
+    let from: u64 = 0
+    while fax.text.find(lower, "cid:", from) is .Some(start) {
+        let end = start + 4
+        while end < html.len() && !fax.text.is_space(html.byte(end)) && !fax.text.has_byte("\"'()<>", html.byte(end)) { end += 1 }
+        from = end
+        let id = fax.text.percent_bytes(html[start + 4..end]).into_str_lossy()
+        if id.is_empty() { continue }
+        if data(id) is .Some(value) {
+            out.push(html[rest..start])
+            out.push(value)
+            rest = end
+        }
+    }
+    out.push(html[rest..])
+    out
+}
+
+priv fn begins(bytes: [u8], head: [u8]) -> bool { bytes.len() >= head.len() && bytes[0..head.len()].eq(head) }
+
+/// A `data:` URL for an inline image, or `.None` when the bytes are not a PNG, JPEG, GIF or
+/// WebP image. The type comes from the bytes, not from the mail, so an SVG with another name
+/// does not go into the page.
+pub fn data_url(bytes: [u8]) -> Option<str> {
+    let kind = if begins(bytes, b"\x89PNG\r\n\x1a\n") {
+        "image/png"
+    } else if begins(bytes, b"\xff\xd8\xff") {
+        "image/jpeg"
+    } else if begins(bytes, b"GIF87a") || begins(bytes, b"GIF89a") {
+        "image/gif"
+    } else if bytes.len() > 12 && begins(bytes, b"RIFF") && begins(bytes[8..12], b"WEBP") {
+        "image/webp"
+    } else {
+        return .None
+    }
+    .Some("data:$kind;base64,${std.enc.base64_str(bytes, .Standard)}")
+}
+
+// ---- names ----
+
+/// The file name of a part: the `filename` that Gmail gives, else the `filename` parameter of
+/// Content-Disposition, else the `name` parameter of Content-Type. RFC 2231 and RFC 2047 forms
+/// are decoded.
+pub fn part_name(filename: str, disposition: str, content_type: str) -> Option<str> {
+    let raw = filename.clone()
+    if filename.trim().is_empty() {
+        match parameter(disposition, "filename") {
+            .Some(found) => { raw = found }
+            .None => {
+                let .Some(found) = parameter(content_type, "name") else { return .None }
+                raw = found
+            }
+        }
+    }
+    let name = decode_words(raw.trim())
+    if name.trim().is_empty() { .None } else { .Some(name) }
+}
+
+/// A name for a part without a file name.
+pub fn fallback_name(mime_type: str) -> str {
+    match fax.text.lower(mime_type) {
+        "message/rfc822" => "message.eml"
+        "image/png" => "attachment.png"
+        "image/jpeg" | "image/jpg" => "attachment.jpg"
+        "image/gif" => "attachment.gif"
+        "application/pdf" => "attachment.pdf"
+        "text/plain" => "attachment.txt"
+        "text/calendar" => "attachment.ics"
+        "text/html" => "attachment.html"
+        _ => "attachment"
+    }
+}
+
+priv struct Piece {
+    number: u64
+    encoded: bool
+    value: str
+}
+
+/// The value of one parameter of a MIME header, with RFC 2231 extended values and
+/// continuations (`name*=`, `name*0*=`, `name*1=`).
+priv fn parameter(header: str, name: str) -> Option<str> {
+    let plain: Option<str> = .None
+    let extended: Option<str> = .None
+    let pieces: Vec<Piece> = []
+    let items = split_parameters(header)
+    for i in 1..items.len() {
+        let .Some((raw_key, raw_value)) = fax.text.split_once(items[i], "=") else { continue }
+        let value = unquote(raw_value.trim())
+        let .Some(rest) = fax.text.strip_prefix(fax.text.lower(raw_key.trim()), name) else { continue }
+        if rest.is_empty() {
+            plain = .Some(value)
+        } else if rest == "*" {
+            extended = .Some(value)
+        } else {
+            let number = fax.text.strip_prefix(rest, "*") ?? rest
+            let encoded = number.ends_with("*")
+            if encoded { number = number[0..number.len() - 1].clone() }
+            let parsed: Option<u64> = try std.num.parse_u64(number)
+            if parsed is .Some(n) { pieces.push(Piece { number: n, encoded, value }) }
+        }
+    }
+    if extended is .Some(value) { return .Some(decode_extended(value)) }
+    if pieces.is_empty() { return plain }
+    pieces.sort_by { a, b => a.number.cmp(b.number) }
+    // The charset is in the first piece only.
+    let charset: str = ""
+    let bytes = std.bytes.Bytes.new()
+    for i in 0..pieces.len() {
+        let value = pieces[i].value.clone()
+        if i == 0 && pieces[i].encoded {
+            if fax.text.split_once(value, "'") is .Some(first) {
+                if fax.text.split_once(first.1, "'") is .Some(second) {
+                    charset = first.0.clone()
+                    value = second.1.clone()
+                }
+            }
+        }
+        if pieces[i].encoded { bytes.push_bytes(fax.text.percent_bytes(value)) } else { bytes.push_str(value) }
+    }
+    .Some(decode_charset(charset, bytes))
+}
+
+/// Splits a header at the semicolons that are not in quotes.
+priv fn split_parameters(header: str) -> Vec<str> {
+    let items: Vec<str> = []
+    let (quoted, escaped) = (false, false)
+    let start: u64 = 0
+    for i in 0..header.len() {
+        let b = header.byte(i)
+        if escaped {
+            escaped = false
+        } else if b == '\\' && quoted {
+            escaped = true
+        } else if b == '"' {
+            quoted = !quoted
+        } else if b == ';' && !quoted {
+            items.push(header[start..i].clone())
+            start = i + 1
+        }
+    }
+    items.push(header[start..].clone())
+    items
+}
+
+priv fn unquote(value: str) -> str {
+    if value.len() > 1 && value.starts_with("\"") && value.ends_with("\"") {
+        value[1..value.len() - 1].clone().replace("\\\"", "\"").replace("\\\\", "\\")
+    } else {
+        value.clone()
+    }
+}
+
+/// An RFC 2231 value: `charset'language'percent-encoded`.
+priv fn decode_extended(value: str) -> str {
+    if fax.text.split_once(value, "'") is .Some(first) {
+        if fax.text.split_once(first.1, "'") is .Some(second) { return decode_charset(first.0, fax.text.percent_bytes(second.1)) }
+    }
+    decode_charset("utf-8", fax.text.percent_bytes(value))
+}
+
+/// UTF-8 and the Latin charsets. Other charsets are read as UTF-8, and bytes that are not
+/// UTF-8 become U+FFFD.
+priv fn decode_charset(charset: str, bytes: [u8]) -> str {
+    if fax.text.one_of(fax.text.lower(charset.trim()), ["iso-8859-1", "latin1", "iso-8859-15", "windows-1252", "us-ascii"]) {
+        let out: str = ""
+        for b in bytes { out.push_scalar(b.to_u32()) }
+        return out
+    }
+    std.text.from_utf8_lossy(bytes)
+}
+
+/// Decodes the RFC 2047 encoded words in `s` (`=?utf-8?B?...?=` and `=?utf-8?Q?...?=`). The
+/// space between two encoded words goes away.
+pub fn decode_words(s: str) -> str {
+    let out: str = ""
+    let rest: u64 = 0
+    let after_word = false
+    while fax.text.find(s, "=?", rest) is .Some(start) {
+        if encoded_word(s[start..]) is .Some(word) {
+            let between = s[rest..start].clone()
+            if !after_word || !between.trim().is_empty() { out.push(between) }
+            out.push(word.1)
+            rest = start + word.0
+            after_word = true
+        } else {
+            out.push(s[rest..start + 2])
+            rest = start + 2
+            after_word = false
+        }
+    }
+    out.push(s[rest..])
+    out
+}
+
+/// One encoded word at the start of `s`: its length and its text.
+priv fn encoded_word(s: str) -> Option<(u64, str)> {
+    let .Some((charset, after)) = fax.text.split_once(s[2..].clone(), "?") else { return .None }
+    let .Some((encoding, inner)) = fax.text.split_once(after, "?") else { return .None }
+    let .Some(end) = fax.text.find(inner, "?=", 0) else { return .None }
+    let data = inner[0..end].clone()
+    let bytes = std.bytes.Bytes.new()
+    match encoding {
+        "B" | "b" => {
+            let bare = fax.text.trim_end_set(data, "=")
+            let .Ok(decoded) = try std.enc.base64_decode_vec(bare, .StandardNoPad) else { return .None }
+            bytes.push_bytes(decoded)
+        }
+        "Q" | "q" => { bytes = fax.text.percent_bytes(data.replace("_", " ").replace("=", "%")) }
+        _ => return .None
+    }
+    let length = 2 + charset.len() + 1 + encoding.len() + 1 + end + 2
+    // RFC 2231 permits a language after a star: `utf-8*en`.
+    .Some((length, decode_charset(charset.split("*")[0], bytes)))
+}
+
+// ---- files ----
+
+/// Characters that change the direction of the text, as in `exe.fdp` shown as `pdf.exe`.
+pub fn direction_mark(c: u32) -> bool {
+    c == 0x200e || c == 0x200f || (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069)
+}
+
+/// A file name that is safe to create in a directory. Directory parts, control and direction
+/// characters and leading dots go away, and the length is limited. The extension stays.
+pub fn safe_name(name: str) -> str {
+    let start: u64 = 0
+    for i in 0..name.len() {
+        if name.byte(i) == '/' || name.byte(i) == '\\' { start = i + 1 }
+    }
+    let clean: str = ""
+    for c in name[start..].chars() {
+        if c < 32 || (c >= 127 && c < 160) || direction_mark(c) { continue }
+        // Finder shows a colon as a slash.
+        clean.push_scalar(if c == ':' { '_' } else { c })
+    }
+    let out = fax.text.trim_start_set(clean.trim(), ". ").trim()
+    if out.len() > MAX_NAME {
+        let (stem, ext) = split_extension(out)
+        if ext.len() > 20 { ext = "" }
+        let end = stem.floor_char_boundary(MAX_NAME - ext.len())
+        out = "${stem[0..std.num.min(end, stem.len())].clone().trim_end()}$ext"
+    }
+    if out.is_empty() { "attachment" } else { out }
+}
+
+/// The stem and the extension with its dot. A name that starts with a dot has no extension.
+pub fn split_extension(name: str) -> (str, str) {
+    if fax.text.rfind(name, ".") is .Some(dot) {
+        if dot > 0 { return (name[0..dot].clone(), name[dot..].clone()) }
+    }
+    (name.clone(), "")
+}
+
+/// The lowercase extension of a name, without the dot.
+pub fn extension(name: str) -> str { fax.text.lower(fax.text.trim_start_set(split_extension(name).1, ".")) }
+
+/// "Open" gives the file to the default app. All other files are only saved.
+pub fn safe_to_open(name: str) -> bool { fax.text.one_of(extension(name), SAFE_TO_OPEN) }
+
+// ---- display ----
+
+/// `1.2 MB`, as Finder writes sizes.
+pub fn size(bytes: u64) -> str {
+    if bytes < 1_000 { return "$bytes B" }
+    if bytes < 1_000_000 { return "${(bytes + 999) / 1_000} KB" }
+    let tenths = (bytes + 50_000) / 100_000
+    "${tenths / 10}.${tenths % 10} MB"
+}
+
+/// A long name with the middle left out, so that the extension stays.
+pub fn short_name(name: str, max: u64) -> str {
+    let total = fax.text.char_count(name)
+    if total <= max { return name.clone() }
+    let tail = std.num.max(max / 3, 1)
+    let head = if max > tail + 1 { max - tail - 1 } else { 0 }
+    let start: str = ""
+    let end: str = ""
+    let i: u64 = 0
+    for c in name.chars() {
+        if i < head { start.push_scalar(c) }
+        if i >= total - tail { end.push_scalar(c) }
+        i += 1
+    }
+    "${start.trim_end()}…$end"
+}
+
+/// The Lucide icon for a file of this type and name.
+pub fn icon_for(mime_type: str, name: str) -> str {
+    let mime = fax.text.lower(mime_type)
+    let ext = extension(name)
+    if mime.starts_with("image/") { return "file-image" }
+    if mime.starts_with("video/") { return "file-play" }
+    if mime.starts_with("audio/") { return "file-music" }
+    if mime == "message/rfc822" { return "mail" }
+    if fax.text.one_of(ext, ["xlsx", "xls", "csv", "numbers", "ods"]) { return "file-spreadsheet" }
+    if fax.text.one_of(ext, ["pptx", "ppt", "key", "odp"]) { return "presentation" }
+    if mime.contains("zip") || fax.text.one_of(ext, ["zip", "gz", "tgz", "rar", "7z", "tar", "dmg"]) { return "file-archive" }
+    // As in the Rust app, `text/calendar` is a text file here.
+    if mime.starts_with("text/") || mime == "application/pdf" || ext == "docx" { return "file-text" }
+    "file"
+}
+
+// ---- on the disk ----
+
+/// Write `bytes` into `dir` as a new file that only the user can read. An existing file is never
+/// replaced: the name gets a number, as in `report (1).pdf`. The result is the path.
+pub fn write_new(dir: str, name: str, bytes: [u8]) -> str needs { std.sys.Fs, std.sys.Stdio, fax.native.Native } fails { std.sys.IoError, TooMany } {
+    let safe = safe_name(name)
+    let (stem, ext) = split_extension(safe)
+    for number in 0..1000 {
+        let path = std.path.join(dir, if number == 0 { "$stem$ext" } else { "$stem ($number)$ext" })
+        let opened = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)
+        match move opened {
+            .Err(e) => { if e.kind != .Exists { fail e } }
+            .Ok(fd) => {
+                let written = try std.sys.Fs.write_all(fd, bytes)
+                let synced = try std.sys.Fs.sync(fd, .Stable)
+                let closed = try std.sys.Fs.close(move fd)
+                for result in [written, synced, closed] {
+                    if result is .Err(e) { let _ = try std.sys.Fs.remove(path); fail e.clone() }
+                }
+                if !fax.native.Native.quarantine(path) { std.sys.Stdio.eprintln("fax: attachment quarantine not set") }
+                return path
+            }
+        }
+    }
+    fail TooMany {}
+}
+
+/// A thousand files have this name.
+@derive(Copy)
+pub struct TooMany {}
+
+/// The folders below the temporary folder of the user, for the files that "Open" and the preview
+/// write. The Rust app has other ones.
+pub fn open_dir() -> str needs { std.sys.Env } { temporary("fax-blood-attachments") }
+pub fn preview_dir() -> str needs { std.sys.Env } { temporary("fax-blood-preview") }
+
+fn temporary(name: str) -> str needs { std.sys.Env } { std.path.join(std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp", name) }

@@ -1,0 +1,408 @@
+/// The Google client and the Jev key: the screens before the first sign-in and their rows on the
+/// settings page.
+namespace fax.setup
+
+const GUIDE: str = "https://github.com/dlhck/fax/blob/main/docs/setup.md#google-setup"
+const NEW_CLIENT: str = "https://console.cloud.google.com/auth/overview/personal"
+const GMAIL_API: str = "gmail.googleapis.com"
+pub const CALENDAR_API: str = "calendar-json.googleapis.com"
+/// The prompt that the user gives to an agent.
+const PROMPT: str = r##"Help me connect Gmail to Fax, a native Gmail client for macOS. Fax needs a Google OAuth client that belongs to me. Guide me one step at a time, and wait for my answer after each step that I do in the browser. Use short, plain instructions.
+
+Rules:
+- The client file contains a secret. Never print the file, read it into this chat, copy it or upload it. Read only the project ID, with the command in step 3.
+- Do not change the settings or the keychain items of Fax. Fax imports the file itself, after I confirm.
+- Do not install software and do not sign in to anything for me. I do each sign-in myself.
+- Change only the Google Cloud project of this client. Ask before you change something that I did not agree to.
+- The pages of Google can change. If a page differs from these steps, ask me what I see. Do not guess.
+
+Steps:
+1. Ask which Gmail address I want to use in Fax. This same account must create the client. If my organization gave me a .faxsetup file, skip to step 5 with that file.
+2. Open https://console.cloud.google.com/auth/overview/personal with `open`. Tell me to check the account at the top right, select or create a project, choose "Desktop app", continue, and click "Download JSON". Google shows the secret only at this time. If personal mode is not available, use the guide: https://github.com/dlhck/fax/blob/main/docs/setup.md#google-setup
+3. Find the newest `client_secret*.json` in ~/Downloads, or ask me for the path. Show me its name and time, and ask if it is the correct file. Then get the project ID with `plutil -extract installed.project_id raw <file>`. If this fails, the client is not a desktop app: go back to step 2.
+4. Turn on the Gmail API and the Google Calendar API in that project.
+   - If `gcloud` is installed and `gcloud auth list` already shows my address, ask me first, then run: `gcloud services enable gmail.googleapis.com calendar-json.googleapis.com --project=<project ID> --account=<my address>`
+   - If not, open these two pages, and tell me to click "Enable" on each one:
+     https://console.cloud.google.com/apis/library/gmail.googleapis.com?project=<project ID>
+     https://console.cloud.google.com/apis/library/calendar-json.googleapis.com?project=<project ID>
+5. Give the file to Fax: `open -a Fax <file>`. If this fails, tell me to drop the file on the window of Fax. Tell me to check the client ID in Fax and click "Import".
+6. Tell me to click "Continue with Google" in Fax, sign in with the same account, and select all the boxes for the permissions. The APIs are already on, so I can skip that step in Fax.
+7. Ask if my mail shows. If Fax says that the Gmail API is off, check step 4 and wait a few minutes. When all works, offer to move the client file to the Trash. Fax does not need it any more."##
+
+pub struct Setup {
+    pub id: str = ""
+    pub secret: str = ""
+    /// The fields show.
+    pub paste: bool = false
+    /// The user just added the client, so the next screen has the last two steps.
+    pub own_client: bool = false
+    /// The setup of a client for this account only, while the account can use another one.
+    pub other: bool = false
+    /// The last sync failed because the Gmail API is off.
+    pub gmail_off: bool = false
+    /// Demo mode has no keychain. This is where its Jev key is.
+    pub demo_key: Option<fax.config.KeySource> = .None
+}
+
+pub enum Msg {
+    Id(str), Secret(str), Paste, Save, CopyPrompt,
+    /// Set up a client that only this account uses.
+    Other,
+    Back,
+}
+
+pub fn update(mut s: fax.app.State, m: Msg, mut cmds: ui.Cmds<fax.app.Msg>) needs { fax.app.World } {
+    match m {
+        .Id(text) => s.setup.id = text.clone()
+        .Secret(text) => s.setup.secret = text.clone()
+        .Paste => { s.setup.paste = true; cmds.focus(id_field()) }
+        .Save => save_client(mut s)
+        .Other => { s.setup = Setup { other: true }; s.mail.status = "" }
+        .Back => { let _ = close_other(mut s) }
+        .CopyPrompt => {
+            fax.os.Desktop.copy(PROMPT)
+            s.mail.status = "Prompt copied. Paste it into your agent."
+        }
+    }
+}
+
+fn save_client(mut s: fax.app.State) needs { fax.app.World } {
+    let (id, secret): (str, str) = (s.setup.id.trim(), s.setup.secret.trim())
+    if id.is_empty() || secret.is_empty() { s.mail.status = "Paste the client ID and the client secret"; return }
+    if s.is_demo() { s.mail.status = "Demo mode saves nothing"; return }
+    if store_client(mut s, id, secret) is .Some(e) { s.mail.status = "Not saved: $e"; return }
+    fax.account_ui.reload(mut s)
+    if s.session.config is .Some(_) { s.setup = Setup { own_client: true }; s.mail.status = "" }
+}
+
+/// Save the Google client for the app or for this account only, and load the settings again. The
+/// result is the error.
+pub fn store_client(mut s: fax.app.State, id: str, secret: str) -> Option<str> needs { fax.app.World } {
+    let account = s.session.account
+    let own = fax.config.own_path(account)
+    if fax.account_ui.takes_own(s, id) {
+        if (try fax.config.save_own_client(own, account, id, secret)) is .Err(e) { return .Some(e.text()) }
+    } else {
+        if (try fax.config.save_client(fax.config.path(), id, secret)) is .Err(e) { return .Some(e.text()) }
+        // A client of the account without its secret must not hide the new one.
+        if (try fax.config.remove_own_client(own, account)) is .Err(e) { return .Some(e.text()) }
+    }
+    fax.session.load_config(mut s)
+    .None
+}
+
+/// Where the Google client comes from, and its id. Demo mode has the one of its setup file.
+pub fn client(s: fax.app.State) -> Option<(str, fax.config.KeySource)> {
+    if s.session.config is .Some(c) { return .Some((c.google_client_id.clone(), c.client_from)) }
+    if s.is_demo() { .Some((fax.setup_file_ui.DEMO_ID.clone(), .Keychain)) } else { .None }
+}
+
+/// Remove the Google client of the account, or the one of the app, and sign out the accounts that
+/// use it.
+pub fn remove_client(mut s: fax.app.State) needs { fax.app.World } {
+    let .Some((_, from)) = client(s) else { return }
+    if from == .Env { return }
+    if s.is_demo() { s.mail.status = "Demo mode saves nothing"; return }
+    let account = s.session.account
+    let own = fax.account_ui.own_client(s)
+    let removed = if own { try fax.config.remove_own_client(fax.config.own_path(account), account) } else { try fax.config.remove_client(fax.config.path()) }
+    if removed is .Err(e) { s.mail.status = "Client not removed: ${e.text()}"; return }
+    fax.session.end(mut s, .SignOut)
+    if !own { fax.account_ui.new_client(mut s) }
+    fax.session.load_config(mut s)
+    s.mail.status = "Google client removed"
+}
+
+/// Go back to the sign-in with the client that the account has.
+pub fn close_other(mut s: fax.app.State) -> bool {
+    if !s.setup.other { return false }
+    s.setup = Setup {}
+    s.mail.status = ""
+    true
+}
+
+// ---- the Jev key ----
+
+/// Where the Jev key comes from.
+pub fn jev_key(s: fax.app.State) -> Option<fax.config.KeySource> {
+    if s.is_demo() { return s.setup.demo_key }
+    if s.session.config is .Some(c) { c.jev_key_from } else { .None }
+}
+
+pub fn save_jev(mut s: fax.app.State) needs { fax.app.World } {
+    let .Some(page) = s.settings else { return }
+    let key = page.jev.trim()
+    if key.is_empty() || jev_key(s) is .Some(_) { return }
+    if s.is_demo() { s.setup.demo_key = .Some(.Keychain) } else {
+        let saved = try fax.config.store_jev_key(key)
+        if saved is .Err(e) { s.mail.status = "Key not saved: ${e.text()}"; return }
+        fax.session.load_config(mut s)
+        fax.account_ui.reload(mut s)
+    }
+    s.settings = .Some(fax.settings.Page {})
+    s.mail.status = "Jev key saved"
+    fax.session.ask_jev(mut s)
+}
+
+pub fn remove_jev(mut s: fax.app.State) needs { fax.app.World } {
+    if jev_key(s) != .Some(.Keychain) { return }
+    if s.is_demo() { s.setup.demo_key = .None } else {
+        let removed = try fax.config.delete_jev_key()
+        if removed is .Err(e) { s.mail.status = "Key not removed: ${e.text()}"; return }
+        fax.session.load_config(mut s)
+        fax.account_ui.reload(mut s)
+    }
+    s.mail.status = "Jev key removed"
+}
+
+// ---- the rows of the settings page ----
+
+pub fn client_row(s: fax.app.State, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    let (id, from): (str, Option<fax.config.KeySource>) = if client(s) is .Some(c) { (c.0.clone(), .Some(c.1)) } else { ("", .None) }
+    let note: str = if from == .Some(.Env) { "It comes from FAX_GOOGLE_CLIENT_ID. Change it there." }
+        else if from == .Some(.Build) { "It is part of this build of Fax." }
+        else if from is .None || !fax.account_ui.has_others(s) { "" }
+        else if fax.account_ui.own_client(s) { "Only this account uses it." }
+        else { "The accounts without their own client use it. An import adds a client for this account only." }
+    fax.settings.row(mut v, p, fax.settings.Row { icon: "user-round-key", title: "Google client", help: id, more: !note.is_empty() }, { mut v =>
+        if s.signed_in() { fax.control.button(mut v, p, "sign-out", fax.control.Button { label: "Sign out" }, .Question(.Ask(.SignOut))) }
+        if from is .Some(x) { if x != .Env && x != .Build { fax.control.button(mut v, p, "remove", fax.control.Button { label: "Remove", color: .Some(p.destructive_text) }, .Question(.Ask(.RemoveClient))) } }
+    }, { mut v =>
+        fax.control.paragraph(mut v, "source", note, p.text_secondary)
+    })
+}
+
+pub fn jev_row(s: fax.app.State, page: fax.settings.Page, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    let from = jev_key(s)
+    let help: str = match from {
+        .None => "Jev sorts the inbox into Action required and Everything else. For each new inbox thread, Fax sends the newest message to api.typesafe.ai."
+        .Some(.Keychain) => "The Jev key is in the macOS keychain."
+        .Some(.Env) => "The Jev key comes from the variable TYPESAFE_API_KEY. Change it there."
+        _ => "The Jev key comes from ~/Library/Application Support/fax/config.json. Change it there."
+    }
+    fax.settings.row(mut v, p, fax.settings.Row { icon: "key-round", title: "Jev key", help, more: from is .None }, { mut v =>
+        if from == .Some(.Keychain) { fax.control.button(mut v, p, "remove", fax.control.Button { label: "Remove key", color: .Some(p.destructive_text) }, .Question(.Ask(.RemoveJevKey))) }
+    }, { mut v =>
+        if from is .None {
+            v.row("key", ui.Box { w: .Fill, h: .Hug, gap: 6.5, align: .Center }) { mut v =>
+                fax.control.secret(mut v, p, "field", "TypeSafe API key", page.jev, { move text => .Settings(.Jev(text)) })
+                v.on_key(.Enter, ui.Mods {}, .Settings(.SaveJev))
+                fax.control.button(mut v, p, "save", fax.control.Button { label: "Save to keychain", look: .Primary }, .Settings(.SaveJev))
+            }
+        }
+    })
+}
+
+// ---- the screens before the sign-in ----
+
+/// The number of the project of a client: the digits before the first `-`.
+fn project(s: fax.app.State) -> Option<str> {
+    let .Some(c) = s.session.config else { return .None }
+    let .Some((number, _)) = fax.text.split_once(c.google_client_id, "-") else { return .None }
+    if number.is_empty() { return .None }
+    for b in std.bytes.of_str(number) { if b < '0' || b > '9' { return .None } }
+    .Some(number)
+}
+
+fn id_field() -> ui.Id { ui.key("root").child("main").child("welcome").child("setup").child("ways").child("by hand").child("fields").child("id") }
+
+/// The page of Google that turns on `api`.
+pub fn api_url(api: str, project: Option<str>) -> str {
+    match project {
+        .Some(id) => "https://console.developers.google.com/apis/api/$api/overview?project=$id"
+        .None => "https://console.cloud.google.com/apis/enableflow;apiid=$api"
+    }
+}
+
+pub fn draw(s: fax.app.State, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    let ground = v.style(ui.Style { bg: .Some(p.bg) })
+    v.col("welcome", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: ground }) { mut v =>
+        if s.session.config is .None || s.setup.other { setup(s, p, mut v) } else if s.setup.own_client { finish(s, p, mut v) } else { welcome(s, p, mut v) }
+    }
+}
+
+fn status(s: fax.app.State, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    fax.draw.text(mut v, "status", if s.mail.status.is_empty() { " " } else { s.mail.status.clone() }, fax.draw.Ink { color: p.text_tertiary })
+}
+
+fn welcome(s: fax.app.State, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    v.col("column", ui.Box { w: .Fixed(420.0), h: .Hug, gap: 13.0, align: .Center }) { mut v =>
+        let style = v.style(ui.Style { bg: .Some(p.brand_fill), radius: fax.theme.RADIUS_12 })
+        v.row("tile", ui.Box { style, ..fax.draw.slot(39.0, 39.0) }) { mut v => fax.draw.icon(mut v, "icon", "mail", 19.5, p.brand_foreground) }
+        let new = fax.account_ui.has_others(s) && s.accounts.hub.directory.get(s.session.account) is .None
+        title(mut v, p, if new { "Add a Gmail account" } else { "Sign in to Fax" })
+        fax.control.button(mut v, p, "sign-in", fax.control.Button { label: "Continue with Google", look: .Primary, w: .Some(280.0), h: 32.5 }, .SignIn)
+        // The client of the environment variables is the client of all accounts.
+        let fixed = if client(s) is .Some(c) { c.1 == .Env } else { false }
+        if !fixed && fax.account_ui.has_others(s) {
+            fax.control.paragraph(mut v, "own", "A Personal client works only for the account that made it. This account can have its own client.", p.text_secondary, 14.0, ui.FACE_REGULAR, 0.0, .Center)
+            fax.control.button(mut v, p, "other-client", fax.control.Button { label: "Use another Google client…" }, .Setup(.Other))
+        }
+        status(s, p, mut v)
+        v.col("accounts", ui.Box { w: .Fill, h: .Hug, gap: 9.75, align: .Center }) { mut v => fax.account_ui.others(s, p, mut v) }
+    }
+}
+
+/// A title in a line of 10/7 of its size.
+fn title(mut v: ui.View<fax.app.Msg>, p: fax.theme.Palette, name: str) {
+    v.row("title", ui.Box { w: .Hug, h: .Fixed(31.0), align: .Center }) { mut v =>
+        fax.draw.text(mut v, "text", name, fax.draw.Ink { color: p.text, pt: fax.theme.TEXT_TITLE, face: ui.FACE_SEMIBOLD })
+    }
+}
+
+fn heading(mut v: ui.View<fax.app.Msg>, p: fax.theme.Palette, name: str, body: str) {
+    v.col("heading", ui.Box { w: .Fill, h: .Hug, gap: 3.25 }) { mut v =>
+        title(mut v, p, name)
+        fax.control.paragraph(mut v, "text", body, p.text_tertiary)
+    }
+}
+
+fn step(mut v: ui.View<fax.app.Msg>, p: fax.theme.Palette, number: u64, body: str, room: f32, more: (mut ui.View<fax.app.Msg>) -> ()) {
+    v.row("step $number", ui.Box { w: .Fill, h: .Hug, gap: 9.75 }) { mut v =>
+        let round = v.style(ui.Style { bg: .Some(p.selected), radius: 10.0 })
+        v.row("number", ui.Box { style: round, ..fax.draw.slot(20.0, 20.0) }) { mut v => fax.draw.text(mut v, "text", "$number", fax.draw.Ink { color: p.text_secondary, pt: 12.0 }) }
+        v.col("body", ui.Box { w: .Fill, h: .Hug, gap: 6.5 }) { mut v =>
+            fax.control.paragraph(mut v, "text", body, p.text_secondary, 14.0, ui.FACE_REGULAR, room)
+            more(mut v)
+        }
+    }
+}
+
+fn setup(s: fax.app.State, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    v.col("setup", ui.Box { w: .Fixed(840.0), h: .Hug, gap: 16.25 }) { mut v =>
+        let problem: str = if s.session.problem.is_empty() || s.session.problem == fax.config.NO_CLIENT { "" } else { "${s.session.problem}. " }
+        v.row("top", ui.Box { w: .Fill, h: .Hug, gap: 26.0 }) { mut v =>
+            if s.setup.other {
+                heading(mut v, p, "Add a Google client for this account", "Only this account uses the new client. The other accounts keep theirs.")
+                fax.control.button(mut v, p, "back", fax.control.Button { label: "Back" }, .Setup(.Back))
+                fax.draw.tip(mut v, "Back", "Esc")
+            } else {
+                heading(mut v, p, "Connect Gmail", "${problem}Fax has no server. It connects to Gmail with a free Google client that belongs to you. You do this once.")
+                fax.control.button(mut v, p, "demo", fax.control.Button { label: "Try with demo mail" }, .Accounts(.Demo))
+            }
+        }
+        v.row("ways", ui.Box { w: .Fill, h: .Hug, gap: 26.0 }) { mut v =>
+            agent(s, p, mut v)
+            by_hand(s, p, mut v)
+        }
+        status(s, p, mut v)
+        // With another client, this account goes back to the sign-in.
+        if s.session.config is .None {
+            v.col("accounts", ui.Box { w: .Fill, h: .Hug, gap: 9.75, align: .Center }) { mut v => fax.account_ui.others(s, p, mut v) }
+        }
+    }
+}
+
+fn way(mut v: ui.View<fax.app.Msg>, p: fax.theme.Palette, title: str) { fax.draw.text(mut v, "way", title, fax.draw.Ink { color: p.text, face: ui.FACE_SEMIBOLD }) }
+
+/// The logos of the agents for the window. The images come after the first frame.
+pub fn load_logos(mut s: fax.app.State) {
+    for l in fax.agents.all() {
+        let px = (l.size * 2.0).to_u64()
+        s.accounts.hub.pictures.want(fax.picture.Wanted { key: "agent ${l.name}", file: l.file(), w: px, h: px })
+    }
+}
+
+fn logos(s: fax.app.State, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    v.row("logos", ui.Box { w: .Hug, h: .Hug, gap: 6.5 }) { mut v =>
+        let tile = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0xffffff, 1.0)), radius: fax.theme.RADIUS_8, clip_children: true, shadow_blur: 3.0, shadow_dy: 1.0, shadow_alpha: fax.draw.shade(if p.dark { 0.5 } else { 0.16 }) })
+        for l in fax.agents.all() {
+            v.row(l.name, ui.Box { style: tile, ..fax.draw.slot(40.0, 40.0) }) { mut v =>
+                if s.accounts.hub.pictures.get("agent ${l.name}") is .Some(image) { v.image("logo", ui.Size { w: l.size, h: l.size }, image) }
+            }
+        }
+    }
+}
+
+fn agent(s: fax.app.State, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    let card = v.style(ui.Style { bg: .Some(p.panel), border: .Some(p.border), border_w: 1.0, radius: fax.theme.RADIUS_12 })
+    v.col("agent", ui.Box { w: .Fixed(424.25), h: .Hug, gap: 13.0, pad: ui.Insets.all(17.25), style: card }) { mut v =>
+        logos(s, p, mut v)
+        v.col("what", ui.Box { w: .Fill, h: .Hug, gap: 3.25 }) { mut v =>
+            way(mut v, p, "Let your agent guide you")
+            fax.control.paragraph(mut v, "text", "Paste this prompt into Claude Code, Codex, Antigravity or another agent on this Mac.", p.text_secondary, 14.0, ui.FACE_REGULAR, 389.75)
+        }
+        let inset = v.style(ui.Style { bg: .Some(p.bg), border: .Some(p.border), border_w: 1.0, radius: fax.theme.RADIUS_8, clip_children: true })
+        // The card is as high as the other way with its fields.
+        v.stack("preview", ui.Box { w: .Fill, h: .Fixed(if s.setup.paste { 237.0 } else { 168.0 }), style: inset }) { mut v =>
+            v.scroll("prompt", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 10.75, right: 10.75, top: 10.75, bottom: 26.0 } }) { mut v =>
+                fax.control.paragraph(mut v, "text", PROMPT, p.text_secondary, 11.0, ui.FACE_MONO, 366.0, .Left, 17.0)
+            }
+            v.col("end", ui.Box { w: .Fill, h: .Fill, justify: .End, pad: ui.Insets.all(1.0) }) { mut v =>
+                let fade = v.style(ui.Style { gradient: .Some(ui.Gradient { from: ui.Color { a: 0.0, ..p.bg }, to: p.bg, vertical: true }), radius: 7.0 })
+                v.col("fade", ui.Box { w: .Fill, h: .Fixed(40.0), style: fade }) { mut _v => () }
+            }
+        }
+        v.row("copy", ui.Box { w: .Fill, h: .Hug }) { mut v => fax.control.button(mut v, p, "button", fax.control.Button { label: "Copy agent prompt", w: .Some(389.75) }, .Setup(.CopyPrompt)) }
+    }
+}
+
+fn by_hand(s: fax.app.State, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    v.col("by hand", ui.Box { w: .Fixed(389.75), h: .Hug, gap: 16.25, pad: ui.Insets.xy(0.0, 16.25) }) { mut v =>
+        way(mut v, p, "Do it yourself")
+        v.col("steps", ui.Box { w: .Fill, h: .Hug, gap: 13.0 }) { mut v =>
+            step(mut v, p, 1, "Open Google Cloud with the account that you want to use in Fax. Choose Desktop app, create the client, and click Download JSON.", 360.0, { mut v =>
+                fax.control.link(mut v, p, "new", "Open Google Cloud", NEW_CLIENT)
+            })
+            step(mut v, p, 2, "Give the JSON file to Fax.", 360.0, { mut v => fax.setup_file_ui.choose(p, mut v) })
+        }
+        v.row("guide", ui.Box { w: .Fill, h: .Hug, gap: 3.25 }) { mut v =>
+            fax.draw.text(mut v, "text", "Setting up an organization? Use the", fax.draw.Ink { color: p.text_tertiary })
+            fax.control.link(mut v, p, "link", "setup guide", GUIDE)
+        }
+        if !s.setup.paste {
+            v.row("paste", ui.Box { w: .Hug, h: .Hug }) { mut v =>
+                v.on_click(.Setup(.Paste))
+                v.describe_click_label("Paste the client ID and the secret instead")
+                let ink = v.style(ui.Style { color: .Some(p.text_tertiary), hover_color: .Some(p.text), inherit_hover: true, font: fax.draw.font(fax.draw.Ink { color: p.text_tertiary }) })
+                v.text("text", "Paste the client ID and the secret instead", ink)
+            }
+            return
+        }
+        fax.draw.hline(mut v, p)
+        v.col("fields", ui.Box { w: .Fill, h: .Hug, gap: 9.75 }) { mut v =>
+            fax.control.paragraph(mut v, "text", "Paste the client ID and the client secret.", p.text_secondary)
+            fax.control.field(mut v, p, "id", "Client ID", s.setup.id, { move text => .Setup(.Id(text)) })
+            v.on_key(.Enter, ui.Mods {}, .Setup(.Save))
+            v.row("secret", ui.Box { w: .Fill, h: .Hug, gap: 6.5, align: .Center }) { mut v =>
+                fax.control.secret(mut v, p, "field", "Client secret", s.setup.secret, { move text => .Setup(.Secret(text)) })
+                v.on_key(.Enter, ui.Mods {}, .Setup(.Save))
+                fax.control.button(mut v, p, "save", fax.control.Button { label: "Save" }, .Setup(.Save))
+            }
+            fax.control.paragraph(mut v, "help", "Fax saves the client secret in the macOS keychain and the client ID in ~/Library/Application Support/fax/config.json.", p.text_tertiary, 12.0, ui.FACE_REGULAR, 389.75)
+        }
+    }
+}
+
+fn finish(s: fax.app.State, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    let id = project(s)
+    v.col("finish", ui.Box { w: .Fixed(480.0), h: .Hug, gap: 16.25 }) { mut v =>
+        heading(mut v, p, "Turn on Gmail and sign in", "Fax has your Google client. Two steps are left.")
+        v.col("steps", ui.Box { w: .Fill, h: .Hug, gap: 13.0 }) { mut v =>
+            step(mut v, p, 3, "Open both pages and click Enable on each one.", 450.25, { mut v =>
+                v.row("links", ui.Box { w: .Fill, h: .Hug, gap: 13.0 }) { mut v =>
+                    fax.control.link(mut v, p, "gmail", "Gmail API", api_url(GMAIL_API, id))
+                    fax.control.link(mut v, p, "calendar", "Google Calendar API", api_url(CALENDAR_API, id))
+                }
+            })
+            step(mut v, p, 4, "Sign in with the account that made the client. When Google shows boxes for the permissions, select all of them.", 450.25, { mut v =>
+                fax.control.button(mut v, p, "sign-in", fax.control.Button { label: "Continue with Google", look: .Primary }, .SignIn)
+            })
+        }
+        v.row("other", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+            fax.control.button(mut v, p, "file", fax.control.Button { label: "Use another client file…" }, .SetupFile(.Open))
+            fax.draw.tip(mut v, "Use another client file…", "⌘O")
+        }
+        status(s, p, mut v)
+    }
+}
+
+/// The list while the Gmail API of the client is off.
+pub fn gmail_off(s: fax.app.State, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    v.col("gmail off", ui.Box { w: .Fill, h: .Fill, gap: 9.75, justify: .Center, pad: ui.Insets.xy(19.5, 0.0) }) { mut v =>
+        way(mut v, p, "The Gmail API is off")
+        fax.control.paragraph(mut v, "text", "Click Enable on the page of Google, then come back to Fax. Google can need a few minutes until the change applies.", p.text_secondary)
+        fax.control.link(mut v, p, "on", "Turn on the Gmail API", api_url(GMAIL_API, project(s)))
+        fax.control.button(mut v, p, "retry", fax.control.Button { label: "Try again" }, .Sync)
+    }
+}

@@ -1,0 +1,187 @@
+/// The actions on one thread. Each one changes the data at once and sends its requests in the
+/// background. The notice can undo the last one.
+namespace fax.app
+
+/// An action whose requests run, or the last action, which the notice can undo.
+pub struct Done {
+    pub number: u64
+    pub thread: str
+    pub ops: Vec<fax.gmail.Op>
+    pub undo: Vec<fax.gmail.Op>
+    /// The place in the list and the data of the thread before the action.
+    pub index: u64
+    pub before: fax.mailbox.Stored
+    /// The list from which the action took the thread.
+    pub source: fax.gmail.Source
+    pub running: bool = true
+    /// The user undid the action. The inverse requests go when the action is done.
+    pub undone: bool = false
+    pub leaves_inbox: bool
+    /// The thread was open.
+    pub selected: bool
+    /// The action in the offline queue that has the requests.
+    pub queued: Option<i64> = .None
+}
+
+/// Show the change of these requests at once. Demo mode also keeps it in its mail.
+pub fn State.apply(mut s: State, id: str, ops: Vec<fax.gmail.Op>) {
+    for op in ops { s.mail.changed(id, op) }
+    let .Some(all) = s.fixture.take() else { return }
+    for i in 0..all.len() { if all[i].id == id { for op in ops { all[i].apply(op) } } }
+    s.fixture = .Some(all)
+}
+
+/// The next sync loads the thread again.
+pub fn State.stale(mut s: State, id: str) { s.mail.changed(id, .Labels { add: [], remove: [] }) }
+
+/// Give requests to the background. The result says if Gmail gets them now: demo mode sends
+/// nothing. The requests of a thread that waits in the offline queue go to its end, so that Gmail
+/// gets the changes in their order.
+pub fn State.send(mut s: State, why: fax.jobs.Why, id: str, ops: Vec<fax.gmail.Op>) -> bool needs { std.sys.Clock } {
+    if s.offline.waits(id) { let _ = s.offline.enqueue(id, ops, .None); s.offline.wake = true; return false }
+    if !s.session.on { return false }
+    s.work.push(.Change { why, id: id.clone(), ops: ops.clone() })
+    true
+}
+
+/// The number of a new action.
+pub fn State.next_action(mut s: State) -> u64 { s.last_action += 1; s.last_action }
+
+/// Make the change of `kind` in the data. `.None` when it changes nothing.
+pub fn State.begin(mut s: State, kind: fax.actions.Kind, id: str) -> Option<(Done, str)> needs { World } {
+    let .Some(before) = s.mail.data.get_cloned(id) else { return .None }
+    let name: str = if kind is .Label(label) { fax.views.View.Label(label.clone()).title(s.labels) } else { "" }
+    let .Some(p) = fax.actions.plan(kind, before.thread, name) else { return .None }
+    let selected = s.mail.selected == .Some(id.clone())
+    let done = Done {
+        number: s.next_action(), thread: id.clone(), ops: p.ops.clone(), undo: p.undo, before
+        index: s.mail.listed.find_index({ r => r.id == id }) ?? 0
+        source: s.mail.loaded.clone(), leaves_inbox: p.leaves_inbox, selected
+    }
+    if p.leaves_inbox { s.session.removed.insert(id.clone()) }
+    s.apply(id, p.ops)
+    let leaves = if s.mail.data.get_view(id) is .Some(x) { !fax.mailbox.in_view(x.thread, s.mail.loaded) } else { false }
+    if leaves {
+        // The next thread opens, or the one before it at the end of the list.
+        if selected && !fax.unified.next_later(mut s, id) && !s.step(1) && !s.step(-1) { s.mail.selected = .None }
+        s.mail.take_out(id)
+    }
+    .Some((done, p.text))
+}
+
+pub fn State.act(mut s: State, kind: fax.actions.Kind, id: str) needs { World } {
+    let .Some((done, text)) = s.begin(kind, id) else { return }
+    if s.offline.waits(id) {
+        done.queued = s.offline.enqueue(id, done.ops, .Some(done.before.thread.clone()))
+        done.running = false
+        s.offline.wake = true
+    } else { done.running = s.send(.Action(done.number), id, done.ops) }
+    // A notice replaces the last one, and its action can no longer be undone.
+    s.actions.retain { d => d.running }
+    s.tell(text, .Some(done.number))
+    s.actions.push(done)
+    s.refresh(.None)
+}
+
+/// Put the thread back as it was before the action, and at its place when it left the list. The
+/// user can have opened another view since then.
+pub fn State.revert(mut s: State, done: Done) {
+    if done.leaves_inbox { s.session.removed.remove(done.thread) }
+    let listed = s.mail.listed.any({ r => r.id == done.thread })
+    s.apply(done.thread, done.undo)
+    if listed { s.leave_view(done.thread); return }
+    if done.source != s.mail.loaded { return }
+    let _ = s.mail.store.remove(done.thread)
+    let at = std.num.min(done.index, s.mail.listed.len())
+    let _put: Option<()> = try s.mail.listed.insert(at, fax.gmail.ThreadRef { id: done.thread.clone() })
+    s.mail.data.insert(done.thread.clone(), fax.mailbox.Stored { history_id: "", ..done.before.clone() })
+}
+
+/// Take the thread out of the list when the view does not show it any more.
+fn State.leave_view(mut s: State, id: str) {
+    let .Some(x) = s.mail.data.get_view(id) else { return }
+    if fax.mailbox.in_view(x.thread, s.mail.loaded) { return }
+    s.mail.take_out(id)
+    if s.mail.selected == .Some(id.clone()) { s.mail.selected = .None }
+}
+
+pub fn State.undo(mut s: State) needs { World } {
+    let .Some(notice) = s.notice.clone() else { return }
+    let .Some(number) = notice.undo else { return }
+    if fax.bulk.undo(mut s, number) || fax.sweep.undo(mut s, number) { return }
+    let .Some(at) = s.actions.find_index({ d => d.number == number }) else { return }
+    let done = s.actions[at].clone()
+    // A running action sends its inverse when Gmail has done it, so the two cannot arrive in the
+    // wrong order.
+    if done.running { s.actions[at].undone = true } else {
+        let _ = s.actions.try_remove(at)
+        // An action that waits in the offline queue leaves it, and nothing goes to Gmail.
+        let unqueued = if done.queued is .Some(q) { s.offline.unqueue(q) } else { false }
+        if !unqueued { let _ = s.send(.Undo, done.thread, done.undo) }
+    }
+    s.revert(done)
+    s.sort()
+    s.refresh(.None)
+    if done.selected && s.mail.data.contains(done.thread) { s.open(done.thread) }
+    s.tell("Action undone", .None)
+}
+
+/// Gmail answered the requests of an action, an undo or an edit.
+pub fn State.changed(mut s: State, why: fax.jobs.Why, id: str, ops: Vec<fax.gmail.Op>, error: Option<fax.net.Error>) needs { std.sys.Clock, std.sys.Stdio } {
+    // A sync can have loaded the thread before Gmail made the change, so it loads again.
+    match why {
+        .Edit => {
+            let .Some(e) = error else { s.offline.wake = true; return }
+            if s.offline.queue_failed(e, id, ops, .None) is .None { s.mail.status = e.text() }
+        }
+        .Undo => {
+            s.stale(id)
+            let .Some(e) = error else { return }
+            // Without a connection, the undo waits in the queue.
+            if s.offline.queue_failed(e, id, ops, .None) is .Some(_) { return }
+            // Gmail kept the action.
+            s.apply(id, fax.local_mail.undo_of(ops))
+            s.leave_view(id)
+            s.mail.status = "Not undone: ${e.text()}"
+        }
+        .Action(number) => {
+            let .Some(at) = s.actions.find_index({ d => d.number == number }) else { return }
+            let done = s.actions[at].clone()
+            let current = if s.notice is .Some(n) { n.undo == .Some(number) } else { false }
+            s.actions[at].running = false
+            if error is .None {
+                if done.undone { let _ = s.send(.Undo, id, done.undo) } else { s.stale(id) }
+                if done.undone || !current { let _ = s.actions.try_remove(at) }
+                return
+            }
+            // Without a connection, the change stays and waits in the queue.
+            if error is .Some(e) && !done.undone && s.offline.queue_failed(e, id, ops, .Some(done.before.thread.clone())) is .Some(q) {
+                if current { s.actions[at].queued = .Some(q) } else { let _ = s.actions.try_remove(at) }
+                return
+            }
+            let _ = s.actions.try_remove(at)
+            if !done.undone { s.revert(done) }
+            if current { s.notice = .None }
+            if error is .Some(e) { s.mail.status = e.text() }
+        }
+    }
+}
+
+/// Take each thread out of a new list that a running action took out of the view: Gmail lists it
+/// until the request is done.
+pub fn State.hold_out(s: State, listed: Vec<fax.gmail.ThreadRef>) -> Vec<fax.gmail.ThreadRef> {
+    let waiting: std.Set<str> = []
+    for d in s.actions { if d.running && !d.undone { waiting.insert(d.thread.clone()) } }
+    fax.bulk.waiting(s, mut waiting)
+    let out: Vec<fax.gmail.ThreadRef> = []
+    for r in listed {
+        if fax.sweep.holds_out(s, r.id) { continue }
+        if waiting.contains(r.id) {
+            let known = if s.mail.data.get_view(r.id) is .Some(x) { fax.mailbox.in_view(x.thread, s.mail.loaded) }
+                else if s.mail.store.get_view(r.id) is .Some(x) { fax.mailbox.in_view(x.thread, s.mail.loaded) } else { true }
+            if !known { continue }
+        }
+        out.push(r.clone())
+    }
+    out
+}

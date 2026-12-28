@@ -1,0 +1,592 @@
+namespace fax.mail_store
+
+const ME: str = "me@example.com"
+const OTHER: str = "other@example.com"
+
+bundle Real = { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Threads.Live, std.sys.Stdio.Null }
+
+fn message(id: str, body: str) -> fax.gmail.Message {
+    fax.gmail.Message {
+        id: "$id-1", from_name: "Ann Lee", from_email: "ann@example.com", to: ME, subject: "Subject $id"
+        date: 1_700_000_000_000, body: body.clone(), html: .Some("<p>$body</p><script>alert(1)</script>"), label_ids: ["INBOX"]
+    }
+}
+
+fn mail(id: str, body: str) -> fax.gmail.Thread { fax.gmail.Thread { id: id.clone(), messages: [message(id, body)] } }
+
+fn at_version(t: fax.gmail.Thread, history_id: str) -> Versioned { Versioned { thread: t.clone(), history_id: history_id.clone() } }
+
+fn refs(ids: [(str, str)]) -> Vec<fax.gmail.ThreadRef> {
+    let out: Vec<fax.gmail.ThreadRef> = []
+    for r in ids { out.push(fax.gmail.ThreadRef { id: r.0.clone(), history_id: r.1.clone() }) }
+    out
+}
+
+fn body_of(mut s: MailStore, id: str) -> str needs { std.sys.Fs } {
+    let .Some(stored) = s.get(ME, id) else { return "(none)" }
+    stored.thread.messages[0].body.clone()
+}
+
+/// The number that `sql` gives, or -1.
+fn count(mut s: MailStore, sql: str) -> i64 needs { std.sys.Fs } {
+    let n: Option<i64> = try number(mut s.db, sql)
+    n ?? -1
+}
+
+/// The texts in the column `column` of the rows that `sql` gives.
+fn texts(mut s: MailStore, sql: str, column: u64) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let found = try s.db.query(sql)
+    if found is .Ok(rows) {
+        for row in rows.rows { out.push(text_at(row, column)) }
+    }
+    out
+}
+
+/// Runs `sql` on a connection of its own.
+fn change_file(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    let result = try db.exec(sql)
+    bsqlite.Database.close(move db)
+    if result is .Err(e) { fail e }
+}
+
+fn modes(path: str) -> Vec<u16> needs { std.sys.Fs } {
+    let out: Vec<u16> = []
+    for file in files(path) {
+        if (try std.sys.Fs.stat(file)) is .Ok(s) { out.push(s.mode & 0o777) }
+    }
+    out
+}
+
+fn there(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.exists(path)) is .Ok(true) }
+
+test "keeps a thread as it was stored" {
+    provide { Real } {
+        let s = MailStore.memory()?
+        defer MailStore.close(move s)
+        let a = mail("a", "Hello")
+        let _ = s.put(ME, [at_version(a, "10")])
+        let .Some(stored) = s.get(ME, "a") else { assert false; return }
+        // Mail HTML comes back unchanged. The web view of the mail makes it safe.
+        assert stored.thread == a
+        assert stored.history_id == "10"
+        assert stored.complete
+        // Another account does not see it.
+        assert s.get(OTHER, "a") is .None
+    }
+}
+
+test "writes a thread once for each history id" {
+    provide { Real } {
+        let s = MailStore.memory()?
+        defer MailStore.close(move s)
+        let start = s.db.total_changes()
+        let a = mail("a", "Hello")
+        assert s.put(ME, [at_version(a, "10")]) > 0
+        // The same history id, and an older one, write nothing.
+        assert s.put(ME, [at_version(a, "10")]) == 0
+        assert s.put(ME, [at_version(a, "9")]) == 0
+        assert s.db.total_changes() - start == 1
+        // A label change writes that thread only, and keeps the bodies.
+        let _ = s.put(ME, [at_version(mail("b", "Other"), "10")])
+        let headers = mail("a", "")
+        headers.messages[0].html = .None
+        headers.messages[0].label_ids = ["L1"]
+        s.relabel(ME, headers, "12")
+        assert s.db.total_changes() - start == 3
+        let .Some(stored) = s.get(ME, "a") else { assert false; return }
+        assert stored.history_id == "12"
+        assert stored.thread.messages[0].label_ids == ["L1"]
+        assert stored.thread.messages[0].body == "Hello"
+        // The same change again writes nothing.
+        s.relabel(ME, headers, "12")
+        assert s.db.total_changes() - start == 3
+        // A new message is not a label change: the stored bodies stay as they are.
+        headers.messages.push(message("a", ""))
+        headers.messages[1].id = "a-2"
+        s.relabel(ME, headers, "13")
+        assert s.db.total_changes() - start == 3
+        let .Some(kept) = s.get(ME, "a") else { assert false; return }
+        assert kept.history_id == "12"
+    }
+}
+
+test "keeps no attachment bytes" {
+    provide { Real } {
+        let s = MailStore.memory()?
+        defer MailStore.close(move s)
+        let a = mail("a", "Hello")
+        a.messages[0].attachments = [fax.gmail.Attachment {
+            part_id: "2", name: "logo.png", mime_type: "image/png", size: 3, content_id: .Some("logo"), inline: true, body: .Data([1, 2, 3])
+        }]
+        let _ = s.put(ME, [at_version(a, "10")])
+        let .Some(stored) = s.get(ME, "a") else { assert false; return }
+        assert stored.thread.messages[0].attachments[0].body == .Data([])
+        assert !stored.complete
+    }
+}
+
+test "lists the threads that it does not have" {
+    provide { Real } {
+        let s = MailStore.memory()?
+        defer MailStore.close(move s)
+        let _ = s.put(ME, [at_version(mail("a", "x"), "10"), at_version(mail("b", "x"), "10")])
+        let missing = s.missing(ME, refs([("a", "10"), ("b", "11"), ("c", "10")]))
+        assert missing == refs([("b", "11"), ("c", "10")])
+        s.remove(ME, ["a"])
+        assert s.get(ME, "a") is .None
+    }
+}
+
+test "evicts the threads opened longest ago" {
+    provide { Real } {
+        let s = MailStore.memory()?
+        defer MailStore.close(move s)
+        let body = "x".repeat(1000)
+        for id in ["a", "b", "c", "d"] { let _ = s.put(ME, [at_version(mail(id, body), "1")]) }
+        s.opened(ME, "a", 400)
+        s.opened(ME, "b", 100)
+        s.opened(ME, "c", 300)
+        s.opened(ME, "d", 200)
+        let one = std.json.encode(mail("a", body)).len()
+        // Room for two threads: "b" and "d" go.
+        assert evict(mut s.db, 2 * one + one / 2) == (2, 2 * one)
+        assert s.get(ME, "a") is .Some(_)
+        assert s.get(ME, "b") is .None
+        assert s.get(ME, "c") is .Some(_)
+        assert s.get(ME, "d") is .None
+        // Below the limit, nothing goes.
+        assert evict(mut s.db, LIMIT) == (0, 0)
+    }
+}
+
+test "an eviction of more than one chunk removes no thread too many" {
+    provide { Real } {
+        let s = MailStore.memory()?
+        defer MailStore.close(move s)
+        let threads: Vec<Versioned> = []
+        for i in 100..150 { threads.push(at_version(mail("$i", "x"), "1")) }
+        let _ = s.put(ME, threads)
+        let one = std.json.encode(mail("100", "x")).len()
+        assert evict(mut s.db, 5 * one) == (45, 45 * one)
+        assert evict(mut s.db, 5 * one) == (0, 0)
+    }
+}
+
+test "evicts at the start and then once a day on its own connection" {
+    provide { Real } {
+        let dir = std.r#test.TempDir.with_prefix("fax-evict")?
+        defer dir.close_quiet()
+        let path = dir.join(FILE)?
+        let s = MailStore.at(path)?
+        defer MailStore.close(move s)
+        let .Some(eviction) = s.eviction(1_000) else { assert false; return }
+        assert eviction.path == path
+        // The other connection works while the store stays open.
+        let _ = s.put(ME, [at_version(mail("a", "Hello"), "1")])
+        eviction.run()
+        assert s.get(ME, "a") is .Some(_)
+        assert s.eviction(1_000 + EVICT_EVERY - 1) is .None
+        assert s.eviction(1_000 + EVICT_EVERY) is .Some(_)
+        // A store in memory has no file for another connection.
+        let memory = MailStore.memory()?
+        defer MailStore.close(move memory)
+        assert memory.eviction(1_000) is .None
+    }
+}
+
+/// Holds the write lock for 200 ms. The file `$path.held` says that it has it.
+fn hold_lock(path: str) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, std.sys.IoError } {
+    let db = bsqlite.Database.open_rw(path)?
+    let begun = try db.exec("BEGIN IMMEDIATE")
+    let told = try std.sys.Fs.write("$path.held", [])
+    std.sys.Clock.sleep(std.time.millis(200))
+    let ended = try db.exec("COMMIT")
+    bsqlite.Database.close(move db)
+    let _ = begun?
+    told?
+    let _ = ended?
+}
+
+test "a write of the app waits while another connection writes" {
+    provide { Real } {
+        let dir = std.r#test.TempDir.with_prefix("fax-wait")?
+        defer dir.close_quiet()
+        let path = dir.join(FILE)?
+        let s = MailStore.at(path)?
+        let started = std.sys.Thread.spawn(path.clone(), { move p =>
+            provide { std.sys.SystemFs, std.sys.Clock.Live } {
+                let held: Option<()> = try hold_lock(p)
+                held.is_some()
+            }
+        })
+        let handle = match move started {
+            .Ok(h) => move h
+            .Err(_) => { MailStore.close(move s); assert false; return }
+        }
+        while !there("$path.held") {}
+        let bytes = s.put(ME, [at_version(mail("b", "Hello"), "1")])
+        let held = std.sys.Thread.join(move handle)
+        let kept = body_of(mut s, "b")
+        MailStore.close(move s)
+        assert held
+        assert bytes > 0
+        assert kept == "Hello"
+    }
+}
+
+test "the files have mode 0600 and delete removes them" {
+    provide { Real } {
+        let dir = std.r#test.TempDir.with_prefix("fax-mode")?
+        defer dir.close_quiet()
+        let path = dir.join(FILE)?
+        let s = MailStore.at(path)?
+        let _ = s.put(ME, [at_version(mail("a", "Hello"), "1")])
+        let journal = texts(mut s, "PRAGMA journal_mode", 0)
+        let size = s.size()
+        let seen = modes(path)
+        MailStore.close(move s)
+        assert journal == ["wal"]
+        assert size > 0
+        assert seen == [0o600, 0o600, 0o600]
+        // The data stays after a restart.
+        let again = MailStore.at(path)?
+        let kept = body_of(mut again, "a")
+        MailStore.delete(move again)?
+        assert kept == "Hello"
+        for file in files(path) { assert !there(file) }
+        // The directory stays.
+        assert there(std.path.parent(path) ?? "")
+    }
+}
+
+test "a file with another mode gets mode 0600" {
+    provide { Real } {
+        let dir = std.r#test.TempDir.with_prefix("fax-old-mode")?
+        defer dir.close_quiet()
+        let path = dir.join(FILE)?
+        MailStore.close(MailStore.at(path)?)
+        set_mode(path, 0o644)?
+        MailStore.close(MailStore.at(path)?)
+        assert modes(path) == [0o600]
+    }
+}
+
+test "builds a file of another version again" {
+    provide { Real } {
+        let dir = std.r#test.TempDir.with_prefix("fax-version")?
+        defer dir.close_quiet()
+        let path = dir.join(FILE)?
+        change_file(path, "CREATE TABLE threads (old TEXT); PRAGMA user_version = 99;")?
+        let s = MailStore.at(path)?
+        let on_disk = s.path == .Some(path.clone())
+        let _ = s.put(ME, [at_version(mail("a", "Hello"), "1")])
+        let kept = body_of(mut s, "a")
+        let version = count(mut s, "PRAGMA user_version")
+        MailStore.close(move s)
+        assert on_disk
+        assert kept == "Hello"
+        assert version == VERSION
+        // A broken file is built again too: a short one, and one with the size of a database.
+        for text in ["not a database", "not a database".repeat(1000)] {
+            std.sys.Fs.write(path, std.bytes.of_str(text))?
+            let fresh = MailStore.at(path)?
+            let here = fresh.path == .Some(path.clone())
+            let none = body_of(mut fresh, "a")
+            MailStore.close(move fresh)
+            assert here
+            assert none == "(none)"
+        }
+    }
+}
+
+test "data without a history id never replaces a stored thread" {
+    provide { Real } {
+        let s = MailStore.memory()?
+        defer MailStore.close(move s)
+        let a = mail("a", "Gmail")
+        let _ = s.put(ME, [at_version(a, "10")])
+        a.messages[0].body = "Local"
+        assert s.put(ME, [at_version(a, "")]) == 0
+        assert s.put(ME, [at_version(mail("b", "Local"), "")]) == 0
+        assert body_of(mut s, "a") == "Gmail"
+        assert s.get(ME, "b") is .None
+        s.relabel(ME, a, "")
+        let .Some(stored) = s.get(ME, "a") else { assert false; return }
+        assert stored.history_id == "10"
+    }
+}
+
+test "a file that does not open stays" {
+    provide { Real } {
+        let dir = std.r#test.TempDir.with_prefix("fax-locked")?
+        defer dir.close_quiet()
+        let path = dir.join(FILE)?
+        let first = MailStore.at(path)?
+        let _ = first.put(ME, [at_version(mail("a", "Hello"), "1")])
+        MailStore.close(move first)
+        // A file that the user cannot reach is an I/O error, not a broken database.
+        let folder = std.path.parent(path) ?? ""
+        set_mode(folder, 0o600)?
+        let s = MailStore.at(path)?
+        let on_disk = s.path is .Some(_)
+        MailStore.close(move s)
+        set_mode(folder, 0o700)?
+        assert !on_disk
+        let again = MailStore.at(path)?
+        let kept = body_of(mut again, "a")
+        MailStore.close(move again)
+        assert kept == "Hello"
+    }
+}
+
+test "keeps the list of a view with the headers of its threads" {
+    provide { Real } {
+        let s = MailStore.memory()?
+        defer MailStore.close(move s)
+        assert s.last_account() is .None
+        let start = s.db.total_changes()
+        let a = mail("a", "Body a")
+        s.put_heads(ME, [at_version(a, "10"), at_version(mail("b", "Body b"), "11")])
+        assert s.db.total_changes() - start == 2
+        // The same history id writes nothing, and data without one does not go in.
+        s.put_heads(ME, [at_version(a, "10"), at_version(mail("c", "x"), "")])
+        assert s.db.total_changes() - start == 2
+        let list = List { threads: refs([("b", "11"), ("a", "10")]), history_id: "50" }
+        s.put_list(ME, "INBOX", list)
+        assert s.list(ME, "INBOX") == .Some(list.clone())
+        assert s.last_account() == .Some(ME)
+        // A list that did not change is not written.
+        let before = s.db.total_changes()
+        s.put_list(ME, "INBOX", list)
+        assert s.db.total_changes() == before
+        // The headers keep no bodies.
+        let heads = s.heads(ME, list.threads)
+        assert heads.len() == 2
+        assert heads[0].thread.id == "b" && heads[1].thread.id == "a"
+        assert heads[1].history_id == "10"
+        assert heads[1].thread.messages[0].body.is_empty() && heads[1].thread.messages[0].html is .None
+        assert heads[1].thread.messages[0].subject == "Subject a"
+        // Another account sees nothing.
+        assert s.list(OTHER, "INBOX") is .None
+        assert s.heads(OTHER, list.threads).is_empty()
+        // A new list keeps the headers of its threads only.
+        s.put_list(ME, "INBOX", List { threads: refs([("b", "11")]), history_id: "51" })
+        let left = s.heads(ME, list.threads)
+        assert left.len() == 1 && left[0].thread.id == "b"
+        // A thread that leaves the store leaves the lists data too.
+        s.remove(ME, ["b"])
+        assert s.heads(ME, list.threads).is_empty()
+    }
+}
+
+test "builds a file of version 1 again" {
+    provide { Real } {
+        let dir = std.r#test.TempDir.with_prefix("fax-version-1")?
+        defer dir.close_quiet()
+        let path = dir.join(FILE)?
+        change_file(path, "CREATE TABLE threads (account TEXT, id TEXT, history_id TEXT, stored INTEGER,
+            opened INTEGER, size INTEGER, data BLOB, PRIMARY KEY (account, id));
+            INSERT INTO threads VALUES ('me@example.com', 'a', '1', 0, 0, 2, '{}');
+            PRAGMA user_version = 1;")?
+        let s = MailStore.at(path)?
+        let on_disk = s.path == .Some(path.clone())
+        let old = count(mut s, "SELECT COUNT(*) FROM threads")
+        s.put_list(ME, "INBOX", List { threads: refs([("a", "1")]), history_id: "5" })
+        let list = s.list(ME, "INBOX")
+        MailStore.close(move s)
+        assert on_disk
+        assert old == 0
+        assert list is .Some(_)
+    }
+}
+
+fn queued(action: i64, thread: str, ops: Vec<fax.gmail.Op>) -> Queued {
+    Queued { action, thread: thread.clone(), ops: ops.clone(), at: 1_700_000_000 }
+}
+
+test "the offline queue keeps its order and stays after a restart" {
+    provide { Real } {
+        let dir = std.r#test.TempDir.with_prefix("fax-queue")?
+        defer dir.close_quiet()
+        let path = dir.join(FILE)?
+        let restore = queued(1, "a", [.Untrash, .Labels { add: ["INBOX"], remove: [] }])
+        restore.before = [MessageLabels { id: "a-1", labels: ["IMPORTANT", "TRASH"] }]
+        let star = queued(2, "b", [.Message { id: "b-1", add: ["STARRED"], remove: [] }])
+        let trash = queued(3, "a", [.Trash])
+        let s = MailStore.at(path)?
+        let written = s.enqueue(ME, restore) && s.enqueue(ME, star) && s.enqueue(ME, trash)
+        let other = s.queue(OTHER)
+        MailStore.close(move s)
+        assert written
+        assert other.is_empty()
+        let again = MailStore.at(path)?
+        let first = again.queue(ME)
+        again.dequeue(ME, 2)
+        let second = again.queue(ME)
+        // A row has ids, label ids, the method and the time only.
+        let columns = texts(mut again, "PRAGMA table_info(queue)", 1)
+        let seen = modes(path)
+        MailStore.close(move again)
+        assert first == [restore.clone(), star.clone(), trash.clone()]
+        assert second == [restore.clone(), trash.clone()]
+        assert columns == ["id", "account", "action", "thread", "message", "method", "add_labels", "remove_labels", "queued", "before"]
+        for mode in seen { assert mode == 0o600 }
+    }
+}
+
+test "a file of version 2 gets the queue and keeps its mail" {
+    provide { Real } {
+        let dir = std.r#test.TempDir.with_prefix("fax-version-2")?
+        defer dir.close_quiet()
+        let path = dir.join(FILE)?
+        let first = MailStore.at(path)?
+        let _ = first.put(ME, [at_version(mail("a", "Hello"), "1")])
+        MailStore.close(move first)
+        // The file as version 2 made it: without the queue.
+        change_file(path, "DROP TABLE queue; PRAGMA user_version = 2;")?
+        let s = MailStore.at(path)?
+        let kept = body_of(mut s, "a")
+        let written = s.enqueue(ME, queued(1, "a", [.Trash]))
+        let queue = s.queue(ME)
+        let version = count(mut s, "PRAGMA user_version")
+        MailStore.close(move s)
+        // The mail stays.
+        assert kept == "Hello"
+        assert written && queue.len() == 1
+        assert version == VERSION
+    }
+}
+
+fn unsent(raw: str) -> Unsent {
+    Unsent { thread: .Some("t1"), raw: raw.clone(), at: 1_700_000_000, expect: .Some("m-1") }
+}
+
+test "the outbox keeps the whole message in its order after a restart" {
+    provide { Real } {
+        let dir = std.r#test.TempDir.with_prefix("fax-outbox")?
+        defer dir.close_quiet()
+        let path = dir.join(FILE)?
+        // The message with a file, as Fax writes it.
+        let raw = "To: ann@example.com\r\nSubject: Plan\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nHello\r\n--b\r\nContent-Type: image/png\r\nContent-Transfer-Encoding: base64\r\n\r\nAQID\r\n--b--\r\n"
+        let s = MailStore.at(path)?
+        let first = s.put_unsent(ME, unsent(raw)) ?? 0
+        let second = s.put_unsent(ME, unsent("Subject: Two\r\n\r\nText")) ?? 0
+        let other = s.unsent(OTHER)
+        let changed = s.unsent(ME)[0].clone()
+        changed.draft = .Some("r-1")
+        changed.sending = true
+        changed.refused = .Some("HTTP 400")
+        changed.edited = true
+        s.update_unsent(ME, changed)
+        MailStore.close(move s)
+        assert first > 0 && first < second
+        assert other.is_empty()
+        let again = MailStore.at(path)?
+        let kept = again.unsent(ME)
+        let seen = modes(path)
+        again.remove_unsent(ME, first)
+        let left = again.unsent(ME).len()
+        MailStore.close(move again)
+        assert kept.len() == 2
+        assert kept[0] == changed
+        assert kept[0].raw == raw
+        assert kept[1].raw == "Subject: Two\r\n\r\nText"
+        for mode in seen { assert mode == 0o600 }
+        assert left == 1
+        // A row with an id keeps it, so that a new store has the same order.
+        let fresh = MailStore.memory()?
+        defer MailStore.close(move fresh)
+        let seventh = unsent("x")
+        seventh.id = 7
+        assert fresh.put_unsent(ME, seventh) == .Some(7)
+    }
+}
+
+test "a file of version 3 gets the outbox and keeps its queue" {
+    provide { Real } {
+        let dir = std.r#test.TempDir.with_prefix("fax-version-3")?
+        defer dir.close_quiet()
+        let path = dir.join(FILE)?
+        let first = MailStore.at(path)?
+        let _ = first.put(ME, [at_version(mail("a", "Hello"), "1")])
+        let _ = first.enqueue(ME, queued(1, "a", [.Trash]))
+        MailStore.close(move first)
+        change_file(path, "DROP TABLE outbox; PRAGMA user_version = 3;")?
+        let s = MailStore.at(path)?
+        let kept = body_of(mut s, "a")
+        let queue = s.queue(ME).len()
+        let written = s.put_unsent(ME, unsent("x"))
+        let version = count(mut s, "PRAGMA user_version")
+        MailStore.close(move s)
+        assert kept == "Hello"
+        assert queue == 1
+        assert written is .Some(_)
+        assert version == VERSION
+    }
+}
+
+test "a file of version 4 gets the expected message of the outbox" {
+    provide { Real } {
+        let dir = std.r#test.TempDir.with_prefix("fax-version-4")?
+        defer dir.close_quiet()
+        let path = dir.join(FILE)?
+        let first = MailStore.at(path)?
+        let _ = first.put_unsent(ME, unsent("x"))
+        MailStore.close(move first)
+        change_file(path, "ALTER TABLE outbox DROP COLUMN expect; PRAGMA user_version = 4;")?
+        let s = MailStore.at(path)?
+        let old = s.unsent(ME)
+        let written = s.put_unsent(ME, unsent("y"))
+        let both = s.unsent(ME)
+        let version = count(mut s, "PRAGMA user_version")
+        MailStore.close(move s)
+        // The outbox stays.
+        assert old.len() == 1 && old[0].expect is .None
+        assert written is .Some(_)
+        assert both[1].expect == .Some("m-1")
+        assert version == VERSION
+    }
+}
+
+test "a failed delete is an error" {
+    provide { Real } {
+        let dir = std.r#test.TempDir.with_prefix("fax-undeletable")?
+        defer dir.close_quiet()
+        let path = dir.join(FILE)?
+        let folder = std.path.parent(path) ?? ""
+        let s = MailStore.at(path)?
+        let closed = try set_mode(folder, 0o500)
+        let result = try MailStore.delete(move s)
+        set_mode(folder, 0o700)?
+        assert closed is .Ok(_)
+        assert result is .Err(_)
+        assert there(path)
+    }
+}
+
+test "the settings count and delete the file of an account that is not open" {
+    provide { Real } {
+        let dir = std.r#test.TempDir.with_prefix("fax-account")?
+        defer dir.close_quiet()
+        let home = dir.join("home")?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", home)
+            let a = fax.accounts.FIRST
+            // No file, and none is made.
+            assert queued_in_file(a) == 0 && unsent_in_file(a) == 0 && file_size(a) == 0
+            assert !there(user_path(a))
+            let s = MailStore.open(a)?
+            let _ = s.enqueue(ME, queued(1, "a", [.Untrash, .Labels { add: ["INBOX"], remove: [] }]))
+            let _ = s.put_unsent(ME, unsent("x"))
+            MailStore.close(move s)
+            // Two requests of one action are one change.
+            assert queued_in_file(a) == 1 && unsent_in_file(a) == 1
+            assert file_size(a) > 0
+            delete_file(a)?
+            assert file_size(a) == 0
+            delete_file(a)?
+        }
+    }
+}

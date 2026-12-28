@@ -1,0 +1,118 @@
+/// Templates: texts that the user saves and inserts into a message. The Gmail API has no method
+/// for templates, so they are on this Mac only, in `templates.json` next to the configuration.
+/// They are not mail of the account, so a sign-out keeps them.
+///
+/// The body is Markdown, as the editor reads it. It goes into the editor through the clean step
+/// of a paste, so a template runs no script.
+namespace fax.templates
+
+/// The longest name, in characters.
+const MAX_NAME: u64 = 100
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Template {
+    pub name: str
+    /// The subject for a new message. It is empty when the template has none. Then the file has
+    /// no "subject" key.
+    @std.Json(omit_empty: true)
+    pub subject: str = ""
+    /// Markdown.
+    pub body: str
+}
+
+/// Why a change is refused or not on disk.
+@derive(Eq, Show)
+pub struct Problem { pub text: str }
+
+/// The templates, in the order of their names. Without a path, as in demo mode and in tests,
+/// nothing goes to disk.
+pub struct Templates {
+    items: Vec<Template> = []
+    path: Option<str> = .None
+    /// The file did not parse. Fax does not write over it.
+    broken: bool = false
+}
+
+/// The templates in the file at `path`.
+pub fn load(path: str) -> Templates needs { std.sys.Fs, std.sys.Stdio } {
+    let store = Templates { path: .Some(path.clone()) }
+    match try std.sys.Fs.read(path) {
+        .Ok(bytes) => match try std.json.decode_bytes<Vec<Template>>(bytes) {
+            .Ok(items) => store.items = items.clone(),
+            .Err(_) => {
+                std.sys.Stdio.eprintln("fax: templates.json does not parse. Fax does not change it.")
+                store.broken = true
+            }
+        },
+        .Err(e) => if !(e.kind is .NotFound) { store.broken = true },
+    }
+    store.sort()
+    store
+}
+
+/// A store in memory with these templates, for demo mode.
+pub fn with(items: Vec<Template>) -> Templates {
+    let store = Templates { items: items.clone() }
+    store.sort()
+    store
+}
+
+pub fn Templates.get(t: Templates, index: u64) -> Option<Template> {
+    if index < t.items.len() { .Some(t.items[index].clone()) } else { .None }
+}
+
+/// The indexes of the templates whose name contains `filter`, in any case.
+pub fn Templates.matching(t: Templates, filter: str) -> Vec<u64> {
+    let wanted = fax.text.lower_all(filter.trim())
+    let out: Vec<u64> = []
+    for i in 0..t.items.len() {
+        if fax.text.find(fax.text.lower_all(t.items[i].name), wanted, 0) is .Some(_) { out.push(i) }
+    }
+    out
+}
+
+/// Adds a template. It gives the reason when it cannot.
+pub fn Templates.add(mut t: Templates, name: str, subject: str, body: str) needs { std.sys.Fs } fails { Problem } {
+    let checked = t.check_name(name, .None)?
+    if body.trim().is_empty() { fail Problem { text: "The message has no text to save" } }
+    t.items.push(Template { name: checked, subject: subject.trim().clone(), body: body.clone() })
+    t.changed()?
+}
+
+pub fn Templates.rename(mut t: Templates, index: u64, name: str) needs { std.sys.Fs } fails { Problem } {
+    let checked = t.check_name(name, .Some(index))?
+    if index >= t.items.len() { return }
+    t.items[index].name = checked
+    t.changed()?
+}
+
+pub fn Templates.remove(mut t: Templates, index: u64) needs { std.sys.Fs } fails { Problem } {
+    let gone: Option<Template> = try t.items.remove(index)
+    if gone is .None { return }
+    t.changed()?
+}
+
+/// The trimmed name, when no other template has it.
+fn Templates.check_name(t: Templates, name: str, except: Option<u64>) -> str fails { Problem } {
+    let trimmed: str = name.trim().clone()
+    if trimmed.is_empty() { fail Problem { text: "Type a name" } }
+    if fax.text.char_count(trimmed) > MAX_NAME { fail Problem { text: "The name is longer than $MAX_NAME characters" } }
+    let asked = fax.text.lower(trimmed)
+    for i in 0..t.items.len() {
+        if except != .Some(i) && fax.text.lower(t.items[i].name) == asked { fail Problem { text: "A template has this name" } }
+    }
+    trimmed
+}
+
+fn Templates.sort(mut t: Templates) {
+    t.items.sort_by { a, b => fax.text.lower_all(a.name).cmp(fax.text.lower_all(b.name)) }
+}
+
+fn Templates.changed(mut t: Templates) needs { std.sys.Fs } fails { Problem } {
+    t.sort()
+    let .Some(path) = t.path else { return }
+    if t.broken { fail Problem { text: "templates.json is not readable, so Fax keeps the change in memory only" } }
+    let written = try fax.os.write_private(path, std.bytes.of_str(std.json.encode_pretty(t.items)))
+    if written is .Err(e) { fail Problem { text: "The templates were not saved: ${e.kind.message()}" } }
+}

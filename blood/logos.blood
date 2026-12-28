@@ -1,0 +1,126 @@
+/// The logo of a sender: the site icon of the domain, from the icon service of Google
+/// (`www.google.com/s2/favicons`). Fax asks Google and no other host, because Google has the mail
+/// already. A request has only the domain, without a token or an address. The image is hostile
+/// input, as the photo of the account is.
+///
+/// The files are in the cache folder of the account, one for each domain. An empty file is a
+/// domain without a logo. Sign-out deletes them.
+namespace fax.logos
+
+const SERVICE: str = "https://www.google.com/s2/favicons"
+/// A smaller icon is not sharp in the list.
+const MIN_SIDE: u32 = 32
+/// After this time, Fax asks again: 30 days, in seconds.
+const FRESH: i64 = 30 * 24 * 60 * 60
+/// The largest image, in bytes, and its largest side, in pixels.
+const MAX_BYTES: u64 = 256 * 1024
+const MAX_SIDE: u32 = 1024
+
+/// Mailbox providers. Their domain tells nothing about the sender.
+const PROVIDERS: [str; 24] = ["aol.com", "fastmail.com", "gmail.com", "gmx.at", "gmx.ch", "gmx.de", "gmx.net",
+    "googlemail.com", "hey.com", "hotmail.com", "icloud.com", "live.com", "mac.com", "mail.com", "me.com", "msn.com",
+    "outlook.com", "pm.me", "proton.me", "protonmail.com", "web.de", "yahoo.com", "yandex.ru", "ymail.com"]
+/// The second level of a suffix such as `co.uk`.
+const SECOND_LEVELS: [str; 9] = ["ac", "co", "com", "edu", "gov", "gv", "net", "or", "org"]
+
+/// The domain that has the logo of the address: `mail.example.com` gives `example.com`. `.None`
+/// for a mailbox provider and for a domain that is not a plain host name.
+pub fn domain(email: str) -> Option<str> {
+    let at = fax.text.rfind(email, "@")?
+    let host = fax.text.lower(fax.text.trim_end_set(email[at + 1..email.len()].clone(), ">"))
+    let labels: Vec<str> = []
+    for label in host.split(".") {
+        if label.is_empty() { return .None }
+        for i in 0..label.len() { if !fax.text.is_alnum(label.byte(i)) && label.byte(i) != '-' { return .None } }
+        labels.push(label.clone())
+    }
+    let n = labels.len()
+    if n < 2 { return .None }
+    let keep: u64 = if labels[n - 1].len() == 2 && fax.text.one_of(labels[n - 2], SECOND_LEVELS) { 3 } else { 2 }
+    if n < keep { return .None }
+    let kept: Vec<str> = []
+    for i in n - keep..n { kept.push(labels[i].clone()) }
+    let out = std.text.join(kept, ".")
+    if fax.text.one_of(out, PROVIDERS) { .None } else { .Some(out) }
+}
+
+/// Whether Fax shows the bytes as a logo.
+pub fn is_logo(bytes: [u8]) -> bool {
+    if !is_image(bytes) { return false }
+    match size(bytes) { .Some((width, height)) => width >= MIN_SIDE && height >= MIN_SIDE, .None => false }
+}
+
+/// Whether the bytes are a PNG or a JPEG that is in the limits.
+fn is_image(bytes: [u8]) -> bool {
+    if bytes.len > MAX_BYTES { return false }
+    match size(bytes) {
+        .Some((width, height)) => width >= 1 && width <= MAX_SIDE && height >= 1 && height <= MAX_SIDE,
+        .None => false,
+    }
+}
+
+fn u16_at(bytes: [u8], at: u64) -> Option<u32> {
+    if at + 2 > bytes.len { .None } else { .Some((bytes[at].to_u32() << 8) | bytes[at + 1].to_u32()) }
+}
+
+const PNG: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+
+/// The width and the height from the header of a PNG or a JPEG.
+fn size(bytes: [u8]) -> Option<(u32, u32)> {
+    if bytes.starts_with(PNG) {
+        if bytes.len < 24 || !bytes[12..16].starts_with("IHDR") { return .None }
+        return .Some(((u16_at(bytes, 16)? << 16) | u16_at(bytes, 18)?, (u16_at(bytes, 20)? << 16) | u16_at(bytes, 22)?))
+    }
+    if u16_at(bytes, 0)? != 0xFFD8 { return .None }
+    // The segments of a JPEG, up to the first start of frame.
+    let at: u64 = 2
+    loop {
+        while u16_at(bytes, at)? == 0xFFFF { at += 1 }
+        let head = u16_at(bytes, at)?
+        if head >> 8 != 0xFF { return .None }
+        let marker = head & 0xFF
+        if marker >= 0xC0 && marker <= 0xCF && marker != 0xC4 && marker != 0xC8 && marker != 0xCC {
+            return .Some((u16_at(bytes, at + 7)?, u16_at(bytes, at + 5)?))
+        }
+        let length = u16_at(bytes, at + 2)?
+        if length < 2 { return .None }
+        at += 2 + length.to_u64()
+    }
+}
+
+fn folder(account: fax.accounts.Account) -> str needs { std.sys.Env } { std.path.join(account.cache_dir(), "logos") }
+
+/// The saved bytes for the domain, if they are not old. They are empty without a logo.
+pub fn saved(account: fax.accounts.Account, name: str) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let path = std.path.join(folder(account), name)
+    let stat: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    let age = std.sys.Clock.wall().ns.saturating_sub((stat?).modified.ns)
+    if age / 1_000_000_000 >= FRESH { return .None }
+    let bytes: Option<Vec<u8>> = try std.sys.Fs.read(path)
+    bytes
+}
+
+pub fn save(account: fax.accounts.Account, name: str, bytes: [u8]) needs { std.sys.Fs, std.sys.Env } {
+    let dir = folder(account)
+    // The names of the files are the domains that write to the user.
+    try { let _ = std.sys.Fs.make_dir_all(std.path.parent(dir) ?? "/")? } catch { _ => {} }
+    try { let _ = std.sys.Fs.create_dir_mode(dir, 0o700)? } catch { _ => {} }
+    try { let _ = std.sys.Fs.write(std.path.join(dir, name), bytes.to_vec())? } catch { _ => {} }
+}
+
+pub fn delete(account: fax.accounts.Account) needs { std.sys.Fs, std.sys.Env } {
+    try { let _ = std.sys.Fs.remove_tree(folder(account))? } catch { _ => {} }
+}
+
+/// Asks for the logo of the domain. The bytes are empty when it has none.
+pub fn fetch(name: str) -> Vec<u8> needs { fax.os.Http } fails { fax.net.Error } {
+    let url = "$SERVICE?domain=${fax.net.encode(name)}&sz=64"
+    match try fax.os.Http.send(fax.os.Request { url }) {
+        .Ok(reply) => {
+            if reply.status == 404 { return [] }
+            if reply.status < 200 || reply.status > 299 { fail .Other("HTTP ${reply.status}") }
+            if is_image(reply.body) { reply.body.clone() } else { [] }
+        }
+        .Err(e) => fail .NotReached(e.cause.clone()),
+    }
+}

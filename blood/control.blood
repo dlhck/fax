@@ -1,0 +1,264 @@
+/// The controls that the dialogs and the pages share: buttons, fields, choices and the frame of a
+/// dialog. Do not style a button or a field by hand.
+namespace fax.control
+
+@derive(Copy, Eq)
+pub enum Look {
+    /// The default action of a dialog.
+    Primary,
+    /// It deletes something.
+    Destructive,
+    /// An action with an edge.
+    Outline,
+    /// An action without a fill, such as Cancel.
+    Ghost,
+}
+
+/// A button. `small` is for a row, a notice or a toolbar.
+pub struct Button {
+    pub label: str
+    pub look: Look = .Outline
+    pub small: bool = false
+    pub icon: str = ""
+    /// An icon after the label.
+    pub tail: str = ""
+    /// The color of the text, when it is not that of the look.
+    pub color: Option<ui.Color> = .None
+    /// A fixed width. Without it, the button is as wide as its label.
+    pub w: Option<f32> = .None
+    pub h: f32 = 32.0
+    pub pt: f32 = 14.0
+    /// Half of its colors, for a button that does nothing now.
+    pub dim: bool = false
+}
+
+fn half(b: Button, c: ui.Color) -> ui.Color { if b.dim { ui.Color { a: c.a * 0.5, ..c } } else { c } }
+
+pub fn button(mut v: ui.View<fax.app.Msg>, p: fax.theme.Palette, key: str, b: Button, msg: fax.app.Msg) {
+    let (fill, hover, down, edge, ink): (Option<ui.Color>, ui.Color, ui.Color, ui.Color, ui.Color) = match b.look {
+        .Primary => (.Some(p.primary), p.primary_hover, p.primary_active, p.primary, p.primary_text)
+        .Destructive => (.Some(p.destructive), p.destructive_hover, p.destructive_active, p.destructive, p.destructive_foreground)
+        .Outline => (.Some(p.field), p.selected, p.accent, p.field_border, p.text)
+        .Ghost => (.None, p.selected, p.accent, ui.Color.clear(), p.text_secondary)
+    }
+    let color = half(b, b.color ?? ink)
+    let style = v.style(ui.Style {
+        bg: if fill is .Some(c) { .Some(half(b, c)) } else { .None }, hover_bg: .Some(half(b, if b.dim { fill ?? hover } else { hover })), pressed_bg: .Some(half(b, if b.dim { fill ?? down } else { down })), border: .Some(half(b, edge)), border_w: 1.0, radius: fax.theme.RADIUS_8
+    })
+    let w: ui.Sizing = if b.w is .Some(pt) { .Fixed(pt) } else { .Hug }
+    let h: f32 = if b.small { 28.0 } else { b.h }
+    let pad = ui.Insets.xy(if b.small { 10.0 } else { 12.0 }, 0.0)
+    v.row(key, ui.Box { w, h: .Fixed(h), gap: 6.0, align: .Center, justify: .Center, style, pad }) { mut v =>
+        v.on_click(msg.clone())
+        v.describe_click_label(b.label)
+        if !b.icon.is_empty() { fax.draw.icon(mut v, "icon", b.icon, fax.draw.ICON, p.text_tertiary) }
+        fax.draw.text(mut v, "label", b.label, fax.draw.Ink { color, pt: b.pt, face: ui.FACE_MEDIUM })
+        if !b.tail.is_empty() { fax.draw.icon(mut v, "tail", b.tail, fax.draw.ICON, p.text_tertiary) }
+    }
+}
+
+fn field_style(mut v: ui.View<fax.app.Msg>, p: fax.theme.Palette, color: ui.Color, face: u8) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(p.field), border: .Some(p.field_border), pressed_border: .Some(p.brand), border_w: 1.0, radius: fax.theme.RADIUS_8
+        color: .Some(color), caret_ink: .Some(p.text), font: ui.Font.sized(14.0, face), pad: ui.Insets.xy(10.0, 0.0)
+    })
+}
+
+/// The style of a field without a frame on the surface `on`.
+pub fn bare_style(mut v: ui.View<fax.app.Msg>, p: fax.theme.Palette, on: ui.Color, color: ui.Color, font: ui.Font) -> ui.StyleId {
+    let bg: Option<ui.Color> = .Some(on)
+    v.style(ui.Style { bg, hover_bg: bg, pressed_bg: bg, border: .Some(ui.Color.clear()), color: .Some(color), caret_ink: .Some(p.text), font, pad: ui.Insets.all(0.0) })
+}
+
+/// A text field. Escape closes the dialog, as without a field. `label` is also its placeholder. Put `v.on_key(.Enter, …)` directly after it.
+pub fn field(mut v: ui.View<fax.app.Msg>, p: fax.theme.Palette, key: str, label: str, value: str, send: (move str) -> fax.app.Msg) {
+    let style = field_style(mut v, p, p.text, ui.FACE_REGULAR)
+    v.field(key, label, value, ui.FieldSpec { w: .Fill, h: .Fixed(32.0), style }, { move text => send(move text) })
+    v.on_key(.Escape, ui.Mods {}, .Escape)
+}
+
+/// A field without a box, for a row that has the look of a field.
+pub fn bare_field(mut v: ui.View<fax.app.Msg>, p: fax.theme.Palette, key: str, label: str, value: str, send: (move str) -> fax.app.Msg, pt: f32 = 14.0) {
+    let style = v.style(ui.Style { bg: .Some(ui.Color.clear()), color: .Some(p.text), caret_ink: .Some(p.text), font: ui.Font.sized(pt, ui.FACE_REGULAR), pad: ui.Insets.all(0.0) })
+    v.field(key, label, value, ui.FieldSpec { w: .Fill, h: .Fixed(24.0), style }, { move text => send(move text) })
+}
+
+/// A field for a secret. Its text has no color, and dots are over it. Blood has no masked field.
+pub fn secret(mut v: ui.View<fax.app.Msg>, p: fax.theme.Palette, key: str, label: str, value: str, send: (move str) -> fax.app.Msg) {
+    v.stack(key, ui.Box { w: .Fill, h: .Fixed(32.0) }) { mut v =>
+        let style = field_style(mut v, p, if value.is_empty() { p.text_tertiary } else { ui.Color.clear() }, ui.FACE_MONO)
+        v.field("field", label, value, ui.FieldSpec { w: .Fill, h: .Fixed(32.0), style }, { move text => send(move text) })
+        v.on_key(.Escape, ui.Mods {}, .Escape)
+        if value.is_empty() { return }
+        let dots: str = ""
+        for _ in value.chars() { dots.push("•") }
+        let ink = v.style(ui.Style { color: .Some(p.text), font: ui.Font.sized(14.0, ui.FACE_MONO) })
+        v.row("dots", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v => v.text("text", dots, ink) }
+    }
+}
+
+/// The track of a choice of one of a few values. Its children are `segment`s. `small` is for both.
+pub fn segments(mut v: ui.View<fax.app.Msg>, p: fax.theme.Palette, key: str, body: (mut ui.View<fax.app.Msg>) -> (), small: bool = false) {
+    let style = v.style(ui.Style { bg: .Some(p.selected), radius: fax.theme.RADIUS_8 })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(if small { 28.0 } else { 32.0 }), pad: ui.Insets.all(3.0), style }) { mut v => body(mut v) }
+}
+
+/// One value of `segments`. `icon` draws before the label. `pad` is the room at each side.
+pub fn segment(mut v: ui.View<fax.app.Msg>, p: fax.theme.Palette, label: str, on: bool, msg: fax.app.Msg, icon: (mut ui.View<fax.app.Msg>) -> (), pt: f32 = 14.0, pad: f32 = 10.0) {
+    // The value is over the track, so its translucent colors mix with the track.
+    let own = fax.draw.over(fax.theme.palette(p.scheme(), p.dark), p.selected)
+    let fill: Option<ui.Color> = if !on { .None } else if p.dark { .Some(own.accent) } else { .Some(p.field) }
+    let edge = if !on { ui.Color.clear() } else if p.dark { own.field_border } else { p.border }
+    let style = v.style(ui.Style { bg: fill, border: .Some(edge), border_w: 1.0, radius: fax.theme.RADIUS_6 })
+    v.row(label, ui.Box { w: .Hug, h: .Fill, gap: 6.0, align: .Center, pad: ui.Insets.xy(pad, 0.0), style }) { mut v =>
+        v.on_click(msg.clone())
+        v.describe_click_label(label)
+        icon(mut v)
+        let ink = v.style(ui.Style { color: .Some(if on { p.text } else { p.text_secondary }), hover_color: .Some(p.text), inherit_hover: true, font: ui.Font.sized(pt, ui.FACE_MEDIUM) })
+        v.text("label", label, ink)
+    }
+}
+
+/// The box of a checkbox. The row around it takes the click.
+pub fn check_box(mut v: ui.View<fax.app.Msg>, p: fax.theme.Palette, on: bool) {
+    let style = v.style(ui.Style { bg: .Some(if on { p.primary } else { p.field }), border: .Some(if on { p.primary } else { p.control_border }), border_w: 1.0, radius: 4.0 })
+    v.row("check", ui.Box { style, ..fax.draw.slot(16.0, 16.0) }) { mut v =>
+        if on { fax.draw.icon(mut v, "icon", "check", 12.0, p.primary_text) }
+    }
+}
+
+/// The place and the look of a dialog.
+@derive(Copy)
+pub struct Frame {
+    pub w: f32 = 440.0
+    /// The distance from the top of the window.
+    pub top: f32 = 120.0
+    pub radius: f32 = 12.0
+    /// The light scrim is for a picker.
+    pub subtle: bool = false
+    /// A native view shows in the dialog. An overlay of Blood is above each native view, and takes
+    /// its keys, so the dialog is then in the usual layer.
+    pub native: bool = false
+}
+
+/// A dialog over the window. A click beside it sends `close`. The path of its content is
+/// `root`, `key`, `box`.
+pub fn dialog(mut v: ui.View<fax.app.Msg>, p: fax.theme.Palette, key: str, name: str, f: Frame, close: fax.app.Msg, body: (mut ui.View<fax.app.Msg>, fax.theme.Palette) -> ()) {
+    let scrim = v.style(ui.Style { bg: .Some(fax.draw.dim(if f.subtle { p.scrim_subtle } else { p.scrim })), overlay: !f.native })
+    v.col(key, ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets { top: f.top }, style: scrim }) { mut v =>
+        // The scrim blocks the keys of all that is outside of it.
+        v.key(.Escape, ui.Mods {}, .Escape)
+        v.on_click(close.clone())
+        v.describe_click_label("Close")
+        let style = v.style(ui.Style {
+            bg: .Some(p.menu), border: .Some(fax.draw.over(p, p.menu).border_strong), border_w: 1.0, radius: f.radius, clip_children: true
+            shadow_blur: 40.0, shadow_dy: 16.0, shadow_alpha: fax.draw.shade(if p.dark { 0.6 } else { 0.18 })
+        })
+        v.col("box", ui.Box { w: .Fixed(f.w), h: .Hug, style }) { mut v =>
+            // A click in the dialog must not reach the scrim.
+            v.on_click(.Nothing)
+            v.describe_click_label(name)
+            body(mut v, fax.draw.over(p, p.menu))
+        }
+    }
+}
+
+/// The last row of a dialog: a line, and the buttons at the right.
+pub fn footer(mut v: ui.View<fax.app.Msg>, p: fax.theme.Palette, body: (mut ui.View<fax.app.Msg>) -> ()) {
+    fax.draw.hline(mut v, p)
+    v.row("footer", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .End, pad: ui.Insets.xy(12.0, 10.0) }) { mut v => body(mut v) }
+}
+
+/// A text that wraps. A line is 10/7 of the size high. The Mac draws the lines of one text at their
+/// natural distance, so a text with a known `room` is one text for each line.
+pub fn paragraph(mut v: ui.View<fax.app.Msg>, key: str, s: str, color: ui.Color, pt: f32 = 14.0, face: u8 = ui.FACE_REGULAR, room: f32 = 0.0, align: ui.TextAlign = .Left, line: f32 = 0.0) {
+    let high = if line > 0.0 { line } else { pt * 10.0 / 7.0 }
+    if room > 0.0 {
+        let ink = fax.draw.Ink { color, pt, face }
+        let lines = fax.text_area.wrap(s, room, { t => v.measure_text(t, fax.draw.font(ink)) })
+        v.col(key, ui.Box { w: .Fill, h: .Hug }) { mut v =>
+            for l in lines {
+                v.row("line ${l.0}", ui.Box { w: .Fill, h: .Fixed(high), align: .Center }) { mut v => fax.draw.text(mut v, "text", s[l.0..l.1].trim().clone(), ink) }
+            }
+        }
+        return
+    }
+    let font = ui.Font.sized(pt, face)
+    font.line_height = high
+    font.trim_line_height = false
+    font.align = align
+    let style = v.style(ui.Style { color: .Some(color), font })
+    v.row(key, ui.Box { w: .Fill, h: .Hug }) { mut v => v.text_box("text", s, .Fill, .Hug, style) }
+}
+
+/// A text that opens a page in the browser.
+pub fn link(mut v: ui.View<fax.app.Msg>, p: fax.theme.Palette, key: str, label: str, url: str, pt: f32 = 14.0) {
+    v.row(key, ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+        v.on_click(.OpenUrl(url.clone()))
+        v.describe_click_label(label)
+        fax.draw.text(mut v, "label", label, fax.draw.Ink { color: p.brand_text, pt })
+        fax.draw.icon(mut v, "icon", "external-link", 12.0, p.brand_text)
+    }
+}
+
+/// The rows of things with these widths in `room`, as ranges of their indexes. Blood does not wrap
+/// a row.
+pub fn wrapped(widths: Vec<f32>, gap: f32, room: f32) -> Vec<(u64, u64)> {
+    let rows: Vec<(u64, u64)> = []
+    let start: u64 = 0
+    let used: f32 = 0.0
+    for i in 0..widths.len() {
+        if i > start && used + gap + widths[i] > room { rows.push((start, i)); start = i; used = 0.0 }
+        used += widths[i] + (if i > start { gap } else { 0.0 })
+    }
+    if start < widths.len() { rows.push((start, widths.len())) }
+    rows
+}
+
+/// A value that is on or off, or one of a set.
+pub struct Chip {
+    pub key: str
+    pub label: str
+    pub on: bool = false
+    pub dot: Option<ui.Color> = .None
+    /// An icon after the label.
+    pub icon: str = ""
+    pub msg: fax.app.Msg
+}
+
+/// The chips in rows. `room` is the width of the space for them.
+pub fn chips(mut v: ui.View<fax.app.Msg>, p: fax.theme.Palette, key: str, all: Vec<Chip>, room: f32) {
+    let ink = fax.draw.Ink { color: p.text, face: ui.FACE_MEDIUM }
+    let widths = all.map({ c => v.measure_text(c.label, fax.draw.font(ink)) + 22.0 + (if c.dot is .Some(_) { 12.5 } else { 0.0 }) + (if c.icon.is_empty() { 0.0 } else { 19.0 }) })
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 6.5 }) { mut v =>
+        for (from, to) in wrapped(widths, 6.5, room) {
+            v.row("row $from", ui.Box { w: .Fill, h: .Fixed(28.0), gap: 6.5 }) { mut v =>
+                for i in from..to {
+                    let c: view Chip = all[i]
+                    let style = v.style(ui.Style {
+                        bg: .Some(if c.on { ui.Color.over_srgb(p.menu, p.brand, 0.1) } else { p.field })
+                        hover_bg: .Some(if c.on { ui.Color.over_srgb(p.menu, p.brand, 0.1) } else { p.selected }), pressed_bg: .Some(p.accent)
+                        border: .Some(if c.on { ui.Color.over_srgb(p.menu, p.brand, 0.45) } else { p.field_border }), border_w: 1.0, radius: fax.theme.RADIUS_8
+                    })
+                    v.row(c.key, ui.Box { w: .Fixed(widths[i]), h: .Fixed(28.0), gap: 6.0, align: .Center, justify: .Center, style }) { mut v =>
+                        v.on_click(c.msg.clone())
+                        v.describe_click_label(c.label)
+                        if c.dot is .Some(color) { fax.draw.dot(mut v, "dot", color) }
+                        fax.draw.text(mut v, "label", c.label, ink)
+                        if !c.icon.is_empty() { fax.draw.icon(mut v, "icon", c.icon, fax.draw.ICON, p.text_tertiary) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The first row of a list in a dialog, with a line below it.
+pub fn head(mut v: ui.View<fax.app.Msg>, p: fax.theme.Palette, icon: str, title: str, note: str) {
+    v.row("head", ui.Box { w: .Fill, h: .Fixed(43.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+        fax.draw.icon(mut v, "icon", icon, fax.draw.ICON, p.text_tertiary)
+        v.row("title", ui.Box { w: .Fill, h: .Hug }) { mut v => fax.draw.text(mut v, "text", title, fax.draw.Ink { color: p.text }) }
+        fax.draw.text(mut v, "note", note, fax.draw.Ink { color: p.text_tertiary, pt: 12.0 })
+    }
+    fax.draw.hline(mut v, p)
+}

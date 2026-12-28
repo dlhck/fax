@@ -1,0 +1,245 @@
+/// The invented mailbox of demo mode and of the screenshots, as in `src/demo.rs`. All names and
+/// texts are invented and use `example.com`. Never put real mail here. The times are relative to
+/// today, so the list shows the same text all day.
+namespace fax.demo
+
+pub const ME: str = "alex.morgan@example.com"
+/// The display name of the account `ME`.
+pub const NAME: str = "Alex Morgan"
+
+const MAYA: str = "Maya Okafor <maya.okafor@example.com>"
+const THEO: str = "Theo Brandt <theo.brandt@example.com>"
+const LENA: str = "Lena Fischer <lena.fischer@example.com>"
+const ALEX: str = "Alex Morgan <alex.morgan@example.com>"
+
+pub struct Fixture {
+    /// The newest thread is first, as Gmail lists them.
+    pub threads: Vec<fax.gmail.Thread>
+    pub triage: std.Map<str, fax.jev.Triage>
+    /// The labels of the user.
+    pub labels: Vec<fax.gmail.Label>
+}
+
+/// `from` is a name and an address, as in a mail header. `when` is the days before today, the hour and the minute.
+fn mail(from: str, subject: str, when: (i64, i64, i64), body: str, now: i64) -> fax.gmail.Message needs { std.sys.Clock } {
+    let (name, email): (str, str) = match fax.text.find(from, " <", 0) {
+        .Some(i) => (from[0..i].clone(), from[i + 2..from.len() - 1].clone())
+        .None => ("", from.clone())
+    }
+    let line = match fax.text.find(body, "\n", 0) { .Some(i) => body[0..i].clone(), .None => body.clone() }
+    fax.gmail.Message {
+        from_name: name, from_email: email, to: ME.clone(), subject: subject.clone()
+        date: fax.dates.before(when.0, when.1, when.2, now), snippet: line, body: body.clone()
+    }
+}
+
+/// `labels` has spaces between the ids. The mails are oldest first.
+fn thread(id: str, labels: str, move mails: Vec<fax.gmail.Message>) -> fax.gmail.Thread {
+    let ids: Vec<str> = []
+    for l in labels.split(" ") { if !l.is_empty() { ids.push(l.clone()) } }
+    let references: str = ""
+    for i in 0..mails.len() {
+        mails[i].id = "$id-$i"
+        mails[i].rfc_id = "<$id-$i@example.com>"
+        mails[i].references = references.clone()
+        mails[i].label_ids = ids.clone()
+        for a in mails[i].attachments { if a.content_id is .None { mails[i].has_attachment = true } }
+        if !references.is_empty() { references.push(" ") }
+        references.push("<$id-$i@example.com>")
+    }
+    fax.gmail.Thread { id: id.clone(), messages: mails }
+}
+
+/// A file that Gmail gives as an attachment id. Demo mode has no network.
+fn file(part: str, name: str, mime_type: str, size: u64) -> fax.gmail.Attachment {
+    fax.gmail.Attachment { part_id: part.clone(), name: name.clone(), mime_type: mime_type.clone(), size, body: .Id("demo-$part") }
+}
+
+/// A file whose bytes came with the message.
+fn local(part: str, name: str, mime_type: str, bytes: Vec<u8>) -> fax.gmail.Attachment {
+    fax.gmail.Attachment { part_id: part.clone(), name: name.clone(), mime_type: mime_type.clone(), size: bytes.len(), body: .Data(bytes.clone()) }
+}
+
+/// A small generated PNG: a round yellow mark and two bars on blue.
+const LOGO_PNG: str = "iVBORw0KGgoAAAANSUhEUgAAAPAAAABACAIAAACr/W2wAAABK0lEQVR42u3cXQ3CMBSA0TmpD0RgAWnY4BUTCMEAkPDGEiBr193bnZtPQXuyLPvpVA4naZgmSyCgJaAloCWgBbQEtAS0BLQEtICWgJaAltKDvl+PVlyJQb8Ef88GKAHon47JVhrQCzQzrYigF1PGWuFAN9HMtEKAbqiZaW0MurlmpgX0Zw+z9aQEvZLmetM8AR1Lc6VpnoAG2gANtBkDdAfNNaZ5AhpoAzTQBmhvWAS0tBrobpqZliu0gAZaQAMtoDuBPl9uegc00EDv8nvoyPcbHAMNNNBAAw30SL9ghX2+wTHQfpIV0EDLuRw0y8lJUkfQxdl2Ggx0JWuboYigi/OhNRjo/2XbAGUCPfdtxTUOaAloCWgBLQEtAS0BLQEtoCWgJaAloCWgtZ+eFJlkdL4gzD4AAAAASUVORK5CYII="
+
+fn logo() -> Vec<u8> {
+    let bytes: Option<Vec<u8>> = try std.enc.base64_decode_vec(LOGO_PNG, .Standard)
+    bytes ?? []
+}
+
+const CHECKLIST: str = "Launch checklist\n\n- Final deck to the board\n- Budget sign-off\n- Kickoff on 12 January\n"
+
+const SHEET: str = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+/// Older messages of the inbox, one for each day.
+pub fn older(count: u64, now: i64) -> Vec<fax.gmail.Thread> needs { std.sys.Clock } {
+    let senders: [str; 4] = ["Marco Anand <marco.anand@example.com>", "Anna Lindqvist <anna.lindqvist@example.com>", "Andrés Molina <andres.molina@example.com>", "Team updates <team@example.com>"]
+    let subjects: [str; 4] = ["Weekly report", "Notes from the design review", "Question about the timeline", "Team update"]
+    let out: Vec<fax.gmail.Thread> = []
+    for n in 0..count { out.push(thread("older-$n", "INBOX", [mail(senders[n % 4], "${subjects[n % 4]} ${count - n}", (30 + n.to_i64(), 10, 0), "An older message of the inbox.", now)])) }
+    out
+}
+
+pub fn fixture(now: i64) -> Fixture needs { std.sys.Clock } {
+    let threads: Vec<fax.gmail.Thread> = []
+
+    threads.push(thread("contract", "INBOX L-clients", [
+        fax.gmail.Message { cc: THEO.clone(), ..mail(MAYA, "Contract review before Friday", (2, 16, 5), "Hi Alex,\n\nThe draft contract for the Halden project is attached in the shared folder. Can you read sections 4 and 7 before Friday? Section 7 has the new payment terms.\n\nThanks,\nMaya", now) }
+        fax.gmail.Message { to: MAYA.clone(), cc: THEO.clone(), ..mail(ALEX, "Re: Contract review before Friday", (1, 9, 12), "Hi Maya,\n\nI read section 4. It looks fine. Section 7 says 60 days. We agreed on 30. Can you check with legal?\n\nAlex", now) }
+        fax.gmail.Message { unread: true, to: "$ALEX, $LENA", cc: THEO.clone(), ..mail(MAYA, "Re: Contract review before Friday", (0, 8, 47), "Good catch. Legal changed it to 30 days. The new draft is in the folder.\n\nOne open point: they want a fixed start date. Is 12 January possible for your team?\n\nMaya\n\n> Section 7 says 60 days. We agreed on 30.", now) }
+    ]))
+    threads.push(thread("roadmap", "INBOX", [fax.gmail.Message {
+        unread: true
+        attachments: [
+            file("1", "Q4 roadmap.pdf", "application/pdf", 2_412_000)
+            file("2", "Board summary - revenue, hiring and infrastructure plan for the next four quarters (FINAL v3).xlsx", SHEET, 186_000)
+            local("3", "timeline.png", "image/png", logo())
+            local("4", "launch-checklist.txt", "text/plain", std.bytes.of_str(CHECKLIST))
+            file("5", "brand-assets.zip", "application/zip", 14_800_000)
+        ]
+        ..mail(THEO, "Q4 roadmap: need your sign-off", (0, 10, 2), "Alex, the roadmap deck is final. Can you sign off today so that I can send it to the board?", now)
+    }]))
+    // As Google Groups writes the sender of a group mail.
+    threads.push(thread("standup", "INBOX", [mail("'Priya Nair' via Design Team <design-team@example.com>", "Can you lead the standup on Monday?", (0, 7, 30), "I am at the dentist on Monday morning. Could you lead the standup? The notes are in the usual doc.", now)]))
+    threads.push(thread("invoice", "INBOX L-clients", [fax.gmail.Message {
+        attachments: [file("1", "invoice-2318.pdf", "application/pdf", 92_000), file("2", "workshop-hours.xlsx", SHEET, 21_000)]
+        ..mail(LENA, "Invoice 2318: two items are wrong", (1, 15, 40), "Hello Alex,\n\nInvoice 2318 lists the workshop twice. Please send a corrected invoice.\n\nLena", now)
+    }]))
+    threads.push(thread("weekly", "INBOX L-reading", [fax.gmail.Message { unread: true, html: .Some(NEWSLETTER.clone()), ..mail("The Weekly Byte <news@example.com>", "Issue 142: Rust on the desktop", (0, 6, 0), "This week we look at three native apps that moved from Electron to Rust.", now) }]))
+    threads.push(thread("sale", "INBOX", [fax.gmail.Message { html: .Some(SALE.clone()), ..mail("Northwind Outfitters <hello@example.com>", "Winter sale: 30% off jackets", (1, 11, 0), "Jackets, boots and wool layers. Until Sunday.", now) }]))
+    threads.push(thread("receipt", "INBOX L-receipts", [fax.gmail.Message {
+        html: .Some(RECEIPT.clone())
+        attachments: [fax.gmail.Attachment { content_id: .Some("logo@cobalt.example.com"), inline: true, ..local("1", "logo.png", "image/png", logo()) }, file("2", "receipt-4471.pdf", "application/pdf", 48_000)]
+        ..mail("Cobalt Coffee <receipts@example.com>", "Your receipt from Cobalt Coffee", (0, 8, 15), "Flat white, oat milk: 4.20\nAlmond croissant: 3.10\nTotal: 7.30", now)
+    }]))
+    threads.push(thread("deploy", "INBOX", [fax.gmail.Message { unread: true, ..mail("Build bot <builds@example.com>", "Deploy to staging succeeded", (0, 9, 58), "Build 4812 of fernhill/web is live on staging.", now) }]))
+    threads.push(thread("club", "INBOX", [mail("Halden Climbing Club <club@example.com>", "Sam mentioned you in a comment", (3, 19, 22), "Sam: \"Alex, are you in for the bouldering trip in March?\"", now)]))
+    threads.push(thread("review", "INBOX", [mail("Calendar <calendar@example.com>", "Invitation: Design review, Thursday 14:00", (1, 13, 0), "Design review of the onboarding flow. Room 3B or the video link.", now)]))
+    threads.push(thread("storage", "INBOX", [mail("Cloudbox <billing@example.com>", "Your storage plan renews on 1 December", (4, 10, 30), "Your 2 TB plan renews on 1 December. You do not have to do anything.", now)]))
+    threads.push(thread("flight", "INBOX L-travel", [mail("Skyline Air <trips@example.com>", "Check-in is open for your flight to Lisbon", (5, 18, 45), "Flight SK 214, seat 14C. Check in now to choose a seat.", now)]))
+
+    // Archived threads. All Mail, a search and their labels show them, the inbox does not.
+    threads.push(thread("offsite", "", [mail(THEO, "Offsite venue: two options", (9, 11, 30), "The boathouse or the old library. Both have room for twenty people.", now)]))
+    threads.push(thread("kickoff", "L-clients", [mail(MAYA, "Notes from the Halden kickoff", (12, 11, 30), "The notes and the open points of the kickoff are in the shared folder.", now)]))
+    threads.push(thread("lisbon", "L-travel", [mail("Skyline Air <trips@example.com>", "Your receipt for the trip to Lisbon", (20, 11, 30), "Flight SK 214 and SK 215, two seats. Total: 312.40 EUR.", now)]))
+    threads.push(thread("q-gmail", "", [
+        fax.gmail.Message { html: .Some(VENUE_ASK.clone()), ..mail(THEO, "Venue for the spring workshop", (28, 10, 12), "Hi Alex,\n\nFor the spring workshop we have two venues: the boathouse and the old library. Which one do you prefer?\n\nTheo", now) }
+        fax.gmail.Message { html: .Some(VENUE_REPLY.clone()), to: THEO.clone(), ..mail(ALEX, "Re: Venue for the spring workshop", (28, 11, 40), "The library. It has a projector and quiet rooms for the breakout groups.\n\nAlex", now) }
+        fax.gmail.Message { html: .Some(VENUE_DONE.clone()), ..mail(THEO, "Re: Venue for the spring workshop", (27, 9, 5), "Good choice. I booked the library for 12 March, from 9:00 to 17:00. The catering comes at noon.\n\nTheo", now) }
+    ]))
+    threads.push(thread("q-apple", "", [
+        mail(ALEX, "Photos from the kickoff", (29, 14, 5), "Hi Lena,\n\nHere are the photos from the kickoff. Use what you like.\n\nAlex", now)
+        fax.gmail.Message { html: .Some(PHOTOS_REPLY.clone()), ..mail(LENA, "Re: Photos from the kickoff", (29, 16, 30), "Thanks, they look great. I will use two of them in the report.\n\nLena", now) }
+    ]))
+    threads.push(thread("q-outlook", "", [
+        mail(ALEX, "Budget for Q1", (30, 9, 30), "Hi Marco,\n\nCan you approve 40 hours for the design work in Q1?\n\nAlex", now)
+        fax.gmail.Message { html: .Some(BUDGET_REPLY.clone()), ..mail("Marco Anand <marco.anand@example.com>", "RE: Budget for Q1", (30, 13, 2), "Approved. Please book the hours on project 4471.\n\nMarco", now) }
+    ]))
+    threads.push(thread("q-plain", "", [
+        mail("Priya Nair <priya.nair@example.com>", "Design critique on Tuesday?", (31, 11, 20), "Hi Alex,\n\nCan we move the design critique to Tuesday? Thursday is full.\n\nPriya", now)
+        mail(ALEX, "Re: Design critique on Tuesday?", (31, 12, 2), "Tuesday at 15:00 works for me.\n\nAlex\n\nOn Thu, 6 Nov 2026 at 11:20, Priya Nair <priya.nair@example.com> wrote:\n> Hi Alex,\n>\n> Can we move the design critique to Tuesday? Thursday is full.\n>\n> Priya\n", now)
+        mail("Priya Nair <priya.nair@example.com>", "Re: Design critique on Tuesday?", (31, 12, 30), "Great, I sent the invite for Tuesday at 15:00.\n\nPriya\n\nOn Thu, 6 Nov 2026 at 12:02, Alex Morgan <alex.morgan@example.com> wrote:\n> Tuesday at 15:00 works for me.\n>\n> Alex\n>\n> On Thu, 6 Nov 2026 at 11:20, Priya Nair <priya.nair@example.com> wrote:\n>> Hi Alex,\n>>\n>> Can we move the design critique to Tuesday? Thursday is full.\n>>\n>> Priya\n", now)
+    ]))
+    threads.push(thread("q-inline", "", [
+        mail(ALEX, "Three questions about the shop launch", (32, 9, 0), "Hi Andrés,\n\nThree questions about the shop launch:\n\n1. Is the payment provider live?\n2. Who writes the product texts?\n3. Can we launch on 15 January?\n\nAlex", now)
+        mail("Andrés Molina <andres.molina@example.com>", "Re: Three questions about the shop launch", (32, 10, 45), "On Fri, 7 Nov 2026 at 09:00, Alex Morgan <alex.morgan@example.com> wrote:\n> 1. Is the payment provider live?\n\nYes, since Monday.\n\n> 2. Who writes the product texts?\n\nAnna Lindqvist. She sends the first ten on Friday.\n\n> 3. Can we launch on 15 January?\n\nYes, if the texts are ready by the 10th.\n\nAndrés", now)
+    ]))
+    // A sender without a display name and many recipients, then a forward that the account sent with
+    // To, Cc and Bcc and without a display name.
+    threads.push(thread("q-office", "", [
+        fax.gmail.Message { to: "Bartholomew Alexander Fitzgerald-Montgomery of Workplace Operations <bart@example.com>, Alex Morgan <alex.morgan@example.com>, Maya Okafor <maya.okafor@example.com>, Theo Brandt <theo.brandt@example.com>, Lena Fischer <lena.fischer@example.com>, =?utf-8?Q?J=C3=BCrgen_Wei=C3=9F?= <juergen.weiss@example.com>, sam.rivera@example.com, \"Nair, Priya\" <priya.nair@example.com>", cc: "Facilities: Marco Anand <marco.anand@example.com>, keys@example.com;", ..mail("office@example.com", "Office move on Friday", (26, 9, 0), "Hello all,\n\nThe office moves to the third floor on Friday. Pack your desk by Thursday at 17:00. The new keys are at the front desk from Monday.\n\nThe office team", now) }
+        fax.gmail.Message { to: "Priya Nair <priya.nair@example.com>, Andrés Molina <andres.molina@example.com>", cc: "Marco Anand <marco.anand@example.com>", bcc: "lena.fischer@example.com, Alex Morgan <alex.morgan@example.com>", ..mail(ME, "Fwd: Office move on Friday", (26, 10, 15), "Priya, Andrés: this is for you too. Your desks move on Friday.\n\nAlex\n\n---------- Forwarded message ---------\nFrom: office@example.com\n\nHello all,\n\nThe office moves to the third floor on Friday.", now) }
+    ]))
+    threads.push(thread("q-forward", "", [fax.gmail.Message { html: .Some(CHAIRS_FORWARD.clone()), ..mail(THEO, "Fwd: Offer for the new office chairs", (33, 8, 40), "Alex, this is the offer that I mentioned. What do you think?\n\nTheo", now) }]))
+    threads.push(thread("trashed", "TRASH", [mail("Northwind Outfitters <hello@example.com>", "Last chance: free shipping ends tonight", (6, 12, 0), "Free shipping on all orders until midnight.", now)]))
+    threads.push(thread("prize", "SPAM", [mail("Prize Desk <prize-desk@example.com>", "You have won a 500 EUR voucher", (2, 12, 0), "Click here to claim your voucher before it expires.", now)]))
+    threads.sort_by_key { t => 0 - t.last().date }
+
+    let triage: std.Map<str, fax.jev.Triage> = []
+    let sorted: [(str, f64, fax.jev.Category); 12] = [
+        ("contract", 0.96, .Update), ("roadmap", 0.91, .Update), ("standup", 0.74, .Update), ("invoice", 0.82, .Receipt)
+        ("weekly", 0.03, .Newsletter), ("sale", 0.01, .Promotion), ("receipt", 0.05, .Receipt), ("deploy", 0.12, .Notification)
+        ("club", 0.2, .Social), ("review", 0.3, .Calendar), ("storage", 0.08, .Update), ("flight", 0.35, .Notification)
+    ]
+    for s in sorted { triage.insert(s.0.clone(), fax.jev.Triage { action: s.1, category: s.2 }) }
+
+    let labels: Vec<fax.gmail.Label> = []
+    let own: [(str, str, str); 4] = [
+        ("L-clients", "Clients", "#16a766"), ("L-reading", "Reading list", "#4a86e8")
+        ("L-receipts", "Receipts 2026", "#ffad46"), ("L-travel", "Travel", "#e07798")
+    ]
+    for l in own { labels.push(fax.gmail.Label { id: l.0.clone(), name: l.1.clone(), user: true, color: .Some(l.2.clone()) }) }
+    Fixture { threads, triage, labels }
+}
+
+/// An archived mail with a colored design. Only the scenes of the colors have it.
+pub fn festival(now: i64) -> fax.gmail.Thread needs { std.sys.Clock } {
+    thread("festival", "", [fax.gmail.Message { html: .Some(FESTIVAL.clone()), ..mail("Harbor Lights <news@example.com>", "Three nights of music by the water", (2, 10, 0), "Tickets for the summer festival are on sale now.", now) }])
+}
+
+/// A mail that tries to leave the mail view, load remote content and run a script.
+const HOSTILE: str = r##"<p id="lead">This mail tries to leave the mail view.</p>
+<meta http-equiv="refresh" content="0;url=data:text/html,HIJACK">
+<link rel="stylesheet" href="data:text/css,%23csp%7Bcolor:rgb(255,0,0)%7D">
+<p id="csp">This text is not red.</p>
+<p><a id="data-link" href="data:text/html,HIJACK">A data link</a> <a id="blank-link" href="about:blank">A blank link</a> <a id="file-link" href="file:///etc/hosts">A file link</a></p>
+<img id="remote" src="https://example.com/pixel.png" width="8" height="8" alt="">
+<img id="handler" src="cid:missing@example.com" onerror="document.title='HIJACK'" alt="">
+<img id="cid" src="cid:logo@example.com" alt="">
+<script>document.title = 'HIJACK'</script>
+<div class="gmail_quote">On Mon, 3 Nov 2026 at 09:00, Alex Morgan &lt;alex.morgan@example.com&gt; wrote:<br><blockquote class="gmail_quote">Earlier text of the thread.</blockquote></div>"##
+
+pub fn hostile(now: i64) -> fax.gmail.Thread needs { std.sys.Clock } {
+    thread("hostile", "", [fax.gmail.Message {
+        html: .Some(HOSTILE.clone())
+        attachments: [fax.gmail.Attachment { content_id: .Some("logo@example.com"), inline: true, ..local("1", "logo.png", "image/png", logo()) }]
+        ..mail("Mallory Test <mallory@example.com>", "A mail that tries to leave the mail view", (40, 9, 0), "This mail tries to leave the mail view.", now)
+    }])
+}
+
+/// An archived thread with a body of about 3 MB and `images` inline images of about 4.9 MB each: the
+/// logo, with bytes after its end.
+pub fn large(id: str, images: u64, now: i64) -> fax.gmail.Thread needs { std.sys.Clock } {
+    let html: str = ""
+    for i in 0..images { html.push("<img src=\"cid:large-$i@example.com\" alt=\"\">") }
+    let paragraph: u64 = 0
+    while html.len() < 3_000_000 {
+        paragraph += 1
+        html.push("<p>Paragraph $paragraph of the large test mail. The text is invented.</p>")
+    }
+    html.push("<p id=\"end\">The end of the large test mail.</p>")
+    let bytes = logo()
+    bytes.resize_u8(4_900_000, '.')
+    let files: Vec<fax.gmail.Attachment> = []
+    for i in 0..images { files.push(fax.gmail.Attachment { content_id: .Some("large-$i@example.com"), inline: true, ..local("$i", "large.png", "image/png", bytes) }) }
+    thread(id, "", [fax.gmail.Message { html: .Some(html), attachments: files, ..mail("Pat Example <pat@example.com>", "A large mail", (41, 9, 0), "A large mail.", now) }])
+}
+
+/// The logos of the invented companies as SVG, by the address of the sender.
+pub fn logos() -> Vec<(str, Vec<u8>)> {
+    let logos: Vec<(str, Vec<u8>)> = []
+    for (email, fill, mark) in [
+        ("news@example.com", "#1d4ed8", "<path d='M14 20h36M14 32h36M14 44h22' stroke='#fff' stroke-width='6'/>"),
+        ("hello@example.com", "#0f766e", "<path d='M10 48 26 20l10 17 7-10 12 21z' fill='#fff'/>"),
+        ("receipts@example.com", "#1e40af", "<path d='M16 24h26v12a13 13 0 0 1-26 0z' fill='#fff'/><path d='M42 28h6v8h-6' fill='none' stroke='#fff' stroke-width='4'/>"),
+        ("builds@example.com", "#18181b", "<path d='m16 22 12 10-12 10M34 44h14' fill='none' stroke='#4ade80' stroke-width='6'/>"),
+        ("club@example.com", "#c2410c", "<path d='M32 12 52 50H12z' fill='#fff'/><path d='m32 12 7 14-7 6-7-6z' fill='#fdba74'/>"),
+        ("billing@example.com", "#ffffff", "<path d='M20 46a11 11 0 0 1 1-22 14 14 0 0 1 26 5 9 9 0 0 1-2 17z' fill='#0284c7'/>"),
+        ("trips@example.com", "#be123c", "<path d='M10 38 54 14 42 50l-11-9-8 8v-12z' fill='#fff'/>"),
+    ] {
+        logos.push((email.clone(), std.bytes.of_str("<svg xmlns='http://www.w3.org/2000/svg' width='64' height='64'><rect width='64' height='64' fill='$fill'/>$mark</svg>")))
+    }
+    logos
+}
+
+/// The files that demo mode attaches: one with a name in ASCII, and one with a long name that is not.
+pub fn attachable() -> Vec<fax.attach.Attached> {
+    [
+        fax.attach.in_memory("Halden proposal.pdf", "application/pdf", file_bytes(184_000))
+        fax.attach.in_memory("Übersicht März 2026, Zeitplan, Budget und Personal für das Halden-Projekt.png", "image/png", logo())
+    ]
+}
+
+/// What another app shares in demo mode.
+pub fn share() -> fax.share.Share { fax.share.Share { links: "https://example.com/roadmap", files: attachable() } }

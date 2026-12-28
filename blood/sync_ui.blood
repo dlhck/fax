@@ -1,0 +1,346 @@
+/// The sync of the smart filters over Gmail: the dialog, and the line in the sidebar.
+namespace fax.sync_ui
+
+pub struct Part {
+    panel: fax.ui_smart_sync.SyncPanel = fax.ui_smart_sync.SyncPanel {}
+    /// The id of the label of the records, when it is known.
+    label: Option<str> = .None
+    /// The lines of the open page that have a time.
+    lines: Vec<str> = []
+    /// Demo mode: the records.
+    memory: fax.smart_sync.Memory = fax.smart_sync.Memory {}
+}
+
+pub enum Msg {
+    Open, Close,
+    /// A key of the dialog, or the button that does the same.
+    Key(str),
+    /// Back to the first page.
+    Back,
+    /// The dialog with the change that waits.
+    Review,
+    /// Review the record with this index in the unclear state.
+    Record(u64),
+    /// Leave this message alone.
+    Ignore(str),
+    Choose(u32, fax.smart_sync.Side),
+    /// Demo mode: turn on sync, with the records of another Mac. `on` is in sync, `remote` is a
+    /// change that waits, `conflict` is a filter that both changed, and `fork` is two heads.
+    Demo(str),
+}
+
+/// A run in the background.
+pub struct Work {
+    run: fax.ui_smart_sync.Run
+    me: str
+    label: Option<str>
+}
+
+pub struct Event { worked: fax.ui_smart_sync.Worked, label: Option<str> }
+
+pub fn perform(g: fax.gmail.Gmail, w: Work) -> Event needs { fax.jobs.World } {
+    let label = std.sync.Shared.new_mutex<Option<str>>(w.label.clone())
+    defer std.sync.Shared.release_mutex(move label)
+    provide { fax.smart_sync.Mailbox.Gmail(g, w.me, label) } {
+        let worked = w.run.clone().work()
+        Event { worked, label: std.sync.Shared.with_mutex(label) { mut l => l.clone() } }
+    }
+}
+
+pub fn take(mut s: fax.app.State, e: Event) needs { fax.app.World } {
+    s.smart_sync.label = e.label.clone()
+    let next = finish(mut s, e.worked)
+    run(mut s, move next)
+    write_lines(mut s)
+}
+
+fn finish(mut s: fax.app.State, worked: fax.ui_smart_sync.Worked) -> Option<fax.ui_smart_sync.Run> needs { fax.app.World } {
+    let done = s.smart_sync.panel.finish(mut s.smart.smart.store, worked.clone(), fax.dates.now())
+    if done.status is .Some(text) { s.mail.status = text.clone() }
+    if done.filters_changed { fax.smart_ui.reload(mut s) }
+    done.next
+}
+
+/// Demo mode does a run at once, on the records in memory.
+fn run(mut s: fax.app.State, move first: Option<fax.ui_smart_sync.Run>) needs { fax.app.World } {
+    let next = move first
+    while std.Option.take(mut next) is .Some(now) {
+        if !s.is_demo() {
+            s.work.push(.Sync(Work { run: now, me: s.me.clone(), label: s.smart_sync.label.clone() }))
+            return
+        }
+        provide { fax.smart_sync.Mailbox.Memory } {
+            fax.smart_sync.MemoryBox.fill(s.smart_sync.memory)
+            let worked = now.work()
+            s.smart_sync.memory = fax.smart_sync.MemoryBox.contents()
+            next = finish(mut s, worked)
+        }
+    }
+}
+
+// ---- the session ----
+
+/// Read the state of the account.
+pub fn start(mut s: fax.app.State) needs { fax.app.World } {
+    s.smart_sync = Part { panel: fax.ui_smart_sync.SyncPanel { store: fax.smart_sync.load(s.session.account) } }
+}
+
+/// The first step of the session, when Gmail gave the address of the user and the labels.
+pub fn begin(mut s: fax.app.State) needs { fax.app.World } {
+    if s.smart_sync.label is .None { s.smart_sync.label = s.session.fax_labels.get_cloned(fax.smart_sync.LABEL) }
+    let first = s.smart_sync.panel.start(s.me, s.smart.smart.store.filters, fax.dates.now())
+    run(mut s, move first)
+}
+
+/// The session ended. With `forget`, the file goes too.
+pub fn end(mut s: fax.app.State, forget: bool) needs { fax.app.World } {
+    if forget { s.smart_sync.panel.store.delete() }
+    s.smart_sync = Part {}
+}
+
+pub fn is_on(s: fax.app.State) -> bool { s.smart_sync.panel.store.state.on }
+
+/// Why a restart for an update must wait.
+pub fn blocks_restart(s: fax.app.State) -> Option<str> { s.smart_sync.panel.blocks_restart(s.smart.smart.editor is .Some(_)) }
+
+/// A filter changed on this Mac.
+pub fn filters_changed(mut s: fax.app.State) needs { fax.app.World } {
+    let step = s.smart_sync.panel.sync(s.smart.smart.store.filters, fax.dates.now())
+    run(mut s, move step)
+}
+
+pub fn update(mut s: fax.app.State, m: Msg, mut cmds: ui.Cmds<fax.app.Msg>) needs { fax.app.World } {
+    let _ = cmds
+    let now = fax.dates.now()
+    // Demo mode has its address from the start.
+    if s.is_demo() { let _ = s.smart_sync.panel.start(s.me, [], now) }
+    let filters = s.smart.smart.store.filters.clone()
+    let next: Option<fax.ui_smart_sync.Run> = match m {
+        .Open => s.smart_sync.panel.open(filters, now)
+        .Close => { s.smart_sync.panel.view = .None; .None }
+        .Key(key) => s.smart_sync.panel.key(key, filters, now)
+        .Back => { s.smart_sync.panel.escape(); .None }
+        .Review => {
+            let step = s.smart_sync.panel.open(filters, now)
+            s.smart_sync.panel.review()
+            step
+        }
+        .Record(i) => {
+            let all = s.smart_sync.panel.unclear()
+            if i < all.len() { s.smart_sync.panel.review_candidate(all[i]) }
+            .None
+        }
+        .Ignore(message) => s.smart_sync.panel.decline(message, filters, now)
+        .Choose(id, side) => { s.smart_sync.panel.choose(id, side); .None }
+        .Demo(kind) => { demo(mut s, kind); .None }
+    }
+    run(mut s, move next)
+    write_lines(mut s)
+}
+
+fn demo(mut s: fax.app.State, kind: str) needs { fax.app.World } {
+    if !s.is_demo() { return }
+    let now = fax.dates.now()
+    let on = s.smart_sync.panel.turn_on(s.smart.smart.store.filters, now)
+    run(mut s, move on)
+    let .Some(known) = s.smart_sync.panel.store.state.known.clone() else { return }
+    if kind == "on" { return }
+    let there = fax.smart_sync.shared(s.smart.smart.store.filters)
+    let receipts = fax.smart.new(7, "Receipts", "Receipts and invoices from shops and cafés.")
+    receipts.actions.skip_inbox = true
+    receipts.mode = .On
+    if !there.is_empty() { there[0].description = "Bookings, flights, hotels and check-in for my trips." }
+    there.push(fax.smart_sync.shared([receipts])[0].clone())
+    if kind == "conflict" { s.smart.smart.store.filters[0].set_text("Trips", "Flights and trains for my trips.") }
+    put(mut s, known, now - 600, there)
+    if kind == "fork" { put(mut s, known, now - 540, there[..1].to_vec()) }
+    filters_changed(mut s)
+}
+
+/// Demo mode: another Mac writes a record.
+fn put(mut s: fax.app.State, known: fax.smart_sync.Known, time: i64, filters: Vec<fax.smart_sync.Shared>) needs { fax.app.World } {
+    let record: Option<fax.smart_sync.Record> = try fax.smart_sync.new_record([known.clone()], time, filters)
+    let .Some(r) = record else { return }
+    let _ = s.smart_sync.memory.put([fax.smart_sync.MEMORY_LABEL], fax.smart_sync.body(r).0)
+}
+
+/// Escape. The result is true when a page closed.
+pub fn close(mut s: fax.app.State) -> bool {
+    let was = covers(s)
+    s.smart_sync.panel.escape()
+    was
+}
+
+/// The keys while no dialog is open and a list shows.
+pub fn keys(s: fax.app.State, mut v: ui.View<fax.app.Msg>) {
+    if !(s.view is .Scheduled) { v.key(.Char { ch: 'y' }, ui.Mods { shift: true }, .SmartSync(.Open)) }
+}
+
+pub fn covers(s: fax.app.State) -> bool { s.smart_sync.panel.view is .Some(_) }
+
+// ---- the drawing ----
+
+/// The drawing has no clock, so the lines with a time are ready before it.
+fn write_lines(mut s: fax.app.State) needs { fax.app.World } {
+    let panel: view fax.ui_smart_sync.SyncPanel = s.smart_sync.panel
+    let .Some(open) = panel.view else { return }
+    let lines: Vec<str> = match open {
+        .Main => [panel.status()]
+        .Review { candidate, .. } => ["A change from another Mac, from ${fax.ui_smart_sync.when(candidate.record.time)}. Nothing of it runs here before you accept it."]
+        .Unclear => {
+            let all: Vec<str> = []
+            for c in panel.unclear() { all.push(fax.ui_smart_sync.record_text(c)) }
+            all
+        }
+        .TurnOff(plan) => if plan is .Some(x) { x.lines() } else { [] }
+    }
+    s.smart_sync.lines = lines
+}
+
+/// The line in the sidebar when a change waits.
+pub fn notice(s: fax.app.State, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    if s.smart_sync.panel.notice() is .Some(text) { fax.smart_ui.note(mut v, p, "smart-sync-notice", text, "Review", .SmartSync(.Review), 12.0) }
+}
+
+pub fn draw(s: fax.app.State, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    let panel: view fax.ui_smart_sync.SyncPanel = s.smart_sync.panel
+    let .Some(open) = panel.view else { return }
+    let none = ui.Mods {}
+    v.key(.Enter, none, .SmartSync(.Key("enter")))
+    v.key(.Char { ch: 'd' }, none, .SmartSync(.Key("d")))
+    v.key(.Char { ch: 't' }, none, .SmartSync(.Key("t")))
+    let title = match open { .Main => "Sync smart filters", .Review { .. } => "Review a change", .Unclear => "Sync messages to review", .TurnOff(_) => "Turn off sync" }
+    fax.control.dialog(mut v, p, "smart-sync", title, fax.control.Frame { w: 600.0, top: 96.0, subtle: true }, .SmartSync(.Close), { mut v, p =>
+        v.col("page", ui.Box { w: .Fill, h: .Hug, gap: 9.75, pad: ui.Insets.all(16.25) }) { mut v =>
+            v.row("head", ui.Box { w: .Fill, h: .Fixed(20.0), gap: 6.5, align: .Center }) { mut v =>
+                fax.draw.icon(mut v, "icon", "cloud", fax.draw.ICON, p.text_tertiary)
+                fax.control.paragraph(mut v, "title", title, p.text, 14.0, ui.FACE_SEMIBOLD)
+                fax.draw.kbd(mut v, p, "Esc")
+            }
+            match open {
+                .Main => main(s, p, mut v)
+                .Review { candidate, choices } => review(s, candidate, choices, p, mut v)
+                .Unclear => unclear(s, p, mut v)
+                .TurnOff(plan) => turn_off(s, plan is .Some(_), p, mut v)
+            }
+        }
+    })
+}
+
+/// A row of buttons: `left` is at the left edge, and `right` at the right edge.
+fn buttons(mut v: ui.View<fax.app.Msg>, left: (mut ui.View<fax.app.Msg>) -> (), right: (mut ui.View<fax.app.Msg>) -> (), top: f32 = 0.0) {
+    v.row("buttons", ui.Box { w: .Fill, h: .Hug, gap: 6.5, align: .Center, pad: ui.Insets { top } }) { mut v =>
+        left(mut v)
+        v.row("space", ui.Box { w: .Fill, h: .Hug }) { mut _v => () }
+        right(mut v)
+    }
+}
+
+/// A button for a key of the dialog.
+fn key_button(mut v: ui.View<fax.app.Msg>, p: fax.theme.Palette, label: str, key: str, look: fax.control.Look, dim: bool = false) {
+    fax.control.button(mut v, p, label, fax.control.Button { label: label.clone(), look, dim }, .SmartSync(.Key(key.clone())))
+    fax.draw.tip(mut v, label, if key == "enter" { "↵" } else { key.upper() })
+}
+
+/// The width of the content of the dialog.
+const WIDTH: f32 = 567.5
+
+fn main(s: fax.app.State, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    let label = fax.smart_sync.LABEL
+    fax.control.paragraph(mut v, "explain", "Sync puts your smart filters into one message in your Gmail account, so that Fax on your other Macs can use them. The message has the label “$label”, and it is not in the inbox. It holds the names, descriptions, example ids and actions of the filters, and no mail text. Each other Mac shows each change for your review before it uses it.", p.text_secondary, 14.0, ui.FACE_REGULAR, WIDTH)
+    if !is_on(s) {
+        buttons(mut v, { mut _v => () }, { mut v => key_button(mut v, p, "Turn on sync", "enter", .Primary) })
+        return
+    }
+    let waiting = s.smart_sync.panel.found is .Some(_)
+    v.row("status", ui.Box { w: .Fill, h: .Hug, gap: 6.5, align: .Center }) { mut v =>
+        fax.draw.icon(mut v, "icon", if waiting { "cloud-alert" } else { "cloud-check" }, fax.draw.ICON, p.text_tertiary)
+        for line in s.smart_sync.lines { fax.control.paragraph(mut v, "text", line, p.text) }
+    }
+    buttons(mut v, { mut v => key_button(mut v, p, "Turn off sync…", "t", .Ghost) }, { mut v => if waiting { key_button(mut v, p, "Review", "enter", .Primary) } })
+}
+
+fn review(s: fax.app.State, candidate: fax.smart_sync.Candidate, choices: std.Map<u32, fax.smart_sync.Side>, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    let changes = s.smart_sync.panel.changes(s.smart.smart.store.filters, candidate)
+    v.col("review", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+        for line in s.smart_sync.lines { fax.control.paragraph(mut v, "text", line, p.text_secondary, 14.0, ui.FACE_REGULAR, WIDTH) }
+        v.row("space", ui.Box { w: .Fill, h: .Fixed(6.5) }) { mut _v => () }
+        v.scroll("changes", ui.Box { w: .Fill, h: .Hug, max_h: 380.0 }) { mut v =>
+            for c in changes { change(s, c, choices, p, mut v) }
+        }
+        fax.draw.hline(mut v, p)
+        buttons(mut v, { mut v => key_button(mut v, p, "Decline", "d", .Ghost) }, { mut v =>
+            key_button(mut v, p, "Accept", "enter", .Primary, !fax.ui_smart_sync.can_accept(changes, choices))
+        }, 9.75)
+    }
+}
+
+fn change(s: fax.app.State, c: fax.smart_sync.Change, choices: std.Map<u32, fax.smart_sync.Side>, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    v.col("change ${c.id}", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+        fax.draw.hline(mut v, p)
+        v.col("content", ui.Box { w: .Fill, h: .Hug, gap: 6.5, pad: ui.Insets.xy(0.0, 10.0) }) { mut v =>
+            fax.control.paragraph(mut v, "kind", fax.ui_smart_sync.change_text(c), p.text_secondary, 12.0, ui.FACE_MEDIUM)
+            v.row("versions", ui.Box { w: .Fill, h: .Hug, gap: 13.0 }) { mut v =>
+                version(s, "This Mac", c.here, p, mut v)
+                version(s, "Other Mac", c.there, p, mut v)
+            }
+            if c.conflict {
+                let chosen = choices.get_cloned(c.id)
+                fax.control.chips(mut v, p, "choice", [
+                    fax.control.Chip { key: "here", label: "Keep this Mac's", on: chosen == .Some(.Here), msg: .SmartSync(.Choose(c.id, .Here)) }
+                    fax.control.Chip { key: "there", label: "Use the other Mac's", on: chosen == .Some(.There), msg: .SmartSync(.Choose(c.id, .There)) }
+                ], 560.0)
+            }
+            if c.there is .Some(there) { if there.hides() {
+                fax.control.paragraph(mut v, "hides", "Skip the inbox and mark as read stay off on this Mac until you save the filter in its editor here.", p.text_tertiary, 12.0, ui.FACE_REGULAR, WIDTH)
+            } }
+        }
+    }
+}
+
+/// The filter of one Mac.
+fn version(s: fax.app.State, title: str, filter: Option<fax.smart_sync.Shared>, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    v.col(title, ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+        fax.control.paragraph(mut v, "mac", title, p.text_tertiary, 12.0)
+        let .Some(f) = filter else { fax.control.paragraph(mut v, "none", "No filter", p.text_tertiary); return }
+        v.col("filter", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+            fax.control.paragraph(mut v, "name", f.name, p.text, 14.0, ui.FACE_SEMIBOLD)
+            fax.control.paragraph(mut v, "description", f.description, p.text_secondary, 14.0, ui.FACE_REGULAR, 277.25)
+            fax.control.paragraph(mut v, "details", fax.ui_smart_sync.describe(f, { id => fax.smart_ui.label_name(s, id) }), p.text_tertiary, 12.0, ui.FACE_REGULAR, 277.25)
+        }
+    }
+}
+
+fn unclear(s: fax.app.State, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    v.col("unclear", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+        fax.control.paragraph(mut v, "text", "Review each message, then accept or decline it. Fax trashes none of them. A message that you ignore stays in Gmail.", p.text_secondary, 14.0, ui.FACE_REGULAR, WIDTH)
+        v.row("space", ui.Box { w: .Fill, h: .Fixed(6.5) }) { mut _v => () }
+        let lines: view Vec<str> = s.smart_sync.lines
+        for i in 0..lines.len() { message(mut v, p, "record $i", lines[i], "Review", .Record(i)) }
+        for id in s.smart_sync.panel.broken() { message(mut v, p, "broken $id", "A message with the label that is not a sync message of Fax", "Ignore", .Ignore(id.clone())) }
+    }
+}
+
+fn message(mut v: ui.View<fax.app.Msg>, p: fax.theme.Palette, key: str, text: str, action: str, msg: Msg) {
+    v.col(key, ui.Box { w: .Fill, h: .Hug }) { mut v =>
+        fax.draw.hline(mut v, p)
+        v.row("row", ui.Box { w: .Fill, h: .Hug, gap: 6.5, align: .Center, pad: ui.Insets.xy(0.0, 8.0) }) { mut v =>
+            fax.control.paragraph(mut v, "text", text, p.text)
+            fax.control.button(mut v, p, "action", fax.control.Button { label: action.clone(), look: .Ghost, small: true }, .SmartSync(msg.clone()))
+        }
+    }
+}
+
+fn turn_off(s: fax.app.State, loaded: bool, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    if !loaded { fax.control.paragraph(mut v, "loading", "Fax looks for the sync messages of this Mac…", p.text_tertiary); return }
+    v.col("plan", ui.Box { w: .Fill, h: .Hug, gap: 6.5 }) { mut v =>
+        let lines: view Vec<str> = s.smart_sync.lines
+        for i in 0..lines.len() { fax.control.paragraph(mut v, "line $i", lines[i], if i + 1 == lines.len() { p.text_secondary } else { p.text }, 14.0, ui.FACE_REGULAR, WIDTH) }
+        fax.control.paragraph(mut v, "stay", "The smart filters stay on this Mac.", p.text_secondary)
+        buttons(mut v, { mut _v => () }, { mut v =>
+            fax.control.button(mut v, p, "cancel", fax.control.Button { label: "Cancel", look: .Ghost }, .SmartSync(.Back))
+            fax.draw.tip(mut v, "Cancel", "Esc")
+            key_button(mut v, p, "Trash and turn off", "enter", .Primary)
+        }, 6.5)
+    }
+}

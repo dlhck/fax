@@ -1,0 +1,75 @@
+/// The requests of the actions on many threads. The worker waits for the quota budget of bulk
+/// actions, and the state sends one request after the other.
+namespace fax.bulk
+
+/// The wait after a rate limit when Gmail sends no `Retry-After`.
+const LIMIT_WAIT: std.time.Duration = std.time.Duration { ns: 5_000_000_000 }
+
+pub enum What {
+    /// Other background work waits until `Idle`.
+    Busy, Idle,
+    /// The requests of one thread.
+    Change { id: str, ops: Vec<fax.gmail.Op> },
+    /// A page of the messages of `source`.
+    List { source: fax.gmail.Source, page: Option<str> },
+    Messages { ids: Vec<str>, add: Vec<str>, remove: Vec<str> },
+}
+
+/// A request of the action `number`, after `wait`.
+pub struct Ask { pub number: u64, pub what: What, pub wait: std.time.Duration = std.time.Duration { ns: 0 } }
+
+pub enum Outcome {
+    Done,
+    Listed { messages: Vec<fax.gmail.MessageRef>, next: Option<str> },
+    Failed(fax.net.Error),
+    /// The request did not go, or Gmail limited it. It must go again after this time.
+    Wait(std.time.Duration),
+}
+
+pub struct Answer { pub ask: Ask, pub outcome: Outcome }
+
+pub fn perform(g: fax.gmail.Gmail, ask: Ask) -> Answer needs { fax.jobs.World } {
+    if ask.wait.ns > 0 { std.sys.Clock.sleep(ask.wait) }
+    let outcome: Outcome = match try request(g, ask.what) {
+        .Ok(done) => done
+        .Err(e) => if e is .Limited(after) { .Wait(after ?? LIMIT_WAIT) } else { .Failed(e.clone()) }
+    }
+    Answer { ask: ask.clone(), outcome }
+}
+
+fn request(g: fax.gmail.Gmail, what: What) -> Outcome needs { fax.gmail.Web } fails { fax.net.Error } {
+    let units: u32 = match what {
+        .Busy => { g.busy(); return .Done }
+        .Idle => { g.idle(); return .Done }
+        .Change { ops, .. } => fax.gmail.Op.cost(ops)
+        .List { .. } => fax.gmail.MESSAGES_LIST
+        .Messages { .. } => fax.gmail.BATCH_MODIFY
+    }
+    if g.bulk_wait(units) is .Some(ns) { return .Wait(std.time.Duration { ns: ns.to_i64() }) }
+    match what {
+        .Change { id, ops } => send_checked(g, id, ops)?
+        .List { source, page } => { let (messages, next) = g.message_refs(source, page)?; return .Listed { messages, next } }
+        .Messages { ids, add, remove } => g.change_messages(ids, add, remove)?
+        _ => ()
+    }
+    .Done
+}
+
+/// Send the requests of one thread. When Gmail may have done them and the answer does not say so, a
+/// fresh read of the thread tells it. Nothing goes again blindly.
+fn send_checked(g: fax.gmail.Gmail, id: str, ops: Vec<fax.gmail.Op>) needs { fax.gmail.Web } fails { fax.net.Error } {
+    let .Err(e) = try g.change_bulk(id, ops) else { return }
+    if e is .Unsure { .. } {
+        let tally = fax.net.Tally {}
+        let fresh: Option<Option<fax.gmail.Fetched>> = try g.thread(id, false, mut tally)
+        if fresh is .Some(.Some(f)) { if applied(f.thread, ops) { return } }
+    }
+    fail e.clone()
+}
+
+/// Gmail has the change of `ops` on `t`: they change nothing more.
+fn applied(t: fax.gmail.Thread, ops: Vec<fax.gmail.Op>) -> bool {
+    let after = t.clone()
+    for op in ops { after.apply(op) }
+    after == t
+}

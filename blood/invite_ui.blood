@@ -1,0 +1,659 @@
+/// The invite card of the open thread. A message with a calendar part (`text/calendar`, or an `.ics`
+/// file) shows the event below the subject: a tile with the date, the event with its guests, and the
+/// agenda of the day of the event. When the card is narrow, the agenda goes below the event.
+///
+/// Only `METHOD:REQUEST` shows the answer control: Yes (`⇧A`), Maybe (`⇧T`) and No (`⇧N`), and "Add
+/// note…" (`⇧C`). `METHOD:CANCEL` shows the card with a note and no control. A `REPLY`, another
+/// method or no method shows no card: the part is then a file of the mail.
+///
+/// An answer changes the card at once. When Google Calendar refuses it, the card shows the answer
+/// from before again, and the status line tells why. The note goes with the answer. Demo mode sends
+/// nothing and shows the events of `fax.demo.agenda`.
+namespace fax.invite_ui
+
+pub struct Part {
+    /// The session has the scope of the answers. `.None` until the check ends.
+    scope_on: Option<bool> = .None
+    /// The calendar part of each message.
+    parts: std.Map<str, Read> = []
+    /// The event of each `UID` in the calendar of the user.
+    events: std.Map<str, fax.ui_invite.Lookup> = []
+    /// The answer that is on its way.
+    busy: Option<Busy> = .None
+    /// The agenda of the day of each invite, by message id.
+    agendas: std.Map<str, Agenda> = []
+    /// The open field of the note.
+    note: Option<Field> = .None
+    /// The thread that is open. A thread that opens tries again what failed.
+    opened: Option<str> = .None
+    card: Option<Card> = .None
+}
+
+enum Read {
+    Loading,
+    Read(fax.ics.Invite),
+    /// Fax does not read the part: see `fax.ics.Refused`.
+    Unreadable,
+    /// Gmail did not give the part.
+    Failed,
+}
+
+enum Agenda { Loading, Ready(Vec<fax.calendar.Item>), Failed }
+
+struct Busy {
+    uid: str
+    /// The answer and the note from before.
+    answer: fax.ics.Answer
+    note: str
+}
+
+struct Field { uid: str, text: str }
+
+pub enum Msg {
+    Answer(fax.ics.Answer),
+    OpenNote,
+    Note(str),
+    SendNote,
+    Demo(Demo),
+}
+
+/// The states of the scenes.
+@derive(Copy)
+pub enum Demo {
+    Add, AddWithAgenda, AddOtherZone, AddCancelled,
+    /// A sign-in from before Fax asked for the scope of the answers.
+    NoScope,
+    /// The calendar does not have the event.
+    Missing,
+    /// The Google Cloud project of the client does not have the Calendar API.
+    ApiOff,
+    DayEmpty, DayLoading, DayFailed,
+    Optional,
+}
+
+pub enum Work {
+    Permitted,
+    Load { message: str, part: fax.gmail.Attachment },
+    Find { uid: str },
+    Day { message: str, from: i64, to: i64 },
+    Answer { event: fax.calendar.Event, answer: fax.ics.Answer, note: str },
+}
+
+pub enum Event {
+    Permitted(Option<bool>),
+    Loaded { message: str, read: Read },
+    Found { uid: str, lookup: fax.ui_invite.Lookup },
+    Day { message: str, agenda: Agenda },
+    Answered { answer: fax.ics.Answer, error: Option<fax.net.Error> },
+}
+
+pub fn perform(g: fax.gmail.Gmail, w: Work) -> Event needs { fax.jobs.World } {
+    match w {
+        .Permitted => .Permitted(match try fax.calendar.permitted(g) { .Ok(on) => .Some(on), .Err(_) => .None })
+        .Load { message, part } => .Loaded { message: message.clone(), read: match try g.attachment(message, part) { .Ok(bytes) => read(bytes), .Err(_) => .Failed } }
+        .Find { uid } => .Found { uid: uid.clone(), lookup: match try fax.calendar.find(g, uid) {
+            .Ok(found) => .Found(found.clone())
+            .Err(f) => { std.sys.Stdio.eprintln("fax: calendar lookup failed: ${f.text()}"); .Failed(f.clone()) }
+        } }
+        .Day { message, from, to } => .Day { message: message.clone(), agenda: match try fax.calendar.day(g, from, to) {
+            .Ok(items) => .Ready(items.clone())
+            .Err(f) => { std.sys.Stdio.eprintln("fax: calendar agenda failed: ${f.text()}"); .Failed }
+        } }
+        .Answer { event, answer, note } => .Answered { answer, error: match try fax.calendar.answer(g, event, answer, note) { .Ok(_) => .None, .Err(e) => .Some(e.clone()) } }
+    }
+}
+
+fn read(bytes: [u8]) -> Read needs { std.sys.Stdio } {
+    match try fax.ics.parse(bytes) {
+        .Ok(invite) => .Read(invite.clone())
+        .Err(refused) => {
+            std.sys.Stdio.eprintln("fax: calendar part not read: ${refused}")
+            .Unreadable
+        }
+    }
+}
+
+pub fn take(mut s: fax.app.State, e: Event) {
+    match e {
+        .Permitted(on) => if on is .Some(_) { s.invite.scope_on = on }
+        .Loaded { message, read } => s.invite.parts.insert(message.clone(), read.clone())
+        .Found { uid, lookup } => s.invite.events.insert(uid.clone(), lookup.clone())
+        .Day { message, agenda } => s.invite.agendas.insert(message.clone(), agenda.clone())
+        .Answered { answer, error } => {
+            let .Some(before) = s.invite.busy.take() else { return }
+            let .Some(x) = error else { s.mail.status = fax.ui_invite.label(answer); return }
+            set(mut s, before.uid, before.answer, before.note)
+            s.mail.status = if x is .Unsure { .. } { "The answer may not have reached Google Calendar: ${x.text()}. Check it there." } else { "Answer not sent: ${x.text()}" }
+        }
+    }
+}
+
+/// Check the scope of the answers, until Google gave an answer.
+pub fn start(mut s: fax.app.State) { if s.invite.scope_on is .None { s.work.push(.Invite(.Permitted)) } }
+
+fn set(mut s: fax.app.State, uid: str, answer: fax.ics.Answer, note: str) {
+    let .Some(.Found(.Event(old))) = s.invite.events.get_cloned(uid) else { return }
+    s.invite.events.insert(uid.clone(), .Found(.Event(fax.calendar.Event { answer, comment: note.clone(), ..old })))
+}
+
+// ---- the open thread ----
+
+/// The message of the open thread with the calendar part, and its invite.
+fn open_invite(s: fax.app.State) -> Option<(str, fax.ics.Invite)> {
+    let t = s.thread()?
+    let (message, _) = fax.ui_invite.invite_part(t)?
+    if s.invite.parts.get_cloned(message) is .Some(.Read(invite)) { .Some((message, invite.clone())) } else { .None }
+}
+
+/// After each message: load what the open thread needs, and make its card again.
+pub fn follow(mut s: fax.app.State) needs { fax.app.World } {
+    // Demo mode has the scope, unless a scene took it away.
+    if s.is_demo() && s.invite.scope_on is .None { s.invite.scope_on = .Some(true) }
+    s.invite.card = .None
+    let .Some(t) = s.thread() else { s.invite.opened = .None; return }
+    if s.mail.partial(t.id) { s.invite.opened = .None; return }
+    let fresh = s.invite.opened != .Some(t.id.clone())
+    s.invite.opened = .Some(t.id.clone())
+    let .Some((message, part)) = fax.ui_invite.invite_part(t) else { return }
+    load(mut s, message, part, fresh)
+    if open_invite(s) is .Some((_, invite)) {
+        find(mut s, invite, fresh)
+        ask_day(mut s, message, invite, fresh)
+        s.invite.card = card_of(s, message, invite)
+    }
+}
+
+/// A part that came with the message costs nothing. Else it is one `messages.attachments.get`, as for
+/// a file of the mail.
+fn load(mut s: fax.app.State, message: str, part: fax.gmail.Attachment, fresh: bool) needs { fax.app.World } {
+    match s.invite.parts.get_cloned(message) { .None => (), .Some(.Failed) => if !fresh { return }, _ => return }
+    let now: Read = if part.size > fax.ics.MAX_BYTES { .Unreadable } else if part.body is .Data(bytes) { read(bytes) } else if s.session.on {
+        s.work.push(.Invite(.Load { message: message.clone(), part: part.clone() }))
+        .Loading
+    } else { return }
+    s.invite.parts.insert(message.clone(), now)
+}
+
+/// Find the event of the invite in the calendar, once per session.
+fn find(mut s: fax.app.State, invite: fax.ics.Invite, fresh: bool) {
+    if invite.method != .Request || invite.instance || invite.uid.is_empty() || s.invite.scope_on != .Some(true) { return }
+    match s.invite.events.get_cloned(invite.uid) { .None => (), .Some(.Failed(_)) => if !fresh { return }, _ => return }
+    let now: fax.ui_invite.Lookup = if s.is_demo() {
+        // The event is in the calendar, with the answer of the part.
+        let answer: fax.ics.Answer = .NeedsAction
+        for a in invite.attendees { if fax.ui_invite.same(s.me, a.email) { answer = a.answer; break } }
+        .Found(.Event(fax.calendar.Event { id: "demo-${invite.uid}", email: s.me.clone(), answer }))
+    } else if s.session.on {
+        s.work.push(.Invite(.Find { uid: invite.uid.clone() }))
+        .Looking
+    } else { return }
+    s.invite.events.insert(invite.uid.clone(), now)
+}
+
+/// The event of the invite in the calendar.
+fn event_of(s: fax.app.State, invite: fax.ics.Invite) -> Option<fax.calendar.Event> {
+    if s.invite.events.get_cloned(invite.uid) is .Some(.Found(.Event(event))) { .Some(event.clone()) } else { .None }
+}
+
+/// The start and the end of the invite, with the times of its event in the calendar.
+fn times(s: fax.app.State, invite: fax.ics.Invite) -> (Option<fax.ics.When>, Option<fax.ics.When>) {
+    let (start, end): (Option<i64>, Option<i64>) = if event_of(s, invite) is .Some(e) { (e.start, e.end) } else { (.None, .None) }
+    (fax.ui_invite.placed(invite.start, start), fax.ui_invite.placed(invite.end, end))
+}
+
+/// Get the events of the day of the invite, once per session.
+fn ask_day(mut s: fax.app.State, message: str, invite: fax.ics.Invite, fresh: bool) needs { fax.app.World } {
+    if invite.method != .Request || s.invite.scope_on != .Some(true) { return }
+    match s.invite.agendas.get_cloned(message) { .None => (), .Some(.Failed) => if !fresh { return }, _ => return }
+    let (start, end) = times(s, invite)
+    let .Some(span) = fax.ui_invite.invite_span(start, end) else { return }
+    let now: Agenda = if s.is_demo() { .Ready(fax.demo.agenda(span)) } else if s.session.on {
+        let (from, to) = fax.ui_invite.day_bounds(fax.ui_invite.agenda_day(span))
+        s.work.push(.Invite(.Day { message: message.clone(), from, to }))
+        .Loading
+    } else { return }
+    s.invite.agendas.insert(message.clone(), now)
+}
+
+// ---- the answer ----
+
+/// The invite of the open thread and its event, when the card has the answer control.
+fn answerable(s: fax.app.State) -> Option<(fax.ics.Invite, fax.calendar.Event)> {
+    let (_, invite) = open_invite(s)?
+    let lookup = s.invite.events.get_cloned(invite.uid)
+    if !(fax.ui_invite.answering(invite, s.invite.scope_on, lookup) is .Some(.Buttons(_))) { return .None }
+    let event = event_of(s, invite)?
+    .Some((invite, event))
+}
+
+pub fn update(mut s: fax.app.State, m: Msg, mut cmds: ui.Cmds<fax.app.Msg>) needs { fax.app.World } {
+    match m {
+        .Answer(a) => answer(mut s, a)
+        .OpenNote => {
+            let .Some((invite, event)) = answerable(s) else { return }
+            if !(s.invite.note is .Some(n) && n.uid == invite.uid) { s.invite.note = .Some(Field { uid: invite.uid.clone(), text: event.comment.clone() }) }
+            cmds.focus(ui.key("root").child("main").child("around").child("panel").child("detail").child("head").child("invite").child("parts").child("event").child("column").child("note").child("field"))
+        }
+        .Note(text) => if s.invite.note is .Some(n) { s.invite.note = .Some(Field { uid: n.uid.clone(), text: text.clone() }) }
+        .SendNote => {
+            let .Some((_, event)) = answerable(s) else { return }
+            if event.answer == .NeedsAction { s.mail.status = "Choose Yes, Maybe or No to send the note." } else { answer(mut s, event.answer) }
+        }
+        .Demo(d) => demo(mut s, d)
+    }
+}
+
+/// Send the answer for the invite of the open thread, with the text of the open field of the note,
+/// or else the note from before. The card shows both at once.
+fn answer(mut s: fax.app.State, a: fax.ics.Answer) {
+    let .Some((invite, event)) = answerable(s) else { return }
+    if s.invite.busy is .Some(_) { return }
+    let note: str = if s.invite.note is .Some(n) && n.uid == invite.uid { n.text.trim().clone() } else { event.comment.clone() }
+    s.invite.note = .None
+    if event.answer == a && event.comment == note { return }
+    if s.is_demo() { s.mail.status = "${fax.ui_invite.label(a)} (demo)" } else if s.session.on {
+        s.invite.busy = .Some(Busy { uid: invite.uid.clone(), answer: event.answer, note: event.comment.clone() })
+        s.work.push(.Invite(.Answer { event: event.clone(), answer: a, note: note.clone() }))
+    } else { return }
+    set(mut s, invite.uid, a, note)
+}
+
+fn demo(mut s: fax.app.State, d: Demo) needs { fax.app.World } {
+    let .Some(all) = s.fixture.take() else { return }
+    match d {
+        .Add => all.push(fax.demo.invite(s.now))
+        .AddWithAgenda => all.push(fax.demo.invite_with_agenda(s.now))
+        .AddOtherZone => all.push(fax.demo.invite_other_zone(s.now))
+        .AddCancelled => all.push(fax.demo.cancelled_invite(s.now))
+        _ => ()
+    }
+    all.sort_by_key { t => 0 - t.last().date }
+    s.fixture = .Some(all)
+    let open = open_invite(s)
+    match d {
+        .Add => s.sync()
+        .AddWithAgenda => s.sync()
+        .AddOtherZone => s.sync()
+        .AddCancelled => s.sync()
+        .NoScope => s.invite.scope_on = .Some(false)
+        _ => {
+            let .Some((message, invite)) = open else { return }
+            let now: Option<Agenda> = match d { .DayEmpty => .Some(.Ready([])), .DayLoading => .Some(.Loading), .DayFailed => .Some(.Failed), .ApiOff => .Some(.Failed), _ => .None }
+            if now is .Some(a) { s.invite.agendas.insert(message, a.clone()) }
+            let found: Option<fax.ui_invite.Lookup> = match d {
+                .Missing => .Some(.Found(.Missing))
+                .ApiOff => .Some(.Failed(.Http(403, "accessNotConfigured")))
+                .Optional => if event_of(s, invite) is .Some(e) { .Some(.Found(.Event(fax.calendar.Event { optional: true, ..e.clone() }))) } else { .None }
+                _ => .None
+            }
+            if found is .Some(l) { s.invite.events.insert(invite.uid.clone(), l.clone()) }
+        }
+    }
+}
+
+/// Escape. The result is true when the field of the note closed.
+pub fn close(mut s: fax.app.State) -> bool { s.invite.note.take() is .Some(_) }
+
+/// The keys while no dialog is open and a list shows.
+pub fn keys(s: fax.app.State, mut v: ui.View<fax.app.Msg>) {
+    if answerable(s) is .None { return }
+    let shift = ui.Mods { shift: true }
+    v.key(.Char { ch: 'a' }, shift, .Invite(.Answer(.Accepted)))
+    v.key(.Char { ch: 't' }, shift, .Invite(.Answer(.Tentative)))
+    v.key(.Char { ch: 'n' }, shift, .Invite(.Answer(.Declined)))
+    v.key(.Char { ch: 'c' }, shift, .Invite(.OpenNote))
+}
+
+// ---- the layout ----
+
+/// All that the card shows. The place of the web view needs the height of the card before the
+/// drawing, so the texts that wrap have their lines here.
+struct Card {
+    title: str
+    title_w: f32
+    cancelled: bool
+    /// The short month and the day.
+    tile: Option<(str, str)>
+    time: Vec<str>
+    location: str
+    guests: Vec<fax.ui_invite.Guest>
+    more: u64
+    /// The widths of the chips, and their rows.
+    chips: Vec<f32>
+    chip_rows: Vec<(u64, u64)>
+    optional: bool
+    /// The answer control, or the lines of the note in its place.
+    chosen: Option<fax.ics.Answer>
+    lines: Vec<str>
+    api_url: Option<str>
+    busy: bool
+    /// The rows of the control: the choice, the button of the note, "Sending…".
+    controls: Vec<(u64, u64)>
+    field: Option<str>
+    comment: str
+    day: Option<Day>
+    /// The width of the event with its tile, and of its column.
+    w: f32
+    column: f32
+    /// The agenda is beside the event.
+    beside: bool
+    h: f32
+}
+
+struct Day { heading: str, rows: Vec<fax.ui_invite.Row>, note: Vec<str>, w: f32 }
+
+const GAP: f32 = 9.75
+const MINI: f32 = 120.0 / 7.0
+/// The width of an icon before a line, with its gap.
+const ICON: f32 = 19.5
+const TILE: f32 = 44.0
+const TILE_H: f32 = 55.0
+
+fn width(text: str, pt: f32, face: u8) -> f32 needs { fax.os.Desktop } { std.f32.ceil(fax.os.Desktop.text_width(text, pt, face)) }
+
+/// The lines of `text` in `room`.
+pub fn lines(text: str, room: f32, pt: f32, face: u8) -> Vec<str> needs { fax.os.Desktop } {
+    let out: Vec<str> = []
+    for l in fax.text_area.wrap(text, room, { t => fax.os.Desktop.text_width(t, pt, face) }) { out.push(text[l.0..l.1].trim().clone()) }
+    out
+}
+
+fn card_of(s: fax.app.State, message: str, invite: fax.ics.Invite) -> Option<Card> needs { fax.app.World } {
+    let answering = fax.ui_invite.answering(invite, s.invite.scope_on, s.invite.events.get_cloned(invite.uid))?
+    let event = event_of(s, invite)
+    let title: str = if invite.summary.is_empty() { "Event without a title" } else { invite.summary.clone() }
+    let (start, end) = times(s, invite)
+    let span = fax.ui_invite.invite_span(start, end)
+    let day: Option<Day> = .None
+    let tile: Option<(str, str)> = .None
+    if span is .Some(x) {
+        let d = fax.ui_invite.agenda_day(x)
+        tile = .Some((std.time.month_short(d.month).upper(), "${d.day.to_u64()}"))
+        if s.invite.agendas.get_cloned(message) is .Some(agenda) {
+            let heading = "${std.time.weekday_long(std.time.weekday(d))}, ${d.day.to_u64()} ${std.time.month_long(d.month)}"
+            let rows: Vec<fax.ui_invite.Row> = if agenda is .Ready(items) { fax.ui_invite.rows(items, invite.uid, title, x) } else { [] }
+            let note: str = match agenda {
+                .Loading => "Loading your day…"
+                .Failed => "Fax could not load your calendar for this day."
+                .Ready(_) => if rows.len() == 1 { "No other events" } else { "" }
+            }
+            day = .Some(Day { heading, rows, note: [note], w: 0.0 })
+        }
+    }
+    // The event has a basis of 292 points and 62 % of the rest, the agenda has 220 and 38 %.
+    let inner = fax.draw.column(s).1 - 2.0 * GAP - 2.0
+    let rest = inner - 292.0 - 220.0 - GAP
+    let beside = day is .Some(_) && rest >= 0.0
+    let w = if beside { 292.0 + rest * 0.62 } else { inner }
+    if day is .Some(d) {
+        let own = if beside { 220.0 + rest * 0.38 } else { inner }
+        day = .Some(Day { w: own, note: if d.note[0].is_empty() { [] } else { lines(d.note[0], own - 13.0, 12.0, ui.FACE_REGULAR) }, ..d.clone() })
+    }
+    let column = w - (if tile is .Some(_) { TILE + GAP } else { 0.0 })
+
+    let time = lines(fax.ics.time_text(start, end), column - ICON, 14.0, ui.FACE_REGULAR)
+    if time.len() == 1 && time[0].is_empty() { time = [] }
+    let me: str = if event is .Some(e) { e.email.clone() } else { s.me.clone() }
+    let (guests, more) = fax.ui_invite.guests(invite, me, if event is .Some(e) { .Some(e.answer) } else { .None })
+    let chips: Vec<f32> = []
+    for g in guests { chips.push(std.num.min(27.25 + width(g.name, 12.0, ui.FACE_REGULAR) + (if g.organizer { 3.25 + width("· organizer", 12.0, ui.FACE_REGULAR) } else { 0.0 }), column - ICON)) }
+    if guests.is_empty() { more = 0 }
+    if more > 0 { chips.push(12.0 + width("$more more", 12.0, ui.FACE_REGULAR)) }
+    let chip_rows = fax.control.wrapped(chips, 3.25, column - ICON)
+
+    let comment: str = if event is .Some(e) { e.comment.clone() } else { "" }
+    let field: Option<str> = if s.invite.note is .Some(n) && n.uid == invite.uid { .Some(n.text.clone()) } else { .None }
+    let busy = s.invite.busy is .Some(b) && b.uid == invite.uid
+    let chosen: Option<fax.ics.Answer> = .None
+    let api_url: Option<str> = .None
+    let note_lines: Vec<str> = []
+    let controls: Vec<(u64, u64)> = []
+    match answering {
+        .Note(note) => {
+            note_lines = lines(note, column, 12.0, ui.FACE_REGULAR)
+            if note == fax.ui_invite.API_OFF { api_url = .Some(fax.setup.api_url(fax.setup.CALENDAR_API, fax.setup.project(s))) }
+        }
+        .Buttons(a) => {
+            chosen = .Some(a)
+            let choice: f32 = 6.0
+            for label in ["Yes", "Maybe", "No"] { choice += 22.0 + width(label, 14.0, ui.FACE_MEDIUM) }
+            let widths: Vec<f32> = [choice]
+            if field is .None { widths.push(43.0 + width(note_label(comment), 14.0, ui.FACE_MEDIUM)) }
+            if busy { widths.push(width("Sending…", 14.0, ui.FACE_REGULAR)) }
+            controls = fax.control.wrapped(widths, 6.5, column)
+        }
+    }
+
+    // The height. The lines of the event have a gap of 6.5 points.
+    let h: f32 = 20.0
+    for _ in time { h += 20.0 }
+    if !time.is_empty() { h += 6.5 }
+    if !invite.location.is_empty() { h += 26.5 }
+    if !chip_rows.is_empty() { h += 6.5 + chip_rows.len().to_f32() * 25.25 - 3.25 }
+    if event is .Some(e) && e.optional { h += 26.5 }
+    h += 6.5 + 3.25 + note_lines.len().to_f32() * MINI + (if api_url is .Some(_) { 3.25 + MINI } else { 0.0 })
+    if !controls.is_empty() { h += controls.len().to_f32() * 38.5 - 6.5 }
+    if field is .Some(_) { h += 6.5 + 32.0 + 3.25 + MINI } else if !comment.is_empty() { h += 26.5 }
+    if tile is .Some(_) { h = std.num.max(h, TILE_H) }
+    if day is .Some(d) {
+        let agenda = 23.25 + d.rows.len().to_f32() * 27.25 + (if d.note.is_empty() { 0.0 } else { 3.25 + d.note.len().to_f32() * MINI })
+        h = if beside { std.num.max(h, agenda) } else { h + GAP + agenda }
+    }
+    .Some(Card {
+        title_w: width(title, 14.0, ui.FACE_SEMIBOLD), title, cancelled: invite.method == .Cancel, tile, time, location: invite.location.clone()
+        guests, more, chips, chip_rows, optional: event is .Some(e) && e.optional
+        chosen, lines: note_lines, api_url, busy, controls, field, comment, day, w, column, beside, h: h + 2.0 * GAP + 2.0
+    })
+}
+
+fn note_label(comment: str) -> str { if comment.is_empty() { "Add note…" } else { "Edit note…" } }
+
+/// The height of the card, with the gap above it.
+pub fn height(s: fax.app.State) -> f32 {
+    let .Some(c) = s.invite.card else { return 0.0 }
+    c.h + GAP
+}
+
+// ---- the drawing ----
+
+/// The card below the subject. `height` must give its height.
+pub fn card(s: fax.app.State, q: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    let .Some(c) = s.invite.card else { return }
+    let p = fax.draw.over(s.palette(), q.elevated)
+    let style = v.style(ui.Style { bg: .Some(p.elevated), border: .Some(p.border), border_w: 1.0, radius: fax.theme.RADIUS_8 })
+    v.col("invite", ui.Box { w: .Fill, h: .Fixed(c.h), style, pad: ui.Insets.all(GAP + 1.0) }) { mut v =>
+        if c.beside { v.row("parts", ui.Box { w: .Fill, h: .Fill, gap: GAP }) { mut v => parts(c, p, mut v) } }
+        else { v.col("parts", ui.Box { w: .Fill, h: .Fill, gap: GAP }) { mut v => parts(c, p, mut v) } }
+    }
+}
+
+fn parts(c: Card, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    v.row("event", ui.Box { w: .Fixed(c.w), h: .Hug, gap: GAP }) { mut v =>
+        if c.tile is .Some((month, day)) {
+            let style = v.style(ui.Style { bg: .Some(p.panel), border: .Some(p.border), border_w: 1.0, radius: fax.theme.RADIUS_8 })
+            v.col("tile", ui.Box { w: .Fixed(TILE), h: .Fixed(TILE_H), align: .Center, pad: ui.Insets { top: 6.0 }, style }) { mut v =>
+                v.row("month", fax.draw.slot(TILE, 16.0)) { mut v => fax.draw.text(mut v, "text", month, fax.draw.Ink { color: p.text_tertiary, pt: fax.theme.TEXT_MICRO, face: ui.FACE_SEMIBOLD }) }
+                v.row("day", fax.draw.slot(TILE, 26.0)) { mut v => fax.draw.text(mut v, "text", day, fax.draw.Ink { color: if c.cancelled { p.text_secondary } else { p.text }, pt: fax.theme.TEXT_TITLE, face: ui.FACE_SEMIBOLD }) }
+            }
+        }
+        v.col("column", ui.Box { w: .Fixed(c.column), h: .Hug, gap: 6.5 }) { mut v => event(c, p, mut v) }
+    }
+    if c.day is .Some(d) { agenda(d, p, mut v) }
+}
+
+/// An icon and one line.
+fn line(mut v: ui.View<fax.app.Msg>, p: fax.theme.Palette, icon: str, text: str, room: f32) {
+    let ink = fax.draw.Ink { color: p.text_secondary }
+    v.row(icon, ui.Box { w: .Fill, h: .Fixed(20.0), gap: 6.5, align: .Center }) { mut v =>
+        fax.draw.icon(mut v, "icon", icon, fax.draw.ICON, p.text_tertiary)
+        fax.draw.text(mut v, "text", fax.draw.fit(mut v, text, ink, room - ICON), ink)
+    }
+}
+
+fn event(c: Card, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    let ink = fax.draw.Ink { color: if c.cancelled { p.text_secondary } else { p.text }, face: ui.FACE_SEMIBOLD }
+    let bare = c.tile is .None
+    v.row("title", ui.Box { w: .Fill, h: .Fixed(20.0), gap: 6.5, align: .Center }) { mut v =>
+        if bare { fax.draw.icon(mut v, "icon", if c.cancelled { "calendar-x" } else { "calendar" }, fax.draw.ICON, p.text_tertiary) }
+        let room = c.column - (if bare { ICON } else { 0.0 })
+        v.stack("text", ui.Box { w: .Fixed(room), h: .Fixed(20.0) }) { mut v =>
+            v.row("line", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v => fax.draw.text(mut v, "text", fax.draw.fit(mut v, c.title, ink, room), ink) }
+            if c.cancelled {
+                let strike = v.style(ui.Style { bg: .Some(p.text_secondary) })
+                v.col("strike", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { top: 10.0 } }) { mut v => v.col("line", ui.Box { w: .Fixed(std.num.min(c.title_w, room)), h: .Fixed(1.0), style: strike }) { mut _v => () } }
+            }
+        }
+    }
+    // The time wraps: the time in the zone of the event is at its end.
+    if !c.time.is_empty() {
+        v.row("time", ui.Box { w: .Fill, h: .Hug, gap: 6.5 }) { mut v =>
+            v.row("icon", fax.draw.slot(fax.draw.ICON, 20.0)) { mut v => fax.draw.icon(mut v, "icon", "clock", fax.draw.ICON, p.text_tertiary) }
+            column(mut v, "lines", c.time, 20.0, fax.draw.Ink { color: p.text_secondary })
+        }
+    }
+    if !c.location.is_empty() { line(mut v, p, "map-pin", c.location, c.column) }
+    if !c.chip_rows.is_empty() { guests(c, p, mut v) }
+    if c.optional { line(mut v, p, "user-round", "Your attendance is optional", c.column) }
+    v.col("footer", ui.Box { w: .Fill, h: .Hug, gap: if c.chosen is .Some(_) { 6.5 } else { 3.25 }, pad: ui.Insets { top: 3.25 } }) { mut v =>
+        if c.chosen is .Some(chosen) { control(c, chosen, p, mut v); return }
+        column(mut v, "note", c.lines, MINI, fax.draw.Ink { color: p.text_tertiary, pt: 12.0 })
+        if c.api_url is .Some(url) { fax.control.link(mut v, p, "calendar-api-on", "Turn on the Google Calendar API", url, 12.0) }
+    }
+    if c.field is .Some(text) {
+        v.col("note", ui.Box { w: .Fill, h: .Hug, gap: 3.25 }) { mut v =>
+            fax.control.field(mut v, p, "field", "Note to the organizer", text, { move t => .Invite(.Note(move t)) })
+            v.on_key(.Enter, ui.Mods {}, .Invite(.SendNote))
+            column(mut v, "help", ["↵ sends it with your answer"], MINI, fax.draw.Ink { color: p.text_tertiary, pt: 12.0 })
+        }
+    } else if !c.comment.is_empty() { line(mut v, p, "message-square-text", "Your note: ${c.comment}", c.column) }
+}
+
+/// Lines of text with this height.
+fn column(mut v: ui.View<fax.app.Msg>, key: str, all: Vec<str>, h: f32, ink: fax.draw.Ink) {
+    v.col(key, ui.Box { w: .Fill, h: .Hug }) { mut v =>
+        for i in 0..all.len() { v.row("$i", ui.Box { w: .Fill, h: .Fixed(h), align: .Center }) { mut v => fax.draw.text(mut v, "text", all[i], ink) } }
+    }
+}
+
+/// The people of the invite as chips, each with a badge for the answer.
+fn guests(c: Card, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    v.row("guests", ui.Box { w: .Fill, h: .Hug, gap: 6.5 }) { mut v =>
+        v.row("icon", fax.draw.slot(fax.draw.ICON, 22.0)) { mut v => fax.draw.icon(mut v, "icon", "users", fax.draw.ICON, p.text_tertiary) }
+        v.col("chips", ui.Box { w: .Fill, h: .Hug, gap: 3.25 }) { mut v =>
+            let style = v.style(ui.Style { bg: .Some(p.selected), radius: fax.theme.RADIUS_6 })
+            let quiet = fax.draw.Ink { color: p.text_secondary, pt: 12.0 }
+            let ink = fax.draw.Ink { color: p.text, pt: 12.0 }
+            for (from, to) in c.chip_rows {
+                v.row("row $from", ui.Box { w: .Fill, h: .Fixed(22.0), gap: 3.25 }) { mut v =>
+                    for i in from..to {
+                        v.row("chip $i", ui.Box { w: .Fixed(c.chips[i]), h: .Fixed(22.0), gap: 3.25, align: .Center, pad: ui.Insets.xy(6.0, 0.0), style }) { mut v =>
+                            if i == c.guests.len() { fax.draw.text(mut v, "more", "${c.more} more", quiet); return }
+                            let g: view fax.ui_invite.Guest = c.guests[i]
+                            let (icon, color) = match g.answer {
+                                .Accepted => ("circle-check", p.green)
+                                .Tentative => ("circle-question-mark", p.text_tertiary)
+                                .Declined => ("circle-x", p.destructive_text)
+                                .NeedsAction => ("circle-dashed", p.text_quaternary)
+                            }
+                            fax.draw.icon(mut v, "badge", icon, 12.0, color)
+                            let room = c.chips[i] - 26.25 - (if g.organizer { 3.25 + v.measure_text("· organizer", fax.draw.font(quiet)) } else { 0.0 })
+                            fax.draw.text(mut v, "name", fax.draw.fit(mut v, g.name, ink, room), ink)
+                            if g.organizer { fax.draw.text(mut v, "organizer", "· organizer", quiet) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Yes, Maybe and No, and the button of the note. While an answer is on its way they do nothing.
+fn control(c: Card, chosen: fax.ics.Answer, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    let label = note_label(c.comment)
+    for (from, to) in c.controls {
+        v.row("row $from", ui.Box { w: .Fill, h: .Fixed(32.0), gap: 6.5, align: .Center }) { mut v =>
+            for i in from..to {
+                if i == 0 {
+                    fax.control.segments(mut v, p, "answers", { mut v =>
+                        let all: [(fax.ics.Answer, str, str); 3] = [(.Accepted, "Yes", "⇧A"), (.Tentative, "Maybe", "⇧T"), (.Declined, "No", "⇧N")]
+                        for (a, text, key) in all {
+                            fax.control.segment(mut v, p, text, chosen == a, if c.busy { .Nothing } else { .Invite(.Answer(a)) }, { mut _v => () }, 14.0, 11.0)
+                            fax.draw.tip(mut v, text, key)
+                        }
+                    })
+                } else if i == 1 && c.field is .None {
+                    let b = fax.control.Button { label: label.clone(), icon: "message-square-text", look: if c.busy { .Ghost } else { .Outline } }
+                    fax.control.button(mut v, p, "invite-note", b, if c.busy { .Nothing } else { .Invite(.OpenNote) })
+                    fax.draw.tip(mut v, label, "⇧C")
+                } else { fax.draw.text(mut v, "sending", "Sending…", fax.draw.Ink { color: p.text_tertiary }) }
+            }
+        }
+    }
+}
+
+/// The agenda of the day of the invite: the heading, then the rows.
+fn agenda(d: Day, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    v.col("agenda", ui.Box { w: .Fixed(d.w), h: .Hug, gap: 3.25 }) { mut v =>
+        v.row("heading", ui.Box { w: .Fill, h: .Fixed(23.25), pad: ui.Insets { left: 6.5, right: 6.5 } }) { mut v =>
+            v.row("line", ui.Box { w: .Fill, h: .Fixed(20.0), align: .Center }) { mut v => fax.draw.text(mut v, "text", d.heading, fax.draw.Ink { color: p.text, face: ui.FACE_SEMIBOLD }) }
+        }
+        for i in 0..d.rows.len() { row(d.rows[i], i, d.w, p, mut v) }
+        if !d.note.is_empty() {
+            v.row("note", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(6.5, 0.0) }) { mut v => column(mut v, "lines", d.note, MINI, fax.draw.Ink { color: p.text_tertiary, pt: 12.0 }) }
+        }
+    }
+}
+
+/// A row of the agenda: a bar in the color of the kind, the time and the title. The invite has a
+/// hatched fill, a conflict is red, and the other events have the accent color.
+fn row(r: fax.ui_invite.Row, i: u64, w: f32, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    let color = if r.kind == .Conflict { p.red } else { p.blue }
+    let own = r.kind == .Invite
+    let fill: Option<ui.Color> = if own { .None } else { .Some(ui.Color.over_srgb(p.elevated, color, 0.14)) }
+    let style = v.style(ui.Style { bg: fill, radius: fax.theme.RADIUS_6 })
+    v.stack("event $i", ui.Box { w: .Fill, h: .Fixed(24.0), style }) { mut v =>
+        if own { hatch(mut v, w, ui.Color.over_srgb(p.elevated, color, 0.45)) }
+        v.row("line", ui.Box { w: .Fill, h: .Fill, gap: 6.5, align: .Center, pad: ui.Insets { left: 3.25, right: 6.5 } }) { mut v =>
+            let bar = v.style(ui.Style { bg: .Some(color), radius: 1.5 })
+            v.col("bar", ui.Box { w: .Fixed(3.0), h: .Fixed(14.0), style: bar }) { mut _v => () }
+            v.row("time", ui.Box { w: .Hug, min_w: 44.0, h: .Hug }) { mut v => fax.draw.text(mut v, "text", r.time, fax.draw.Ink { color: if r.kind == .Conflict { p.destructive_text } else { p.text_tertiary }, pt: 12.0 }) }
+            let ink = fax.draw.Ink { color: p.text, pt: 12.0, face: if own { ui.FACE_MEDIUM } else { ui.FACE_REGULAR } }
+            let title: str = if r.title.is_empty() { "Event without a title" } else { r.title.clone() }
+            fax.draw.text(mut v, "title", fax.draw.fit(mut v, title, ink, w - 69.75), ink)
+        }
+    }
+}
+
+/// The space of the round corners of a row at `x`.
+fn corner(x: f32, w: f32) -> f32 {
+    let r = fax.theme.RADIUS_6
+    let d = r - std.num.min(std.num.min(x, w - x), r)
+    r - std.f32.sqrt(r * r - d * d)
+}
+
+/// Lines from the bottom left to the top right.
+fn hatch(mut v: ui.View<fax.app.Msg>, w: f32, ink: ui.Color) {
+    v.canvas("hatch", ui.Size { w, h: 24.0 }) { mut c, _ =>
+        let x: f32 = 3.0
+        while x < w + 24.0 {
+            // From (x - 24, 24) to (x, 0), inside of the row.
+            let from = std.num.max(x - 24.0, 0.0)
+            let to = std.num.min(x, w)
+            while from < to && x - from > 24.0 - corner(from, w) { from += 0.5 }
+            while to > from && x - to < corner(to, w) { to -= 0.5 }
+            c.line(ui.canvas.Pt.new(from, x - from), ui.canvas.Pt.new(to, x - to), ui.canvas.StrokeStyle { width: 0.9, ink })
+            x += 3.0
+        }
+    }
+}
+
+/// The row "Answers to invites" of the settings page.
+pub fn setting(s: fax.app.State, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    let on = s.invite.scope_on == .Some(true)
+    let help: str = match s.invite.scope_on {
+        .Some(true) => "On. Yes, Maybe and No on an invite go to Google Calendar, and the organizer gets the answer."
+        .Some(false) => "Off. Sign in again to turn it on. Until then, an invite shows the event without the answer buttons."
+        .None => "Off. Fax did not check the permission for Google Calendar yet."
+    }
+    fax.settings.row(mut v, p, fax.settings.Row { icon: if on { "calendar-check" } else { "calendar-off" }, title: "Answers to invites", help }, { mut _v => () }, { mut _v => () })
+}

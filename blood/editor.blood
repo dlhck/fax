@@ -1,0 +1,317 @@
+/// The message editor. Its document is in a page (`editor.js`, `editor.css`), and `editor_mac.m`
+/// has the web view of the page. The state here queues scripts for the page and reads its messages.
+namespace fax.editor
+
+/// The parts of the message: the body, the signature and the quote.
+@derive(Eq, Show)
+pub struct Parts {
+    /// The body.
+    text: str = ""
+    html: str = ""
+    /// The body has no text. The signature does not count.
+    empty: bool = false
+    /// The quote, as text and HTML.
+    quote: Option<(str, str)> = .None
+    /// The quote is open in the editor. A draft keeps it.
+    open: bool = false
+    /// The signature, as text and HTML. `fax.signature.append` sets it.
+    signature: Option<(str, str)> = .None
+    /// The signature goes below the quote.
+    below: bool = false
+}
+
+/// The text and the HTML part of the mail: the body, then the signature and the quote, or
+/// the quote and the signature.
+pub fn Parts.mail(parts: Parts) -> (str, str) {
+    let text = parts.text.clone()
+    let html = parts.html.clone()
+    if parts.below { push(mut text, mut html, parts.quote) }
+    if parts.signature is .Some(signature) {
+        text.push("\n\n-- \n${signature.0}")
+        // Gmail web marks the signature with this class, and a draft finds it with it.
+        html.push("${fax.drafts.SIGNATURE_START}${signature.1}</div>")
+    }
+    if !parts.below { push(mut text, mut html, parts.quote) }
+    (text, html)
+}
+
+priv fn push(mut text: str, mut html: str, part: Option<(str, str)>) {
+    if part is .Some(p) {
+        text.push(p.0)
+        html.push(p.1)
+    }
+}
+
+/// Where an editor is. It decides the space around the text and the placeholder.
+@derive(Copy, Eq, Show)
+pub enum Kind { Compose, Reply, Signature }
+
+/// Why the app asked for the parts.
+@derive(Copy, Eq, Show)
+pub enum Ask { Send, Save, Body }
+
+/// What the page tells the app.
+@derive(Eq, Show)
+pub enum Told {
+    /// The user changed the document.
+    Edited
+    /// The page got the keys.
+    Focused
+    Escape
+    /// A step along the fields of the dialog: 1 or -1.
+    Tab(i64)
+    /// `⌘K`, with the address of the link at the caret.
+    Link(Option<str>)
+    /// The parts for a send.
+    Output(Parts)
+    /// The parts for a save.
+    Snapshot(Parts)
+    /// The body as Markdown, for a template.
+    Body(str)
+    /// The user pressed a key of the app with `⌘` in the page.
+    Command { key: str, shift: bool }
+    /// Files from the open panel, or dropped on the page.
+    Files(Vec<str>)
+}
+
+/// The signature and the quote of the document. The page of the editor holds the document, and
+/// it has the same flags. Its `key` and `empty` messages replace the values here.
+@derive(Eq, Show)
+pub struct Editor {
+    kind: Kind = .Compose
+    /// The scripts that the page did not run yet.
+    scripts: Vec<str> = Vec.new<str>()
+    /// The app asked for the parts, in this order. The page answers in the order of the requests.
+    asked: Vec<Ask> = Vec.new<Ask>()
+    /// The height of the content.
+    height: f32 = 0.0
+    /// The last signature that went to the page. The page tells at a send if it still has it as it was.
+    given: Option<fax.signature.Signature> = .None
+    /// The body has no text.
+    empty: bool = true
+    /// The signature that the app gave to the document.
+    signature: Option<fax.signature.Signature> = .None
+    /// The default signature of the message. A second `⌘⇧S` puts it back.
+    default_signature: Option<fax.signature.Signature> = .None
+    /// The key of the signature in the document, or `.None` without a signature.
+    key: Option<str> = .None
+    /// The signature is below the quote.
+    below: bool = false
+    /// The document got a signature, or the user removed it.
+    settled: bool = false
+    /// The user removed the signature.
+    removed: bool = false
+    /// The user chose the signature in the menu.
+    chosen: bool = false
+    /// The quote that the app gave to the document.
+    quote: Option<fax.reply.Quote> = .None
+    /// The document got a quote, or the user removed it.
+    quoted: bool = false
+}
+
+/// `text` as a JavaScript string. It cannot end a script element.
+pub fn js_string(text: str) -> str {
+    std.json.Value.encode(.Str(text.clone())).replace("<", "\\u003c").replace("\u{2028}", "\\u2028").replace("\u{2029}", "\\u2029")
+}
+
+/// The HTML and the key of a signature as arguments for the page.
+fn args(signature: Option<fax.signature.Signature>) -> str {
+    let .Some(s) = signature else { return "null, null" }
+    "${js_string(s.html)}, ${js_string(s.key)}"
+}
+
+pub fn Editor.run(mut editor: Editor, script: str) { editor.scripts.push(script.clone()) }
+
+/// The colors and the sizes of the app as custom properties of the page.
+pub fn properties(kind: Kind, p: fax.theme.Palette) -> str {
+    let (padding, placeholder) = match kind {
+        .Compose => ("16px 24px 24px", "Write your message. Markdown works.")
+        .Signature => ("12px 16px 16px", "Write the signature. Markdown works.")
+        // The reply box has the edges of the mail column, as the card of an HTML mail has.
+        .Reply => ("6px 6px 8px", "Write a reply…")
+    }
+    let css = ":root { color-scheme: ${if p.dark { "dark" } else { "light" }}; --padding: $padding; --placeholder: ${js_string(placeholder)}; --size: 14px; --line: 21px; --invert: ${p.scheme().invert()};"
+    let scheme = p.scheme()
+    let colors: Vec<(str, ui.Color)> = [
+        ("bg", p.elevated), ("text", p.text), ("secondary", p.text_secondary), ("tertiary", p.text_tertiary), ("faint", p.text_quaternary)
+        ("border", p.border_strong), ("code-border", p.border), ("link", p.brand_text), ("scrollbar", p.scrollbar)
+        ("selection", p.brand.with_alpha(0.36)), ("code", p.code), ("accent", p.accent)
+        // The dark filter of the signature makes these colors those of the editor.
+        ("signature-bg", scheme.dark_source(p.elevated)), ("signature-text", scheme.dark_source(p.text_secondary)), ("signature-link", scheme.dark_source(p.brand_text))
+    ]
+    for c in colors { css.push(" --${c.0}: ${fax.theme.css(c.1)};") }
+    css.push(" }")
+    css
+}
+
+/// The page takes the colors of `p`.
+pub fn Editor.style(mut editor: Editor, p: fax.theme.Palette) {
+    editor.run("fax.style(${js_string(properties(editor.kind, p))}, ${p.dark})")
+}
+
+/// Ask for the parts. They come as `Told`.
+pub fn Editor.ask(mut editor: Editor, ask: Ask) {
+    editor.asked.push(ask)
+    editor.run("fax.send()")
+}
+
+/// Insert `markdown` at the caret, as a paste of its HTML.
+pub fn Editor.insert(mut editor: Editor, markdown: str) { editor.run("fax.insert(${js_string(fax.markdown.to_html(markdown))})") }
+
+/// Initialize the body with plain text. The page tells no edit for it.
+pub fn Editor.set_plain_body(mut editor: Editor, body: str) {
+    editor.run("fax.setPlainBody(${js_string(body.replace("\r\n", "\n").replace("\r", "\n"))})")
+}
+
+/// Link the selection of the `⌘K` press. An empty URL removes the link.
+pub fn Editor.set_link(mut editor: Editor, url: str) { editor.run("fax.setLink(${js_string(url)})") }
+
+pub fn Editor.toggle_quote(mut editor: Editor) { editor.run("fax.toggleQuote()") }
+
+pub fn Editor.set_below(mut editor: Editor, below: bool) {
+    editor.below = below
+    editor.run("fax.setBelow($below)")
+}
+
+/// Start again with an empty document and `signature`. A send of the old content must not go out
+/// with the new one. A save of it still comes.
+pub fn Editor.reset(mut editor: Editor, signature: Option<fax.signature.Signature>, below: bool) {
+    // The page answers each request, so a send becomes a request without a use.
+    for i in 0..editor.asked.len() { if editor.asked[i] == .Send { editor.asked[i] = .Body } }
+    editor.set_below(below)
+    editor.run("fax.reset(${args(signature)})")
+    editor.empty = true
+    editor.settled = signature is .Some(_)
+    editor.removed = false
+    editor.chosen = false
+    editor.quote = .None
+    editor.quoted = false
+    editor.show(signature)
+    editor.given = signature.clone()
+    editor.default_signature = signature.clone()
+}
+
+/// Read a message of the page. A message of another form gives nothing.
+pub fn Editor.take(mut editor: Editor, message: str) -> Option<Told> {
+    let parsed: Option<std.json.Value> = try std.json.Value.parse(message)
+    let v = parsed?
+    let kind = fax.gmail.json_text(v, "t")
+    match kind {
+        "edit" => .Some(.Edited)
+        "changed" => { editor.empty = yes(v, "empty"); .None }
+        "height" => { editor.height = number(v, "px").to_f32(); .None }
+        "focus" => if yes(v, "on") { .Some(.Focused) } else { .None }
+        "key" => if fax.gmail.json_text(v, "key") == "escape" { .Some(.Escape) } else { .None }
+        "tab" => {
+            let _ = v.get_view("delta")?
+            .Some(.Tab(if number(v, "delta") < 0.0 { -1 } else { 1 }))
+        }
+        "link" => .Some(.Link(text_at(v, "url")))
+        "signature" => { editor.key = text_at(v, "key"); .None }
+        "output" => editor.parts(v)
+        "command" => .Some(.Command { key: fax.gmail.json_text(v, "key"), shift: yes(v, "shift") })
+        "files" => {
+            let paths: Vec<str> = []
+            for path in fax.gmail.json_list(v, "paths") { if path.as_str() is .Some(text) { paths.push(text.clone()) } }
+            .Some(.Files(paths))
+        }
+        _ => .None
+    }
+}
+
+fn yes(v: std.json.Value, name: str) -> bool { if v.get_view(name) is .Some(f) { f.as_bool() == .Some(true) } else { false } }
+fn number(v: std.json.Value, name: str) -> f64 { if v.get_view(name) is .Some(f) { f.as_f64() ?? 0.0 } else { 0.0 } }
+fn text_at(v: std.json.Value, name: str) -> Option<str> {
+    let found = v.get_view(name)?
+    let text = found.as_str()?
+    .Some(text.clone())
+}
+
+fn Editor.parts(mut editor: Editor, v: std.json.Value) -> Option<Told> {
+    let _ = (text_at(v, "html")?, text_at(v, "text")?, v.get_view("empty")?)
+    let ask = editor.asked.try_remove(0)?
+    if ask == .Body { return .Some(.Body(fax.gmail.json_text(v, "markdown"))) }
+    let parts = Parts { text: fax.gmail.json_text(v, "text"), html: fax.gmail.json_text(v, "html"), empty: yes(v, "empty"), below: editor.below }
+    if v.get_view("quote") is .Some(state) {
+        if state.is_object() && editor.quote is .Some(original) {
+            parts.quote = .Some(original.wrap(fax.gmail.json_text(state, "html"), fax.gmail.json_text(state, "text")))
+            parts.open = yes(state, "open")
+        }
+    }
+    if v.get_view("signature") is .Some(state) {
+        if text_at(v, "signature") == .Some("original") {
+            if editor.given is .Some(s) { fax.signature.append(mut parts, s.text, s.html) }
+        } else if text_at(state, "edited") is .Some(html) { fax.signature.append(mut parts, fax.signature.to_text(html), html) }
+    }
+    .Some(if ask == .Save { .Snapshot(parts) } else { .Output(parts) })
+}
+
+fn Editor.show(mut editor: Editor, signature: Option<fax.signature.Signature>) {
+    editor.key = if signature is .Some(s) { .Some(s.key.clone()) } else { .None }
+    editor.signature = signature.clone()
+}
+
+/// Give the document the signature, if it had none yet, but not after the user removed it.
+pub fn Editor.set_signature(mut editor: Editor, signature: Option<fax.signature.Signature>) {
+    if signature is .None || editor.settled { return }
+    editor.settled = true
+    editor.run("fax.setSignature(${args(signature)})")
+    editor.given = signature.clone()
+    editor.show(signature)
+    editor.default_signature = signature.clone()
+}
+
+/// Give the document the quote, if it had none yet, but not after the user removed it.
+pub fn Editor.set_quote(mut editor: Editor, quote: fax.reply.Quote) {
+    if editor.quoted { return }
+    editor.quoted = true
+    editor.run("fax.setQuote(${js_string(quote.head_text)}, ${js_string(quote.html)}, ${quote.kind == .Forward})")
+    editor.quote = .Some(quote.clone())
+}
+
+/// Show a saved draft: the HTML of its body, the signature as the draft has it, above or `below` the quote. The
+/// signature of the account does not come after this.
+pub fn Editor.open_draft(mut editor: Editor, body: str, signature: Option<fax.signature.Signature>, quote: Option<(fax.reply.Quote, bool)>, below: bool) {
+    editor.settled = true
+    editor.removed = false
+    editor.chosen = false
+    editor.quoted = true
+    editor.set_below(below)
+    let shown = if quote is .Some(q) { "${js_string(q.0.head_text)}, ${js_string(q.0.html)}, ${q.0.kind == .Forward}, ${q.1}" } else { "null, null, false, false" }
+    editor.run("fax.openDraft(${js_string(body)}, ${args(signature)}, $shown)")
+    editor.given = signature.clone()
+    editor.show(signature)
+    editor.default_signature = signature.clone()
+    editor.quote = if quote is .Some(q) { .Some(q.0.clone()) } else { .None }
+}
+
+/// The message has another default signature, as after a change of the From address. A signature
+/// that the user chose or removed stays as it is.
+pub fn Editor.swap_signature(mut editor: Editor, signature: Option<fax.signature.Signature>) {
+    editor.run("fax.swapSignature(${args(signature)})")
+    editor.given = signature.clone()
+    if !editor.removed && !editor.chosen { editor.show(signature) }
+    editor.default_signature = signature.clone()
+    editor.settled = true
+}
+
+/// A choice in the signature menu: `signature` replaces the signature, and `.None` removes it.
+pub fn Editor.choose_signature(mut editor: Editor, signature: Option<fax.signature.Signature>) {
+    editor.settled = true
+    editor.removed = signature is .None
+    editor.chosen = true
+    editor.run("fax.chooseSignature(${args(signature)})")
+    editor.given = signature.clone()
+    editor.show(signature)
+}
+
+/// `⌘⇧S`: remove the signature. Without a signature, put back the default.
+pub fn Editor.toggle_signature(mut editor: Editor) {
+    editor.settled = true
+    editor.chosen = false
+    editor.run("fax.toggleSignature(${args(editor.default_signature)})")
+    editor.given = editor.default_signature.clone()
+    editor.removed = editor.signature is .Some(_)
+    let next: Option<fax.signature.Signature> = if editor.removed { .None } else { editor.default_signature.clone() }
+    editor.show(next)
+}

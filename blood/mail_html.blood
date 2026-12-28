@@ -1,0 +1,447 @@
+/// The HTML document that the web view shows for a thread.
+///
+/// Mail is untrusted. The web view runs with JavaScript off, and the Content-Security-Policy in
+/// this document blocks all network loads. `images` permits remote `https:` images, which also
+/// permits tracking pixels. An image request sends no referrer. A closed message and a hidden
+/// quote are not in the page, so their images do not load.
+///
+/// The attachment rows are outside the shadow root of the mail, so the CSS of the mail cannot
+/// change them, and a box with paint containment keeps the mail from drawing over them. A row is
+/// a link with the token of the page, which the mail cannot know. JavaScript is off, so a click
+/// is a navigation that the app takes with `parse_link`.
+namespace fax.mail_html
+
+/// The width of the content of the mail column, in points, without the side padding. The card
+/// of an HTML mail has this width.
+pub const COLUMN_WIDTH: u64 = 760
+/// The side padding of the mail column.
+pub const COLUMN_PADDING: u64 = 32
+/// The width of the scrollbar. The page sets it, so it does not change with the system setting
+/// "Show scroll bars". The page always keeps this room, also when it does not scroll.
+pub const SCROLLBAR_WIDTH: u64 = 10
+
+/// The colors are the custom properties of `colors`. The sizes of `main` and of the scrollbar
+/// are the constants above, and the text sizes are those of the theme.
+const STYLE: str = r#"
+html { overflow-y: scroll; }
+::-webkit-scrollbar { width: 10px; background: transparent; }
+::-webkit-scrollbar-thumb { border: 2px solid transparent; border-radius: 5px;
+  background: var(--scrollbar) padding-box; }
+body { margin: 0; background: var(--bg); color: var(--text);
+  font: 14px/20px -apple-system, sans-serif;
+  -webkit-font-smoothing: antialiased; }
+main { max-width: 760px; margin: 0 auto; padding: 0 32px 24px; }
+article { border-top: 1px solid var(--border); padding: 20px 0; }
+header { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; }
+.avatar { flex: none; width: 20px; height: 20px; border-radius: 50%; background: var(--muted);
+  color: var(--tertiary); font-size: 11px; font-weight: 600; line-height: 20px; text-align: center; }
+.name { flex: 0 1 auto; min-width: 0; max-width: 60%; font-weight: 500; overflow: hidden;
+  text-overflow: ellipsis; white-space: nowrap; }
+/* The recipients of a draft. Its header has no address after them. */
+.name.all { max-width: none; }
+.email { flex: 1; min-width: 0; color: var(--tertiary); overflow: hidden;
+  text-overflow: ellipsis; white-space: nowrap; }
+.date { flex: none; color: var(--tertiary); font-size: 12px; }
+/* Reply, reply all and forward for one message. */
+.answer { flex: none; display: flex; gap: 2px; margin-right: -4px; }
+.answer a { display: flex; align-items: center; justify-content: center; width: 24px;
+  height: 24px; border-radius: 6px; color: var(--tertiary); }
+.answer a:hover { background: var(--hover); color: var(--secondary); }
+.answer a.edit { width: auto; padding: 0 8px; font-size: 12px; text-decoration: none; }
+.draft { flex: none; color: var(--destructive); font-size: 12px; }
+/* Reply, reply all and forward at the end of the thread. */
+.end { display: flex; flex-wrap: wrap; gap: 8px; border-top: 1px solid var(--border); padding-top: 20px; }
+.end a { display: flex; align-items: center; gap: 6px; height: 28px; padding: 0 10px;
+  border: 1px solid var(--border); border-radius: 6px; color: var(--secondary); font-weight: 500;
+  text-decoration: none; }
+.end a:hover { background: var(--hover); color: var(--text); }
+.end svg { width: 14px; height: 14px; fill: none; stroke: var(--tertiary); stroke-width: 2;
+  stroke-linecap: round; stroke-linejoin: round; }
+.answer svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 2;
+  stroke-linecap: round; stroke-linejoin: round; }
+.text { font-size: 14px; line-height: 21px; color: var(--secondary); white-space: pre-wrap;
+  overflow-wrap: anywhere; }
+/* HTML mail assumes a white page. The containment keeps the mail, also its
+   fixed boxes, inside this box. */
+/* The negative margin takes the padding of the card back, so that the text starts
+   where the text of a plain mail starts. */
+.html { margin: 0 -16px; border-radius: 8px; background: #fff; color: #000; color-scheme: light;
+  overflow-x: auto; contain: layout paint; position: relative; }
+/* On a dark page, `DARK` in the shadow root puts `DARK_FILTER` of
+   `theme.rs` over the mail. The filter makes this background `--bg` and
+   this text `--secondary`, so the box has no corners. With `original`, the
+   mail shows its own colors. */
+@media (prefers-color-scheme: dark) {
+  body:not(.original) .html { background: var(--mail-bg); color: var(--mail-text); border-radius: 0; }
+}
+.files { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+.file { display: flex; align-items: center; height: 32px; max-width: 100%; min-width: 0;
+  border: 1px solid var(--border); border-radius: 6px; color: var(--secondary); }
+.file a { display: flex; align-items: center; height: 100%; color: inherit;
+  text-decoration: none; border-radius: 5px; }
+.file a:hover { background: var(--hover); }
+.open { gap: 8px; min-width: 0; padding: 0 10px; }
+.save { flex: none; width: 30px; justify-content: center; border-left: 1px solid var(--border);
+  border-top-left-radius: 0 !important; border-bottom-left-radius: 0 !important; }
+.file svg { flex: none; width: 14px; height: 14px; color: var(--tertiary); }
+.fname { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fsize { flex: none; color: var(--tertiary); font-size: 12px; }
+/* A message header. A click on it closes the message. A closed message is one row. */
+.who { flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px; color: inherit;
+  text-decoration: none; }
+.row { padding: 12px 0; }
+.intro { flex: 1; min-width: 0; color: var(--tertiary); overflow: hidden;
+  text-overflow: ellipsis; white-space: nowrap; }
+.clip { flex: none; display: flex; color: var(--tertiary); }
+.clip svg { width: 14px; height: 14px; }
+/* The recipients below the sender. A click shows each one with the address. */
+.to { margin: -10px 0 12px 28px; color: var(--tertiary); font-size: 12px; line-height: 16px; }
+.to > a { display: flex; align-items: center; gap: 4px; max-width: 100%; width: fit-content;
+  color: inherit; text-decoration: none; }
+.to > a:hover { color: var(--secondary); }
+.line { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.more { flex: none; }
+.to svg { flex: none; width: 12px; height: 12px; fill: none; stroke: currentColor; stroke-width: 2;
+  stroke-linecap: round; stroke-linejoin: round; }
+.to.shown svg { transform: rotate(180deg); }
+.all { display: grid; grid-template-columns: auto 1fr; gap: 2px 8px; margin-top: 4px;
+  color: var(--secondary); overflow-wrap: anywhere; }
+.all > div:nth-child(odd) { color: var(--tertiary); }
+.rcpt { flex: 0 1 auto; min-width: 0; max-width: 40%; display: flex; gap: 4px; color: var(--secondary); }
+/* Shows or hides the quoted earlier message, as the reply box does. */
+.dots { display: inline-block; margin: 12px 0; padding: 0 6px; border-radius: 4px;
+  background: var(--muted); color: var(--tertiary); font-size: 11px; line-height: 16px;
+  letter-spacing: 1px; text-decoration: none; }
+.dots:hover { color: var(--secondary); }
+"#
+
+/// The colors of the page for a light or a dark page, as CSS values.
+@derive(Eq, Show)
+pub struct Colors {
+    panel: str
+    text: str
+    text_secondary: str
+    text_tertiary: str
+    border: str
+    selected: str
+    scrollbar: str
+    hover: str
+    destructive_text: str
+}
+
+/// The colors of a theme.
+@derive(Eq, Show)
+pub struct Theme {
+    light: Colors
+    dark: Colors
+    /// The `invert` of the theme, for the dark filter.
+    invert: str
+    /// The colors that the dark filter makes `panel` and `text_secondary`.
+    mail_bg: str
+    mail_text: str
+}
+
+/// The custom properties of the page: the colors of the theme for a light and for a dark page.
+/// The page has both, so it follows a change of the macOS appearance at once.
+fn colors(theme: Theme) -> str {
+    "\n:root { color-scheme: light dark;${properties(theme.light)} }\n@media (prefers-color-scheme: dark) {\n  :root {${properties(theme.dark)} --invert: ${theme.invert}; --mail-bg: ${theme.mail_bg}; --mail-text: ${theme.mail_text}; }\n}"
+}
+
+fn properties(c: Colors) -> str {
+    " --bg: ${c.panel}; --text: ${c.text}; --secondary: ${c.text_secondary}; --tertiary: ${c.text_tertiary}; --border: ${c.border}; --muted: ${c.selected}; --scrollbar: ${c.scrollbar}; --hover: ${c.hover}; --destructive: ${c.destructive_text};"
+}
+
+/// The scheme of the links of the attachment rows.
+pub const SCHEME: str = "fax-attachment:"
+/// Names that are longer lose their middle, so that the extension shows.
+const NAME_CHARS: u64 = 44
+
+/// What a click on an attachment row does.
+@derive(Copy, Eq, Show)
+pub enum FileAction { Open, Save }
+
+/// What the page needs besides the thread.
+pub struct Page {
+    /// A random value for each page. Only the rows of this page carry it.
+    token: str
+    /// The account owner, as the sidebar shows it: the name, or else the address. A draft of
+    /// Fax has the letter of the owner in its avatar.
+    me: str
+    /// The address of the account. The recipients line shows it as `me`.
+    address: str
+    /// The `data:` URLs of the inline images, by message id and Content-ID.
+    inline: Map<(str, str), str> = Map.new<(str, str), str>()
+    /// The messages that show their body. The other messages show one row. A thread with one
+    /// message always shows it.
+    expanded: Vec<str> = Vec.new<str>()
+    /// The messages that show their trailing quote.
+    quotes: Vec<str> = Vec.new<str>()
+    /// The messages that show each recipient with the address.
+    recipients: Vec<str> = Vec.new<str>()
+    /// HTML mail shows its own colors also on a dark page.
+    original_colors: bool = false
+    theme: Theme
+    /// The page ends with the row that answers the newest message. The row does not show while
+    /// the reply box is open.
+    end_row: bool
+}
+
+fn clean(id: str) -> str {
+    let out: str = ""
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if fax.text.is_alnum(b) || b == '.' || b == '-' || b == '_' { out.push(id[i..i + 1]) }
+    }
+    out
+}
+
+/// The link of one row. Gmail ids have letters, digits and dots only, and other characters do
+/// not go into the link.
+fn link(token: str, action: FileAction, message: str, part: str) -> str {
+    let word: str = match action { .Open => "open", .Save => "save" }
+    "$SCHEME$token/$word/${clean(message)}/${clean(part)}"
+}
+
+/// The action, the message id and the part id of a row link of the page with `token`. All other
+/// URLs give `.None`, also a link of the mail itself.
+pub fn parse_link(url: str, token: str) -> Option<(FileAction, str, str)> {
+    let .Some(rest) = fax.text.strip_prefix(url, SCHEME) else { return .None }
+    let parts: Vec<str> = []
+    for part in rest.split("/") { parts.push(part.clone()) }
+    if parts.len() != 4 || token.len() < 16 || parts[0] != token { return .None }
+    let action: FileAction = .Open
+    if parts[1] == "save" { action = .Save }
+    else if parts[1] != "open" { return .None }
+    .Some((action, parts[2].clone(), parts[3].clone()))
+}
+
+fn with_page(paths: str) -> str {
+    let page: str = r#"<path d="M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.704.706l3.588 3.588A2.4 2.4 0 0 1 20 8v12a2 2 0 0 1-2 2z"/><path d="M14 2v5a1 1 0 0 0 1 1h5"/>"#
+    "$page$paths"
+}
+
+/// The paths of the Lucide icons that the rows use.
+fn icon_paths(name: str) -> str {
+    if name == "file-text" { return with_page(r#"<path d="M10 9H8"/><path d="M16 13H8"/><path d="M16 17H8"/>"#) }
+    if name == "file-image" { return with_page(r#"<circle cx="10" cy="12" r="2"/><path d="m20 17-1.296-1.296a2.41 2.41 0 0 0-3.408 0L9 22"/>"#) }
+    if name == "file-spreadsheet" { return with_page(r#"<path d="M8 13h2"/><path d="M14 13h2"/><path d="M8 17h2"/><path d="M14 17h2"/>"#) }
+    if name == "file-play" { return with_page(r#"<path d="M15.033 13.44a.647.647 0 0 1 0 1.12l-4.065 2.352a.645.645 0 0 1-.968-.56v-4.704a.645.645 0 0 1 .967-.56z"/>"#) }
+    if name == "file-archive" { return r#"<path d="M13.659 22H18a2 2 0 0 0 2-2V8a2.4 2.4 0 0 0-.706-1.706l-3.588-3.588A2.4 2.4 0 0 0 14 2H6a2 2 0 0 0-2 2v11.5"/><path d="M14 2v5a1 1 0 0 0 1 1h5"/><path d="M8 12v-1"/><path d="M8 18v-2"/><path d="M8 7V6"/><circle cx="8" cy="20" r="2"/>"# }
+    if name == "file-music" { return r#"<path d="M11.65 22H18a2 2 0 0 0 2-2V8a2.4 2.4 0 0 0-.706-1.706l-3.588-3.588A2.4 2.4 0 0 0 14 2H6a2 2 0 0 0-2 2v10.35"/><path d="M14 2v5a1 1 0 0 0 1 1h5"/><path d="M8 20v-7l3 1.474"/><circle cx="6" cy="20" r="2"/>"# }
+    if name == "presentation" { return r#"<path d="M2 3h20"/><path d="M21 3v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V3"/><path d="m7 21 5-5 5 5"/>"# }
+    if name == "mail" { return r#"<path d="m22 7-8.991 5.727a2 2 0 0 1-2.009 0L2 7"/><rect x="2" y="4" width="20" height="16" rx="2"/>"# }
+    if name == "calendar" { return r#"<path d="M8 2v3"/><path d="M16 2v3"/><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 9h18"/>"# }
+    if name == "download" { return r#"<path d="M12 15V3"/><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/>"# }
+    with_page("")
+}
+
+fn icon_svg(name: str) -> str {
+    "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\">${icon_paths(name)}</svg>"
+}
+
+/// The attachment rows of a message, below its body.
+fn files(message: fax.gmail.Message, token: str) -> str {
+    let listed = fax.attachments.listed(message)
+    if listed.is_empty() { return "" }
+    let out: str = "<div class=\"files\">"
+    for a in listed {
+        out.push("<div class=\"file\"><a class=\"open\" href=\"${escape(link(token, .Open, message.id, a.part_id))}\" title=\"${escape(a.name)}\">")
+        out.push(icon_svg(fax.attachments.icon_for(a.mime_type, a.name)))
+        out.push("<span class=\"fname\">${escape(fax.attachments.short_name(a.name, NAME_CHARS))}</span><span class=\"fsize\">${escape(fax.attachments.size(a.size))}</span></a>")
+        out.push("<a class=\"save\" href=\"${escape(link(token, .Save, message.id, a.part_id))}\" title=\"Save to Downloads\">${icon_svg("download")}</a></div>")
+    }
+    out.push("</div>")
+    out
+}
+
+fn image(inline: Map<(str, str), str>, message: str, id: str) -> Option<str> {
+    try { Option<str>.Some(inline.get((message.clone(), id.clone()))?.clone()) } catch { NotFound {} => .None }
+}
+
+/// The mail HTML for the shadow root. A `<template>` tag of the mail could end the shadow root
+/// and put mail content into this page, so the mail keeps none. The inline images come in as
+/// `data:` URLs.
+fn mail_html(message: fax.gmail.Message, source: str, inline: Map<(str, str), str>) -> str {
+    let html = fax.attachments.replace_cids(source, |id| image(inline, message.id, id))
+    let lower = fax.text.lower(html)
+    let out: str = ""
+    let rest: u64 = 0
+    let from: u64 = 0
+    while fax.text.find(lower, "template", from) is .Some(start) {
+        from = start + "template".len()
+        if lower[0..start].ends_with("<") || lower[0..start].ends_with("</") {
+            out.push(html[rest..start])
+            out.push("x-template")
+            rest = from
+        }
+    }
+    out.push(html[rest..])
+    out
+}
+
+pub fn escape(text: str) -> str {
+    text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+}
+
+/// The answers of a message: the kind of the link, the title and the paths of the Lucide icon.
+const LINKS: [(str, str, str); 3] = [
+    ("reply", "Reply", r#"<path d="M20 18v-2a4 4 0 0 0-4-4H4"/><path d="m9 17-5-5 5-5"/>"#),
+    ("reply-all", "Reply all", r#"<path d="m12 17-5-5 5-5"/><path d="M22 18v-2a4 4 0 0 0-4-4H7"/><path d="m7 17-5-5 5-5"/>"#),
+    ("forward", "Forward", r#"<path d="m15 17 5-5-5-5"/><path d="M4 18v-2a4 4 0 0 1 4-4h12"/>"#),
+]
+
+/// The row at the end of the thread: Reply, Reply all and Forward for the newest message `id`,
+/// as links with names. The app takes them as the header links.
+fn end_row(id: str, token: str) -> str {
+    let out: str = "<nav class=\"end\">"
+    for l in LINKS { out.push("<a href=\"${page_link(token, l.0, id)}\"><svg viewBox=\"0 0 24 24\">${l.2}</svg>${l.1}</a>") }
+    out.push("</nav>")
+    out
+}
+
+/// The links of a message header. As with the attachment rows, only the links of this page have
+/// the token, so a link or a refresh in the mail cannot open a composer.
+fn answer_links(id: str, token: str) -> str {
+    let out: str = "<nav class=\"answer\">"
+    for l in LINKS { out.push("<a href=\"${page_link(token, l.0, id)}\" title=\"${l.1}\"><svg viewBox=\"0 0 24 24\">${l.2}</svg></a>") }
+    out.push("</nav>")
+    out
+}
+
+/// The letter of an avatar: the first letter or digit of `name`, else of `email`, in upper case.
+/// Google Groups writes names such as `'Ann Lee' via Team`, so the first character can be a quote.
+pub fn initial(name: str, email: str) -> str {
+    for text in [name.clone(), email.clone()] {
+        for c in text.chars() {
+            if std.text.is_alphanumeric(std.text.Char(c)) {
+                let letter: str = ""
+                letter.push_scalar(c)
+                return std.text.upper(letter)
+            }
+        }
+    }
+    ""
+}
+
+/// The link of a draft in a thread. It opens the draft in the composer. A draft has no answer
+/// links.
+fn draft_link(id: str, token: str) -> str {
+    "<nav class=\"answer\"><a class=\"edit\" href=\"${page_link(token, "draft", id)}\">Edit draft</a></nav>"
+}
+
+/// A link of the page: `fax:<token>/<kind>/<message id>`.
+fn page_link(token: str, kind: str, id: str) -> str { "fax:${escape(token)}/$kind/${escape(id)}" }
+
+/// The style of the shadow root on a dark page. A layer over the mail applies the dark filter of
+/// the theme to what is below it. The layer covers also content that is wider than the column. An
+/// image, and a box with a background image together with its content, are above the layer, so
+/// they show their own colors. The style is constant: no part of the mail goes into it.
+const DARK: str = "<style>@media (prefers-color-scheme: dark) { .fax-mail { position: relative; width: fit-content; min-width: 100%; box-sizing: border-box; } .fax-mail::after { content: \"\"; position: absolute; inset: 0; pointer-events: none; -webkit-backdrop-filter: invert(var(--invert)) hue-rotate(180deg); backdrop-filter: invert(var(--invert)) hue-rotate(180deg); } img, [background], [style*=\"url(\" i] { position: relative; z-index: 1; } }</style>"
+
+/// The HTML mail in a shadow root. A shadow root keeps the styles of one mail away from the next
+/// mail and from this page. The parser builds it without JavaScript.
+fn card(html: str, page: Page) -> str {
+    let dark: str = if page.original_colors { "" } else { DARK }
+    "<div class=\"html\"><div><template shadowrootmode=\"open\">$dark<div class=\"fax-mail\" style=\"padding:16px\">$html</div></template></div></div>"
+}
+
+fn plain(text: str) -> str { "<div class=\"text\">${escape(text)}</div>" }
+
+/// The body of an open message. A trailing quote is behind a control, and shows below it when
+/// the user opened it.
+fn body(message: fax.gmail.Message, page: Page) -> str {
+    let is_html = message.html is .Some(_)
+    let source = if message.html is .Some(html) { mail_html(message, html, page.inline) } else { message.body.clone() }
+    let found = if is_html { fax.mail_quote.html_start(source, message.subject) } else { fax.mail_quote.text_start(source, message.subject) }
+    let .Some(start) = found else { return if is_html { card(source, page) } else { plain(source) } }
+    let open = fax.gmail.contains(page.quotes, message.id)
+    let title: str = if open { "Hide quoted text" } else { "Show quoted text" }
+    let out = if is_html { card(source[0..start], page) } else { plain(fax.text.trim_end_wide(source[0..start])) }
+    out.push("<div><a class=\"dots\" id=\"q-${escape(message.id)}\" href=\"${page_link(page.token, "quote", message.id)}\" title=\"$title\">•••</a></div>")
+    if open {
+        // The quote keeps the styles of the mail.
+        out.push(if is_html { card("${fax.mail_quote.styles(source[0..start])}${source[start..]}", page) } else { plain(source[start..]) })
+    }
+    out
+}
+
+/// The start of the text of a message, without its quote, on one line.
+fn intro(message: fax.gmail.Message) -> str {
+    let end = fax.mail_quote.text_start(message.body, message.subject) ?? message.body.len()
+    let out: str = ""
+    let count: u64 = 0
+    let space = false
+    for c in message.body[0..end].chars() {
+        if c == 0xa0 || std.text.is_whitespace(std.text.Char(c)) { space = true; continue }
+        if space && count > 0 && count < 200 {
+            out.push(" ")
+            count += 1
+        }
+        space = false
+        if count >= 200 { break }
+        out.push_scalar(c)
+        count += 1
+    }
+    if out.is_empty() { message.snippet.clone() } else { out }
+}
+
+const CLIP: str = "<span class=\"clip\" title=\"Attachments\"><svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"m16 6-8.414 8.586a2 2 0 0 0 2.829 2.829l8.414-8.586a4 4 0 1 0-5.657-5.657l-8.379 8.551a6 6 0 1 0 8.485 8.485l8.379-8.551\"/></svg></span>"
+
+/// `open`: the message shows its body. `closable`: a click on its header closes it. The only
+/// open message of a thread does not close, so that the thread always shows a text.
+priv fn article(message: fax.gmail.Message, time: str, page: Page, open: bool, closable: bool) -> str {
+    // A draft of Fax has no `From` header. Its author is the account owner, and its header shows
+    // its recipients.
+    let fax_draft = message.from_name.is_empty() && message.from_email.is_empty() && message.is_draft()
+    let mine = !page.address.is_empty() && message.from_email.eq_ignore_ascii_case(page.address)
+    // Without a display name, the account shows the name of the profile, and another sender
+    // shows the address one time.
+    let name = fax.attachments.decode_words(message.from_name)
+    if name.is_empty() { name = if fax_draft || mine { page.me.clone() } else { message.from_email.clone() } }
+    let email = if name.eq_ignore_ascii_case(message.from_email) { "" } else { message.from_email.clone() }
+    let avatar = "<div class=\"avatar\">${escape(initial(name, message.from_email))}</div>"
+    let shown = escape(if fax_draft { "To ${message.to}" } else { name.clone() })
+    let date = if message.is_draft() { "<span class=\"draft\">Draft</span>" } else { escape(time) }
+    let id = escape(message.id)
+    if !open {
+        let clip: str = if fax.attachments.listed(message).is_empty() { "" } else { CLIP }
+        // A closed message that the user sent shows to whom it went.
+        let to = if mine { fax.recipients.row(message, page.address) } else { "" }
+        return "<article class=\"row\" id=\"m-$id\"><a class=\"who\" href=\"${page_link(page.token, "expand", message.id)}\" title=\"Expand\">$avatar<div class=\"name\">$shown</div>$to<div class=\"intro\">${escape(intro(message))}</div>$clip<div class=\"date\">$date</div></a></article>"
+    }
+    let all: str = if fax_draft { " all" } else { "" }
+    let who = "$avatar<div class=\"name$all\">$shown</div><div class=\"email\">${escape(email)}</div>"
+    let head = if closable {
+        "<a class=\"who\" href=\"${page_link(page.token, "collapse", message.id)}\" title=\"Collapse\">$who</a>"
+    } else {
+        "<div class=\"who\">$who</div>"
+    }
+    let links = if message.is_draft() { draft_link(message.id, page.token) } else { answer_links(message.id, page.token) }
+    // The name of a draft of Fax shows its recipients already.
+    let to = if fax_draft { "" } else {
+        fax.recipients.html(message, page.address, fax.gmail.contains(page.recipients, message.id), page_link(page.token, "recipients", message.id))
+    }
+    "<article id=\"m-$id\"><header>$head<div class=\"date\">$date</div>$links</header>$to${body(message, page)}${files(message, page.token)}</article>"
+}
+
+/// `date` formats the message time, in milliseconds since the Unix epoch.
+pub fn document(thread: fax.gmail.Thread, images: bool, date: i64 -> str, page: Page) -> str {
+    let sources: str = if images { "data: https:" } else { "data:" }
+    let open: Vec<bool> = []
+    let count: u64 = 0
+    for m in thread.messages {
+        let shows = thread.messages.len() == 1 || fax.gmail.contains(page.expanded, m.id)
+        if shows { count += 1 }
+        open.push(shows)
+    }
+    let out: str = "<!doctype html><html><head><meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; img-src $sources\"><meta name=\"referrer\" content=\"no-referrer\"><style>${colors(page.theme)}$STYLE</style></head>"
+    out.push(if page.original_colors { "<body class=\"original\"><main>" } else { "<body><main>" })
+    for i in 0..thread.messages.len() {
+        out.push(article(thread.messages[i], date(thread.messages[i].date), page, open[i], count > 1))
+    }
+    // A thread of drafts only has nothing to answer.
+    let last = thread.last()
+    if page.end_row && !last.is_draft() { out.push(end_row(last.id, page.token)) }
+    out.push("</main></body></html>")
+    out
+}

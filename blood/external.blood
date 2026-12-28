@@ -1,0 +1,186 @@
+/// Links from other apps: `fax://compose`, `fax://search` and `fax://share`. Each one is checked
+/// before it reaches the composer or the search. A link of a mail never comes here: it has the form
+/// `fax:<token>/…`, and `fax.app` rejects each other one.
+namespace fax.external
+
+const URL_LIMIT: u64 = 16 * 1024
+const BODY_LIMIT: u64 = 8 * 1024
+const FIELD_LIMIT: u64 = 1024
+
+const REJECTED: str = "Fax link rejected"
+const COMPOSER_OPEN: str = "Close the composer"
+const DIALOG_OPEN: str = "Close the dialog first"
+
+pub struct Part {
+    /// The fields of a new message. The composer takes them when it opens. A message that the user
+    /// did not edit after that leaves no draft.
+    pub message: Option<Message> = .None
+    /// The query of a link. The search field takes it when it opens, and waits for Return.
+    pub query: Option<str> = .None
+}
+
+pub struct Message {
+    pub fields: fax.compose.Prefill
+    pub files: Vec<fax.attach.Attached> = []
+    /// Why a shared file is not attached. The composer shows it.
+    pub note: Option<str> = .None
+}
+
+/// Why Fax rejects a link. The log has only this word, never the link.
+@derive(Eq, Show)
+struct Invalid { reason: str }
+
+@derive(Eq, Show)
+enum Action {
+    Compose(fax.compose.Prefill),
+    Search(str),
+    /// The id of a share of the share extension.
+    Share(str),
+}
+
+/// The `fax://compose` form of a `mailto:` link. It has not the fields that Fax does not know.
+fn from_mailto(url: str) -> str {
+    let rest = url[7..url.len()].clone()
+    let (to, query): (str, str) = fax.text.split_once(rest, "?") ?? (rest.clone(), "")
+    let out: str = ""
+    for pair in query.split("&") {
+        let (name, value): (str, str) = fax.text.split_once(pair, "=") ?? ("", "")
+        let key = fax.text.lower(name)
+        if key == "to" { to = if to.is_empty() { value } else { "$to,$value" } }
+        else if fax.text.one_of(key, ["cc", "bcc", "subject", "body"]) { out.push("&$key=$value") }
+    }
+    "fax://compose?to=$to$out"
+}
+
+fn is_mailto(url: str) -> bool { fax.text.lower(url).starts_with("mailto:") }
+
+fn parse(url: str) -> Action fails { Invalid } {
+    if url.len() > URL_LIMIT { fail Invalid { reason: "size" } }
+    if url.contains("#") { fail Invalid { reason: "syntax" } }
+    let .Some((scheme, rest)) = fax.text.split_once(url, "://") else { fail Invalid { reason: "syntax" } }
+    if fax.text.lower(scheme) != "fax" { fail Invalid { reason: "syntax" } }
+    let (action, query): (str, str) = fax.text.split_once(rest, "?") ?? (rest.clone(), "")
+    let allowed: Vec<str> = match action {
+        "compose" => ["to", "cc", "bcc", "subject", "body"]
+        "search" => ["q"]
+        "share" => ["id"]
+        _ => fail Invalid { reason: "action" }
+    }
+    let fields: std.Map<str, str> = []
+    let pairs: Vec<str> = if query.is_empty() { [] } else { query.split("&") }
+    for pair in pairs {
+        let .Some((name, text)) = fax.text.split_once(pair, "=") else { fail Invalid { reason: "syntax" } }
+        let key = decode(name)?
+        if !allowed.contains(key) { fail Invalid { reason: "parameter" } }
+        let value = decode(text)?
+        let body = key == "body"
+        if value.len() > (if body { BODY_LIMIT } else { FIELD_LIMIT }) { fail Invalid { reason: "size" } }
+        for c in value.chars() {
+            let control = c < 32 || (c >= 127 && c < 160) || c == 0x2028 || c == 0x2029
+            if control && !(body && (c == 9 || c == 10 || c == 13)) { fail Invalid { reason: "control" } }
+        }
+        if fields.contains(key) { fail Invalid { reason: "duplicate" } }
+        fields.insert(key, value)
+    }
+    match action {
+        "search" => {
+            let q = fields.get_cloned("q") ?? ""
+            if q.trim().is_empty() { fail Invalid { reason: "query" } }
+            .Search(q)
+        }
+        "share" => {
+            let id = fields.get_cloned("id") ?? ""
+            if !fax.share.is_id(id) { fail Invalid { reason: "id" } }
+            .Share(id)
+        }
+        _ => .Compose(fax.compose.Prefill { to: recipients(fields.get_cloned("to") ?? "")?, cc: recipients(fields.get_cloned("cc") ?? "")?, bcc: recipients(fields.get_cloned("bcc") ?? "")?, subject: fields.get_cloned("subject") ?? "", body: fields.get_cloned("body") ?? "" })
+    }
+}
+
+/// Decode each percent escape once. A plus sign is an ordinary byte.
+fn decode(value: str) -> str fails { Invalid } {
+    let from = std.bytes.of_str(value)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < from.len() {
+        if from[i] != '%' { out.push(from[i]); i += 1; continue }
+        if i + 2 >= from.len() { fail Invalid { reason: "encoding" } }
+        let (.Some(high), .Some(low)) = (fax.text.hex_value(from[i + 1]), fax.text.hex_value(from[i + 2])) else { fail Invalid { reason: "encoding" } }
+        out.push(high * 16 + low)
+        i += 3
+    }
+    let text: Option<str> = try std.text.from_utf8_slice(out)
+    if text is .Some(t) { return t }
+    fail Invalid { reason: "encoding" }
+}
+
+/// Mailbox addresses with commas between them, without display names.
+fn recipients(value: str) -> Vec<fax.compose.Recipient> fails { Invalid } {
+    let list: Vec<fax.compose.Recipient> = []
+    if value.trim().is_empty() { return list }
+    for part in value.split(",") {
+        let email = part.trim().clone()
+        if !is_address(email) { fail Invalid { reason: "address" } }
+        list.push(fax.compose.Recipient { email })
+    }
+    list
+}
+
+fn is_address(email: str) -> bool {
+    let .Some((local, domain)) = fax.text.split_once(email, "@") else { return false }
+    if email.len() > 254 || local.len() > 64 || !domain.contains(".") { return false }
+    for part in local.split(".") {
+        if part.is_empty() { return false }
+        for b in std.bytes.of_str(part) { if !fax.text.is_alnum(b) && !fax.text.has_byte("!#$%&'*+-/=?^_`{|}~", b) { return false } }
+    }
+    for label in domain.split(".") {
+        let n = label.len()
+        if n == 0 || n > 63 || !fax.text.is_alnum(label.byte(0)) || !fax.text.is_alnum(label.byte(n - 1)) { return false }
+        for b in std.bytes.of_str(label) { if !fax.text.is_alnum(b) && b != '-' { return false } }
+    }
+    true
+}
+
+/// macOS gives this link or this setup file to the app.
+pub fn open(mut s: fax.app.State, url: str, mut cmds: ui.Cmds<fax.app.Msg>) needs { fax.app.World } {
+    fax.account_ui.end_demo(mut s)
+    if fax.setup_file.file_path(url) is .Some(path) { fax.app.update(mut s, .SetupFile(.Read(path)), mut cmds); return }
+    let action = match try parse(if is_mailto(url) { from_mailto(url) } else { url.clone() }) {
+        .Ok(a) => a
+        .Err(e) => return reject(mut s, e.reason)
+    }
+    // Take a share before the checks, so that a refused one leaves no copy.
+    let share: Option<fax.share.Share> = match action {
+        .Share(id) => if s.is_demo() { .Some(fax.demo.share()) } else { take(id) }
+        _ => .None
+    }
+    if !s.signed_in() { s.mail.status = "Sign in to open Fax links"; return }
+    if s.composer.composer is .Some(_) { s.mail.status = COMPOSER_OPEN.clone(); return }
+    if s.dialog_open() || s.settings is .Some(_) { s.mail.status = DIALOG_OPEN.clone(); return }
+    match action {
+        .Compose(fields) => {
+            s.external.message = .Some(Message { fields })
+            fax.app.update(mut s, .Composer(.Open), mut cmds)
+        }
+        .Search(query) => {
+            s.external.query = .Some(query)
+            fax.app.update(mut s, .Search(.Open), mut cmds)
+        }
+        .Share(_) => {
+            let .Some(x) = share else { return reject(mut s, "share") }
+            s.external.message = .Some(Message { fields: fax.compose.Prefill { body: x.links.clone() }, files: x.files.clone(), note: x.error.clone() })
+            fax.app.update(mut s, .Composer(.Open), mut cmds)
+        }
+    }
+    if fax.text.one_of(s.mail.status, [REJECTED, COMPOSER_OPEN, DIALOG_OPEN]) { s.mail.status = "" }
+}
+
+fn take(id: str) -> Option<fax.share.Share> needs { std.sys.Fs, std.sys.Stdio, fax.native.Native } {
+    let root = fax.native.Native.shares()?
+    fax.share.take(root, id)
+}
+
+fn reject(mut s: fax.app.State, reason: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("fax: rejected 1 URL action ($reason)")
+    s.mail.status = REJECTED.clone()
+}

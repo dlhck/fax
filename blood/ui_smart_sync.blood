@@ -1,0 +1,385 @@
+/// Sync of smart filters in the app (`⇧Y`), without the drawing: the dialog, the review of a change
+/// from another Mac, the unclear state and "Turn off sync". The app starts a `Run`, does
+/// `Run.work` in the background, and gives the result to `SyncPanel.finish`.
+namespace fax.ui_smart_sync
+
+/// What the sync dialog shows.
+pub enum SyncView {
+    Main,
+    Review { candidate: fax.smart_sync.Candidate, choices: std.Map<u32, fax.smart_sync.Side> },
+    Unclear,
+    /// `.None` while the plan loads.
+    TurnOff(Option<Plan>),
+}
+
+/// What "Turn off sync" does, with the time of each record that it trashes.
+@derive(Eq, Show)
+pub struct Plan {
+    pub what: fax.smart_sync.TurnOff
+    pub times: Vec<Option<i64>>
+}
+
+pub struct SyncPanel {
+    pub store: fax.smart_sync.SyncStore = fax.smart_sync.SyncStore {}
+    /// A review or an unclear state that waits for the user.
+    pub found: Option<fax.smart_sync.Outcome> = .None
+    pub view: Option<SyncView> = .None
+    /// The address of the user. No step runs before Gmail gave it.
+    me: str = ""
+    busy: bool = false
+    again: bool = false
+    /// The time of the last step without a question, such as `14:02`.
+    last: Option<str> = .None
+}
+
+enum Task {
+    Step,
+    Accept { candidate: fax.smart_sync.Candidate, choices: std.Map<u32, fax.smart_sync.Side> },
+    Plan,
+    TurnOff(fax.smart_sync.TurnOff),
+}
+
+/// Work on the records, with its own copy of the state.
+pub struct Run {
+    task: Task
+    state: fax.smart_sync.SyncState
+    here: Vec<fax.smart_sync.Shared>
+    time: i64
+}
+
+enum Done {
+    Step(fax.smart_sync.Outcome),
+    Accepted(Vec<fax.smart_sync.Shared>),
+    Plan(Plan),
+    Off,
+}
+
+/// The state after the work, also when it failed: a step can write a record before it fails.
+pub struct Worked {
+    state: fax.smart_sync.SyncState
+    result: Result<Done, fax.net.Error>
+    /// The words of the status before the error.
+    failed: str
+    /// The plan of "Turn off sync" did not load.
+    no_plan: bool
+}
+
+/// What the app does after a run.
+pub struct Finished {
+    pub status: Option<str> = .None
+    /// The filters changed, so the app loads the texts of new examples and asks Jev.
+    pub filters_changed: bool = false
+    /// The next run, when a filter changed during this one.
+    pub next: Option<Run> = .None
+}
+
+/// Does the work. It needs the network, so it runs in the background.
+pub fn Run.work(move r: Run) -> Worked needs { fax.smart_sync.Mailbox, std.sys.Random } {
+    let state = r.state.clone()
+    let failed = match r.task { .Step => "Smart filters not synced", .Accept { .. } => "Not accepted", .Plan | .TurnOff(_) => "Sync not turned off" }
+    let result = try r.task.work(mut state, r.here, r.time)
+    Worked { state, result, failed, no_plan: r.task is .Plan }
+}
+
+fn Task.work(t: Task, mut state: fax.smart_sync.SyncState, here: Vec<fax.smart_sync.Shared>, time: i64) -> Done
+    needs { fax.smart_sync.Mailbox, std.sys.Random } fails { fax.net.Error } {
+    match t {
+        .Step => .Step(fax.smart_sync.step(mut state, here, time)?),
+        .Accept { candidate, choices } => .Accepted(fax.smart_sync.accept(mut state, here, candidate, choices, time)?),
+        .Plan => {
+            let what = fax.smart_sync.turn_off_plan(state)?
+            let times: Vec<Option<i64>> = []
+            for id in what.trash { times.push(record_time(id)) }
+            .Plan(Plan { what, times })
+        }
+        .TurnOff(what) => {
+            fax.smart_sync.turn_off(mut state, what)?
+            .Off
+        }
+    }
+}
+
+fn record_time(id: str) -> Option<i64> needs { fax.smart_sync.Mailbox } {
+    let stored: Option<fax.smart_sync.Stored> = try fax.smart_sync.Mailbox.get(id)
+    let (record, _) = fax.smart_sync.parse(stored?.body)?
+    .Some(record.time)
+}
+
+/// Starts a run, when none runs.
+fn SyncPanel.begin(mut p: SyncPanel, move task: Task, filters: Vec<fax.smart.SmartFilter>, time: i64) -> Option<Run> {
+    if p.busy || p.me.is_empty() { return .None }
+    p.busy = true
+    .Some(Run { task, state: p.store.state.clone(), here: fax.smart_sync.shared(filters), time })
+}
+
+/// Takes the result of a run. An accepted record changes `filters`.
+pub fn SyncPanel.finish(mut p: SyncPanel, mut filters: fax.smart.SmartStore, move worked: Worked, time: i64) -> Finished needs { std.sys.Fs, std.sys.Clock } {
+    p.busy = false
+    p.store.state = worked.state.clone()
+    p.store.save()
+    let out = Finished {}
+    match worked.result {
+        .Ok(done) => match done {
+            .Step(outcome) => match outcome {
+                .Off => (),
+                .Synced => {
+                    p.found = .None
+                    p.last = .Some(clock(time))
+                }
+                .Review(_) | .Unclear { .. } => p.found = .Some(outcome.clone()),
+            },
+            .Accepted(merged) => {
+                filters.filters = fax.smart_sync.apply(filters.filters, merged)
+                filters.save()
+                p.found = .None
+                p.view = .Some(.Main)
+                out.status = .Some("Smart filters of the other Mac accepted")
+                out.filters_changed = true
+                p.again = true
+            }
+            .Plan(plan) => p.view = .Some(.TurnOff(.Some(plan.clone()))),
+            .Off => {
+                p.found = .None
+                p.last = .None
+                p.view = .Some(.Main)
+                out.status = .Some("Sync is off. The smart filters stay on this Mac.")
+            }
+        },
+        .Err(error) => {
+            if worked.no_plan { p.view = .Some(.Main) }
+            out.status = .Some("${worked.failed}: ${error.text()}")
+        }
+    }
+    if p.again {
+        p.again = false
+        out.next = p.sync(filters.filters, time)
+    }
+    out
+}
+
+/// Why a restart for an update must wait: a sync step that runs writes a record before it saves the
+/// state, and the editor holds changes that are not saved.
+pub fn SyncPanel.blocks_restart(p: SyncPanel, editor_open: bool) -> Option<str> {
+    if p.busy { return .Some("Wait until the smart filters are synced, then restart") }
+    if editor_open { .Some("Save or close the smart filter first, then restart") } else { .None }
+}
+
+/// One step of the sync, when it is on: reads the records, and writes the filters of this Mac when
+/// it has the head. A change from another Mac waits for the user.
+pub fn SyncPanel.sync(mut p: SyncPanel, filters: Vec<fax.smart.SmartFilter>, time: i64) -> Option<Run> {
+    if !p.store.state.on { return .None }
+    if p.busy {
+        p.again = true
+        return .None
+    }
+    p.begin(.Step, filters, time)
+}
+
+/// The first step of a session, when Gmail gave the address of the user.
+pub fn SyncPanel.start(mut p: SyncPanel, me: str, filters: Vec<fax.smart.SmartFilter>, time: i64) -> Option<Run> {
+    if !p.me.is_empty() || me.is_empty() { return .None }
+    p.me = me.clone()
+    p.sync(filters, time)
+}
+
+pub fn SyncPanel.open(mut p: SyncPanel, filters: Vec<fax.smart.SmartFilter>, time: i64) -> Option<Run> {
+    p.view = .Some(.Main)
+    p.sync(filters, time)
+}
+
+/// `Esc`: back to the first page of the dialog, then closes it.
+pub fn SyncPanel.escape(mut p: SyncPanel) {
+    p.view = if p.view is .None || p.view is .Some(.Main) { .None } else { .Some(.Main) }
+}
+
+pub fn SyncPanel.turn_on(mut p: SyncPanel, filters: Vec<fax.smart.SmartFilter>, time: i64) -> Option<Run> needs { std.sys.Fs } {
+    p.store.state.on = true
+    p.store.save()
+    p.sync(filters, time)
+}
+
+/// Shows the change that waits, or the records of the unclear state.
+pub fn SyncPanel.review(mut p: SyncPanel) {
+    let .Some(found) = p.found else { return }
+    match found {
+        .Review(candidate) => p.review_candidate(candidate.clone()),
+        .Unclear { .. } => p.view = .Some(.Unclear),
+        .Off | .Synced => (),
+    }
+}
+
+pub fn SyncPanel.review_candidate(mut p: SyncPanel, candidate: fax.smart_sync.Candidate) {
+    p.view = .Some(.Review { candidate: candidate.clone(), choices: std.Map.new() })
+}
+
+pub fn SyncPanel.choose(mut p: SyncPanel, id: u32, side: fax.smart_sync.Side) {
+    let .Some(.Review { candidate, choices }) = p.view else { return }
+    let more = choices.clone()
+    more.insert(id, side)
+    p.view = .Some(.Review { candidate: candidate.clone(), choices: more })
+}
+
+/// The changes of the record in review, against the filters of this Mac.
+pub fn SyncPanel.changes(p: SyncPanel, filters: Vec<fax.smart.SmartFilter>, candidate: fax.smart_sync.Candidate) -> Vec<fax.smart_sync.Change> {
+    fax.smart_sync.changes(p.store.state.base, fax.smart_sync.shared(filters), candidate.record.filters)
+}
+
+/// Each conflict has a choice, so "Accept" works.
+pub fn can_accept(changes: Vec<fax.smart_sync.Change>, choices: std.Map<u32, fax.smart_sync.Side>) -> bool {
+    for c in changes { if c.conflict && !choices.contains(c.id) { return false } }
+    true
+}
+
+/// Accepts the record in review. Its changes become active on this Mac, except hiding actions,
+/// which wait for the editor.
+pub fn SyncPanel.accept(mut p: SyncPanel, filters: Vec<fax.smart.SmartFilter>, time: i64) -> Option<Run> {
+    let .Some(.Review { candidate, choices }) = p.view else { return .None }
+    if !can_accept(p.changes(filters, candidate), choices) { return .None }
+    p.begin(.Accept { candidate: candidate.clone(), choices: choices.clone() }, filters, time)
+}
+
+/// Declines a record, or a message with the label that is not a record. Fax does not read it again
+/// and does not trash it.
+pub fn SyncPanel.decline(mut p: SyncPanel, message: str, filters: Vec<fax.smart.SmartFilter>, time: i64) -> Option<Run> needs { std.sys.Fs } {
+    fax.smart_sync.decline(mut p.store.state, message)
+    p.store.save()
+    p.found = .None
+    p.view = .Some(.Main)
+    p.sync(filters, time)
+}
+
+/// Finds the records that "Turn off sync" trashes, and shows them before it does.
+pub fn SyncPanel.ask_turn_off(mut p: SyncPanel, filters: Vec<fax.smart.SmartFilter>, time: i64) -> Option<Run> {
+    if !p.store.state.on { return .None }
+    p.view = .Some(.TurnOff(.None))
+    p.begin(.Plan, filters, time)
+}
+
+pub fn SyncPanel.turn_off(mut p: SyncPanel, filters: Vec<fax.smart.SmartFilter>, time: i64) -> Option<Run> {
+    let .Some(.TurnOff(.Some(plan))) = p.view else { return .None }
+    p.begin(.TurnOff(plan.what.clone()), filters, time)
+}
+
+/// Keys while the dialog shows: Enter does the main action, `d` declines the change in review, and
+/// `t` turns sync off.
+pub fn SyncPanel.key(mut p: SyncPanel, key: str, filters: Vec<fax.smart.SmartFilter>, time: i64) -> Option<Run> needs { std.sys.Fs } {
+    let .Some(open) = p.view else { return .None }
+    match open {
+        .Main => match key {
+            "enter" => {
+                if !p.store.state.on { return p.turn_on(filters, time) }
+                p.review()
+                .None
+            }
+            "t" => p.ask_turn_off(filters, time),
+            _ => .None,
+        },
+        .Review { candidate, .. } => match key {
+            "enter" => p.accept(filters, time),
+            "d" => p.decline(candidate.message.clone(), filters, time),
+            _ => .None,
+        },
+        .Unclear => {
+            let waiting = p.unclear()
+            if key == "enter" && !waiting.is_empty() { p.review_candidate(waiting[0]) }
+            .None
+        }
+        .TurnOff(_) => if key == "enter" { p.turn_off(filters, time) } else { .None },
+    }
+}
+
+/// The records of the unclear state, without the record that this Mac knows.
+pub fn SyncPanel.unclear(p: SyncPanel) -> Vec<fax.smart_sync.Candidate> {
+    let out: Vec<fax.smart_sync.Candidate> = []
+    let .Some(.Unclear { candidates, .. }) = p.found else { return out }
+    let known = if p.store.state.known is .Some(k) { k.id.clone() } else { "" }
+    for c in candidates { if c.record.id != known { out.push(c.clone()) } }
+    out
+}
+
+/// The messages of the unclear state that are not records.
+pub fn SyncPanel.broken(p: SyncPanel) -> Vec<str> {
+    if p.found is .Some(.Unclear { broken, .. }) { broken.clone() } else { [] }
+}
+
+// ---- texts ----
+
+/// The local time, such as `14:02`.
+fn clock(time: i64) -> str needs { std.sys.Clock } {
+    let .Some(d) = local(time) else { return "" }
+    std.time.format_time(d.time)[..5].clone()
+}
+
+/// The local time of a record, such as `30 Nov, 14:02`.
+pub fn when(time: i64) -> str needs { std.sys.Clock } {
+    let .Some(d) = local(time) else { return "" }
+    "${d.date.day.to_u64()} ${std.time.month_short(d.date.month)}, ${clock(time)}"
+}
+
+fn local(time: i64) -> Option<std.time.DateTime> needs { std.sys.Clock } {
+    // A record of another Mac can have any number as its time.
+    let limit = std.i64.MAX / 1_000_000_000
+    if time > limit || time < -limit { return .None }
+    let d: Option<std.time.DateTime> = try std.time.local(std.time.Timestamp { ns: time * 1_000_000_000 })
+    d
+}
+
+/// The line in the sidebar when a change of the sync waits.
+pub fn SyncPanel.notice(p: SyncPanel) -> Option<str> {
+    let .Some(found) = p.found else { return .None }
+    match found {
+        .Review(_) => .Some("A sync change waits."),
+        .Unclear { .. } => .Some("Sync needs you."),
+        .Off | .Synced => .None,
+    }
+}
+
+/// The status line of the dialog when sync is on.
+pub fn SyncPanel.status(p: SyncPanel) -> str needs { std.sys.Clock } {
+    if p.found is .Some(.Review(candidate)) { return "A change from another Mac, from ${when(candidate.record.time)}, waits for your review." }
+    if p.found is .Some(.Unclear { .. }) {
+        return "Fax found sync messages that do not form one line of changes, or a message that it cannot read. It changed nothing, trashed nothing and wrote nothing."
+    }
+    if p.busy { return "On. Fax reads the sync message…" }
+    if p.last is .Some(last) { "On. In sync at $last." } else { "On." }
+}
+
+/// A filter in plain words, below its description: its mode, its actions and its examples.
+pub fn describe(f: fax.smart_sync.Shared, label: (str) -> Option<str>) -> str {
+    let parts: Vec<str> = [match f.mode { .On => "On", .Preview => "Preview", .Off => "Off" }]
+    if f.actions.label is .Some(id) { parts.push("label ${label(id) ?? "a label that is not here"}") }
+    if f.actions.star { parts.push("star") }
+    if f.actions.skip_inbox { parts.push("skip the inbox") }
+    if f.actions.mark_read { parts.push("mark as read") }
+    parts.push(count(f.examples.len(), "example"))
+    std.text.join(parts, " · ")
+}
+
+fn count(n: u64, what: str) -> str { if n == 1 { "1 $what" } else { "$n ${what}s" } }
+
+pub fn change_text(c: fax.smart_sync.Change) -> str {
+    if c.here is .None { "Added on the other Mac" }
+    else if c.there is .None { "Removed on the other Mac" }
+    else if c.conflict { "Changed on both Macs. Choose one." }
+    else { "Changed on the other Mac" }
+}
+
+/// A record in the list of the unclear state.
+pub fn record_text(c: fax.smart_sync.Candidate) -> str needs { std.sys.Clock } {
+    "Sync message of ${when(c.record.time)}, with ${count(c.record.filters.len(), "filter")}"
+}
+
+/// The lines of the page "Turn off sync": what goes to the trash, each message, and the label.
+pub fn Plan.lines(p: Plan) -> Vec<str> needs { std.sys.Clock } {
+    let lines: Vec<str> = []
+    if p.what.trash.is_empty() {
+        lines.push("No sync message of this Mac is in Gmail now.")
+    } else {
+        let these = if p.what.trash.len() == 1 { "this message" } else { "these messages" }
+        lines.push("Fax moves $these to the Trash of Gmail. Gmail deletes it from there after 30 days.")
+    }
+    for time in p.times { lines.push(if time is .Some(t) { "• Sync message of ${when(t)}" } else { "• A sync message of this Mac" }) }
+    let label = fax.smart_sync.LABEL
+    lines.push(if p.what.delete_label { "Then Fax deletes the label “$label”, because no other message has it." } else { "The label “$label” stays, because other messages have it." })
+    lines
+}

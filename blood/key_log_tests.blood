@@ -1,0 +1,35 @@
+namespace fax.key_log
+
+test "a line has the state of a key that types no text" {
+    let k = Key { kind: KEY_DOWN, code: 51, flags: 0x10_0100, window_key: .Some(true), active: true, responder: "WKWebView", equivalent: .Some(false), ui: .None }
+    assert k.line() == .Some("fax key: code 51 flags 0x100100 window-key true app-active true first-responder WKWebView key-equivalent no gpui did not get it")
+    let lost = Key { kind: KEY_DOWN, code: 36, flags: 0, window_key: .None, active: false, responder: "", equivalent: .None, ui: .Some("passed on") }
+    assert lost.line() == .Some("fax key: code 36 flags 0x0 window-key false app-active false first-responder no window key-equivalent not asked gpui passed on")
+    // The key A, and a key up.
+    k.code = 0
+    assert k.line() is .None
+    k.code = 51
+    k.kind = 11
+    assert k.line() is .None
+}
+
+test "the log never shows typed text" {
+    let typed: [u16; 1] = ['a']
+    let word: [u16; 2] = [0x7f, 0x7f]
+    let umlaut: [u16; 1] = [0xe4]
+    let left: [u16; 1] = [0xf702]
+    let back: [u16; 1] = [0x7f]
+    assert text_line(typed, "WKWebView") is .None
+    assert text_line(word, "WKWebView") is .None
+    assert text_line(umlaut, "WKWebView") is .None
+    assert text_line(left, "WKWebView") == .Some("fax key: insertText U+F702 to WKWebView")
+    assert text_line(back, "WKWebView") == .Some("fax key: insertText U+007F to WKWebView")
+}
+
+test "a text of the hook gives a key" {
+    let .Some(k) = from_hook("0/-1/53/256/1/0/UiMetalView") else { assert false; return }
+    assert k.line() == .Some("fax key: code 53 flags 0x100 window-key true app-active false first-responder UiMetalView key-equivalent not asked gpui got it")
+    let .Some(web) = from_hook("1/0/51/256/-1/1/") else { assert false; return }
+    assert web.line() == .Some("fax key: code 51 flags 0x100 window-key false app-active true first-responder no window key-equivalent no gpui did not get it")
+    assert from_hook("1/0") is .None
+}

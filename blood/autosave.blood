@@ -1,0 +1,269 @@
+/// Autosave of a message as a Gmail draft: when to save, and the order of the requests of a save,
+/// a send and a discard.
+///
+/// - A save starts 3 s after the last change, or 30 s after the first change that is not saved,
+///   also while the user types without a pause. Gmail web saves after a pause of a few seconds too.
+/// - The first save creates the draft (`drafts.create`, 10 units). Each later save reads the list
+///   of drafts (`drafts.list`, 5 units) and then replaces the message (`drafts.update`, 15 units).
+///   The list tells if the draft changed or went away in another app since the last save of Fax.
+///   Then Fax does not overwrite it, and asks the user.
+/// - A failed save tries again after 5, 15, 30 and then each 60 s.
+/// - A create that Gmail may have done (the connection broke, or a server error) is not sent again
+///   blindly. The next save first looks for the draft with the token of its `X-Fax-Draft` header,
+///   and updates it when it is there.
+/// - A send waits until a save that runs is done. Then it goes through `drafts.send` with the last
+///   content, one request that replaces the message of the draft and sends it. So no save can come
+///   after the send, and no copy of the draft stays.
+namespace fax.autosave
+
+/// The pause after the last change before a save. The times here are those of
+/// `std.sys.Clock.now`, in nanoseconds.
+pub const DELAY: u64 = 3_000_000_000
+/// The longest time that a change stays unsaved while the user types.
+pub const LONGEST: u64 = 30_000_000_000
+/// The waits before the next try after a failed save, in seconds.
+const RETRIES: [u64; 4] = [5, 15, 30, 60]
+
+/// The requests of drafts. `Store.Gmail` sends them. Demo mode and the tests keep the drafts in
+/// memory.
+pub service Store {
+    /// Each draft with its message id, and whether the list is complete.
+    fn list(background: bool) -> (Vec<fax.gmail.DraftRef>, bool) fails { fax.net.Error }
+    /// One draft, or `.None` when it is gone.
+    fn get(id: str, background: bool) -> Option<fax.gmail.DraftRef> fails { fax.net.Error }
+    fn create(d: fax.gmail.Draft, thread: Option<str>, background: bool) -> fax.gmail.DraftRef fails { fax.net.Error }
+    /// Makes a draft of the raw message `raw`, for the outbox.
+    fn create_raw(raw: str, thread: Option<str>) -> fax.gmail.DraftRef fails { fax.net.Error }
+    fn update(id: str, d: fax.gmail.Draft, thread: Option<str>, background: bool) -> fax.gmail.DraftRef fails { fax.net.Error }
+    /// The draft with the marker token `token`, after a create that Gmail may have done.
+    fn find(token: str, background: bool) -> Option<fax.gmail.DraftRef> fails { fax.net.Error }
+    /// `drafts.send` of the draft `id` with this content, or `messages.send` without one.
+    fn send(id: Option<str>, d: fax.gmail.Draft, thread: Option<str>) fails { fax.net.Error }
+    /// Deletes the draft permanently.
+    fn delete(id: str) fails { fax.net.Error }
+    /// The draft with its message, for the composer.
+    fn open(id: str) -> fax.gmail.Opened fails { fax.net.Error }
+    /// The draft with its raw message, for a scheduled send, or `.None` when it is gone.
+    fn raw(id: str) -> Option<(fax.gmail.DraftRef, str)> fails { fax.net.Error }
+    /// `drafts.send` of the draft `id` with the raw message `raw`.
+    fn send_raw(id: str, raw: str, thread: Option<str>) fails { fax.net.Error }
+}
+
+pub layer Store.Gmail(g: fax.gmail.Gmail): Store needs { fax.gmail.Web } {
+    fn list(background: bool) -> (Vec<fax.gmail.DraftRef>, bool) fails { fax.net.Error } { g.draft_refs(background)? }
+    fn get(id: str, background: bool) -> Option<fax.gmail.DraftRef> fails { fax.net.Error } { g.draft_ref(id, background)? }
+    fn create(d: fax.gmail.Draft, thread: Option<str>, background: bool) -> fax.gmail.DraftRef fails { fax.net.Error } {
+        g.create_draft(d, thread, background)?
+    }
+    fn create_raw(raw: str, thread: Option<str>) -> fax.gmail.DraftRef fails { fax.net.Error } { g.create_raw_draft(raw, thread)? }
+    fn update(id: str, d: fax.gmail.Draft, thread: Option<str>, background: bool) -> fax.gmail.DraftRef fails { fax.net.Error } {
+        g.update_draft(id, d, thread, background)?
+    }
+    fn find(token: str, background: bool) -> Option<fax.gmail.DraftRef> fails { fax.net.Error } { g.find_draft(token, background)? }
+    fn send(id: Option<str>, d: fax.gmail.Draft, thread: Option<str>) fails { fax.net.Error } {
+        match id { .Some(i) => g.send_draft(i, d, thread)?, .None => g.send(d, thread)? }
+    }
+    fn delete(id: str) fails { fax.net.Error } { g.delete_draft(id)? }
+    fn open(id: str) -> fax.gmail.Opened fails { fax.net.Error } { g.open_draft(id)? }
+    fn raw(id: str) -> Option<(fax.gmail.DraftRef, str)> fails { fax.net.Error } { g.raw_draft(id)? }
+    fn send_raw(id: str, raw: str, thread: Option<str>) fails { fax.net.Error } { g.send_raw_draft(id, raw, thread)? }
+}
+
+/// What Fax knows of the draft of one message.
+@derive(Eq, Show)
+pub struct Known {
+    pub draft: Option<fax.gmail.DraftRef> = .None
+    /// The message id that the draft had after the last save of Fax. `.None` after an update that
+    /// Gmail may have done: then the next save takes any message id.
+    pub expect: Option<str> = .None
+    /// A create may have made a draft whose id Fax does not know.
+    pub unsure: bool = false
+}
+
+pub fn Known.of(draft: fax.gmail.DraftRef) -> Known {
+    Known { draft: .Some(draft.clone()), expect: .Some(draft.message_id.clone()) }
+}
+
+@derive(Eq, Show)
+pub enum Outcome {
+    Done(Option<fax.gmail.DraftRef>),
+    /// The draft changed in another app since the last save of Fax.
+    Changed,
+    /// The draft was sent or discarded in another app.
+    Gone,
+}
+
+/// The draft as Gmail has it now. The list is complete for up to 500 drafts.
+fn current(id: str, background: bool) -> Option<fax.gmail.DraftRef> needs { Store } fails { fax.net.Error } {
+    let (list, complete) = Store.list(background)?
+    for d in list { if d.id == id { return .Some(d.clone()) } }
+    if complete { .None } else { Store.get(id, background)? }
+}
+
+/// The draft that the next request is for, and whether Fax knew it before. After an unsure
+/// create, it looks for the draft first.
+fn target(known: Known, token: str, background: bool) -> (Option<fax.gmail.DraftRef>, bool) needs { Store } fails { fax.net.Error } {
+    if known.draft is .Some(d) { return (.Some(d.clone()), true) }
+    if known.unsure { (Store.find(token, background)?, false) } else { (.None, false) }
+}
+
+/// `Changed` or `Gone` when the draft is not as the last save of Fax left it.
+fn conflict(known: Known, id: str, background: bool) -> Option<Outcome> needs { Store } fails { fax.net.Error } {
+    let .Some(now) = current(id, background)? else { return .Some(Outcome.Gone) }
+    if known.expect is .Some(e) && e != now.message_id { .Some(Outcome.Changed) } else { .None }
+}
+
+/// Save `draft`: create the draft, or update it when no other app changed it.
+pub fn save(known: Known, token: str, draft: fax.gmail.Draft, thread: Option<str>, background: bool) -> Outcome
+    needs { Store } fails { fax.net.Error } {
+    let (found, checked) = target(known, token, background)?
+    let .Some(t) = found else { return Outcome.Done(.Some(Store.create(draft, thread, background)?)) }
+    if checked {
+        if conflict(known, t.id, background)? is .Some(outcome) { return outcome }
+    }
+    match try Store.update(t.id, draft, thread, background) {
+        .Ok(saved) => Outcome.Done(.Some(saved)),
+        .Err(e) => if e is .NotFound(_) { Outcome.Gone } else { fail e.clone() },
+    }
+}
+
+/// Send `draft`: through its draft when Fax saved one, else as a new message.
+pub fn send(known: Known, token: str, draft: fax.gmail.Draft, thread: Option<str>) -> Outcome needs { Store } fails { fax.net.Error } {
+    let (found, checked) = target(known, token, false)?
+    let id: Option<str> = if found is .Some(t) { .Some(t.id.clone()) } else { .None }
+    if checked && id is .Some(i) {
+        if conflict(known, i, false)? is .Some(outcome) { return outcome }
+    }
+    Store.send(id, draft, thread)?
+    Outcome.Done(.None)
+}
+
+/// Delete the draft of a message that the user discards, if it has one.
+pub fn discard(known: Known, token: str) needs { Store } fails { fax.net.Error } {
+    if target(known, token, false)?.0 is .Some(d) { Store.delete(d.id)? }
+}
+
+/// The save state that the composer and the reply box show.
+@derive(Eq, Show)
+pub enum Shown {
+    Nothing,
+    Saving,
+    Saved,
+    /// The last save failed. The next try is at this time.
+    Retry(u64, str),
+    /// Saves stop until the user decides, such as after a change in another app.
+    Stopped(str),
+}
+
+/// The quiet text of the state at `now`.
+pub fn Shown.text(s: Shown, now: u64) -> Option<str> {
+    match s {
+        .Nothing => .None,
+        .Saving => .Some("Saving…"),
+        .Saved => .Some("Saved"),
+        .Retry(at, _) => {
+            let seconds = (left(at, now) + 999_999_999) / 1_000_000_000
+            .Some("Not saved. Retry in ${if seconds == 0 { 1 } else { seconds }} s")
+        },
+        .Stopped(text) => .Some(text.clone()),
+    }
+}
+
+/// The time from `now` to `at`, or 0 when `at` has passed.
+fn left(at: u64, now: u64) -> u64 { if at > now { at - now } else { 0 } }
+
+/// When the message of one composer or reply box saves.
+pub struct Autosave {
+    pub known: Known = Known {}
+    /// The first and the last change that no save has taken yet.
+    first: Option<u64> = .None
+    last: Option<u64> = .None
+    /// A snapshot or a save runs.
+    busy: bool = false
+    /// The next save is due now, such as on close.
+    force: bool = false
+    failures: u64 = 0
+    pub shown: Shown = Shown.Nothing
+}
+
+pub fn Autosave.of(known: Known) -> Autosave { Autosave { known: known.clone() } }
+
+pub fn Autosave.edit(mut a: Autosave, now: u64) {
+    a.first = .Some(a.first ?? now)
+    a.last = .Some(now)
+}
+
+/// A change waits for a save.
+pub fn Autosave.dirty(a: Autosave) -> bool { a.first is .Some(_) }
+
+/// The time until the next save, or `.None` when no save waits.
+pub fn Autosave.wait(a: Autosave, now: u64) -> Option<u64> {
+    if a.busy || a.shown is .Stopped(_) { return .None }
+    if a.force { return .Some(0) }
+    if a.shown is .Retry(at, _) { return .Some(left(at, now)) }
+    let (pause, limit) = ((a.last?) + DELAY, (a.first?) + LONGEST)
+    .Some(left(if pause < limit { pause } else { limit }, now))
+}
+
+pub fn Autosave.due(a: Autosave, now: u64) -> bool { a.wait(now) == .Some(0) }
+
+/// A save begins. The changes until now are in it.
+pub fn Autosave.start(mut a: Autosave) {
+    a.busy = true
+    a.force = false
+    a.first = .None
+    a.last = .None
+}
+
+/// The content had no change since the last save. No request went out.
+pub fn Autosave.unchanged(mut a: Autosave) {
+    a.busy = false
+    if a.shown is .Retry(_, _) { a.shown = Shown.Saved }
+}
+
+/// The save cannot start yet, such as while files load. It tries again after the delay.
+pub fn Autosave.later(mut a: Autosave, now: u64) {
+    a.busy = false
+    a.edit(now)
+}
+
+/// The result of a save at `now`. A conflict stops the saves until the user decides. A failure
+/// tries again later.
+pub fn Autosave.finish(mut a: Autosave, result: Result<Outcome, fax.net.Error>, now: u64) {
+    a.busy = false
+    match result {
+        .Ok(.Done(saved)) => {
+            if saved is .Some(d) { a.known = Known.of(d) }
+            a.failures = 0
+            a.shown = Shown.Saved
+        },
+        .Ok(.Changed) => { a.shown = Shown.Stopped("Changed in another app") },
+        .Ok(.Gone) => { a.shown = Shown.Stopped("Sent or discarded in another app") },
+        .Err(e) => {
+            if e is .Unsure { .. } {
+                if a.known.draft is .None { a.known.unsure = true } else { a.known.expect = .None }
+            }
+            let wait = RETRIES[if a.failures < 3 { a.failures } else { 3 }]
+            a.failures += 1
+            a.shown = Shown.Retry(now + wait * 1_000_000_000, e.text())
+            // The content is not saved, so it saves again.
+            a.first = .Some(a.first ?? now)
+            a.last = .Some(a.last ?? now)
+        },
+    }
+}
+
+/// The user decided after a conflict: save again, as a new draft with `known` empty, or over the
+/// draft of the other app with `expect` cleared.
+pub fn Autosave.resume(mut a: Autosave, known: Known, now: u64) {
+    a.known = known.clone()
+    a.shown = Shown.Nothing
+    a.edit(now)
+    a.force = true
+}
+
+/// Save at once, such as when the message closes. A stopped state stays.
+pub fn Autosave.now(mut a: Autosave, now: u64) {
+    a.edit(now)
+    if !(a.shown is .Stopped(_)) { a.force = true }
+}

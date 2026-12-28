@@ -1,0 +1,202 @@
+/// The files of an outgoing message: local files that the user attaches, and the attachments of
+/// a forwarded original.
+///
+/// A local file is read at send, not at attach. So a file is in memory only while its message is
+/// built and sent. Attach records the size and the time of the last change. Send reads the file
+/// again only when both are the same, else it refuses the message with a clear error. A file
+/// that changed or that is gone gives no broken mail.
+///
+/// The path of a file never leaves this module: not into the mail, not into a message for the
+/// user and not into stderr. Only the file name goes on.
+namespace fax.attach
+
+/// Gmail sends at most 25 MB of attachments in one message. Base64 makes them about 37% larger,
+/// which keeps the message below the 35 MiB that `messages.send` takes.
+pub const MAX_FILES: u64 = 25000000
+
+@derive(Eq)
+pub enum Source {
+    /// A local file, with the time of its last change at attach.
+    Path { path: str, modified: std.time.Timestamp }
+    /// Bytes in memory: a forwarded attachment or a demo file.
+    Bytes(Vec<u8>)
+    /// An attachment of the forwarded original whose bytes load. The ids are those of its
+    /// message and of its part.
+    Loading { message: str, part: str }
+    /// The bytes did not load. The text is the error.
+    Failed(str)
+}
+
+@derive(Eq)
+pub struct Attached {
+    /// The file name only. It is never a path.
+    name: str
+    mime_type: str
+    size: u64
+    source: Source
+}
+
+/// Why a file or a message cannot go. The text has no path.
+@derive(Eq, Show)
+pub struct Problem { text: str }
+
+/// A file whose bytes are in memory.
+pub fn in_memory(name: str, mime_type: str, bytes: Vec<u8>) -> Attached {
+    Attached { name: name.clone(), mime_type: mime_type.clone(), size: bytes.len(), source: .Bytes(bytes.clone()) }
+}
+
+/// Why a file cannot be read, without its path.
+fn reason(error: std.sys.IoError) -> str {
+    match error.kind {
+        .NotFound => "it is gone"
+        .Denied | .NotPermitted => "Fax has no permission to read it"
+        _ => "macOS cannot read it"
+    }
+}
+
+/// The file at `path`, as an attachment. A link, a folder, a file that cannot be read and a file
+/// above the limit give an error with the name.
+pub fn file(path: str) -> Attached needs { std.sys.Fs } fails { Problem } {
+    let name = fax.attachments.safe_name(path)
+    // `stat` does not follow a link.
+    let meta = match try std.sys.Fs.stat(path) {
+        .Ok(meta) => meta
+        .Err(error) => fail Problem { text: "$name is not attached: ${reason(error)}" }
+    }
+    match meta.kind {
+        .Symlink => fail Problem { text: "$name is a link. Attach the file that it points to" }
+        .Dir => fail Problem { text: "$name is a folder. Fax attaches files only" }
+        .Other => fail Problem { text: "$name is not a file" }
+        .File => ()
+    }
+    if meta.len > MAX_FILES {
+        let has = fax.attachments.size(meta.len)
+        fail Problem { text: "$name has $has. Gmail sends at most ${fax.attachments.size(MAX_FILES)} of files. Share it from Google Drive" }
+    }
+    match try std.sys.Fs.open(path, .Read) {
+        .Ok(fd) => {
+            let closed = try std.sys.Fs.close(move fd)
+            if closed is .Err(error) { fail Problem { text: "$name is not attached: ${reason(error)}" } }
+        }
+        .Err(error) => fail Problem { text: "$name is not attached: ${reason(error)}" }
+    }
+    Attached { mime_type: fax.mime.type_of(name), name, size: meta.len, source: .Path { path: path.clone(), modified: meta.modified } }
+}
+
+/// The file at `path` with its bytes, for a file that goes away after this. A file with more
+/// than `left` bytes does not fit into the message.
+pub fn file_in_memory(path: str, left: u64) -> Attached needs { std.sys.Fs } fails { Problem } {
+    let file = file(path)?
+    if file.size > left {
+        fail Problem { text: "${file.name} is not attached: Gmail sends at most ${fax.attachments.size(MAX_FILES)} of files" }
+    }
+    if file.source is .Path { modified, .. } { file.source = .Bytes(read(path, file, modified)?) }
+    file
+}
+
+/// The bytes of a local file at send. It must be as it was at attach.
+fn read(path: str, file: Attached, modified: std.time.Timestamp) -> Vec<u8> needs { std.sys.Fs } fails { Problem } {
+    let name = file.name
+    let changed = Problem { text: "$name changed after you attached it. Remove it and attach it again" }
+    let meta = match try std.sys.Fs.stat(path) {
+        .Ok(meta) => meta
+        .Err(error) => {
+            if error.kind == .NotFound { fail Problem { text: "$name is gone. Remove it or attach it again" } }
+            fail Problem { text: "$name cannot be read: ${reason(error)}" }
+        }
+    }
+    if meta.kind != .File || meta.len != file.size || meta.modified != modified { fail changed }
+    let bytes = match try std.sys.Fs.read(path) {
+        .Ok(bytes) => bytes.clone()
+        .Err(error) => fail Problem { text: "$name cannot be read: ${reason(error)}" }
+    }
+    if bytes.len() != file.size { fail changed }
+    bytes
+}
+
+/// The size of the files together.
+pub fn total(files: Vec<Attached>) -> u64 {
+    let sum: u64 = 0
+    for file in files { sum += file.size }
+    sum
+}
+
+/// Why the message cannot go out with these files yet, or `.None`.
+pub fn problem(files: Vec<Attached>) -> Option<str> {
+    let loading: u64 = 0
+    for file in files {
+        if file.source is .Failed(_) { return .Some("${file.name} did not load. Remove it to send") }
+        if file.source is .Loading { .. } { loading += 1 }
+    }
+    if loading == 1 { return .Some("Loading 1 attachment…") }
+    if loading > 1 { return .Some("Loading $loading attachments…") }
+    over_limit(total(files))
+}
+
+fn over_limit(total: u64) -> Option<str> {
+    if total <= MAX_FILES { return .None }
+    .Some("The files have ${fax.attachments.size(total)}. Gmail sends at most ${fax.attachments.size(MAX_FILES)}. Remove some")
+}
+
+/// The files of the message, for the send. Local files are read now. The images of the quote
+/// count for the limit too.
+pub fn load(files: Vec<Attached>, inline: Vec<fax.mime.File>) -> Vec<fax.mime.File> needs { std.sys.Fs } fails { Problem } {
+    if problem(files) is .Some(text) { fail Problem { text } }
+    let images: u64 = 0
+    for image in inline { images += image.data.len() }
+    if over_limit(total(files) + images) is .Some(text) { fail Problem { text } }
+    let out: Vec<fax.mime.File> = []
+    for file in files {
+        let data: Vec<u8> = match file.source {
+            .Bytes(bytes) => bytes.clone()
+            .Path { path, modified } => read(path, file, modified)?
+            _ => fail Problem { text: "${file.name} did not load" }
+        }
+        out.push(fax.mime.File { name: file.name.clone(), mime_type: file.mime_type.clone(), data })
+    }
+    out
+}
+
+/// The bytes of the forwarded attachment `part` of `message` loaded.
+pub fn loaded(mut files: Vec<Attached>, message: str, part: str, result: Result<Vec<u8>, str>) {
+    for i in 0..files.len() {
+        if files[i].source != (Source.Loading { message: message.clone(), part: part.clone() }) { continue }
+        match result {
+            .Ok(bytes) => {
+                files[i].size = bytes.len()
+                files[i].source = .Bytes(bytes.clone())
+            }
+            .Err(error) => files[i].source = .Failed(error.clone())
+        }
+        return
+    }
+}
+
+/// The attachments of a forwarded original as files of the new message. Bytes that came with the
+/// message are there at once.
+pub fn forwarded(message: str, attachments: Vec<fax.gmail.Attachment>) -> Vec<Attached> {
+    let out: Vec<Attached> = []
+    for a in attachments {
+        let source: Source = match a.body {
+            .Data(bytes) => .Bytes(bytes.clone())
+            .Id(_) => .Loading { message: message.clone(), part: a.part_id.clone() }
+        }
+        out.push(Attached { name: fax.attachments.safe_name(a.name), mime_type: a.mime_type.clone(), size: a.size, source })
+    }
+    out
+}
+
+/// Local files as attachments, and the error of the first file that cannot go. Demo mode
+/// attaches no files of the user.
+pub fn from_paths(paths: Vec<str>, demo: bool) -> (Vec<Attached>, Option<str>) needs { std.sys.Fs } {
+    let files: Vec<Attached> = []
+    if demo { return (files, .Some("Demo mode attaches no files of this Mac")) }
+    let error: Option<str> = .None
+    for path in paths {
+        match try file(path) {
+            .Ok(file) => files.push(file.clone())
+            .Err(failed) => if error is .None { error = .Some(failed.text.clone()) }
+        }
+    }
+    (files, error)
+}

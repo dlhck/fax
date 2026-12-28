@@ -1,0 +1,94 @@
+/// Reply all, reply to one message and forward. These open the composer with the recipients, the
+/// subject and the quoted original. The reply box answers the newest message.
+namespace fax.respond
+
+/// A link of a message header in the page of the mail: `fax:<token>/<kind>/<message id>`. Only the
+/// links of the page with `token` have the token. A link of the mail itself gives `.None`.
+pub fn parse_link(url: str, token: str) -> Option<(fax.reply.Respond, str)> {
+    let (given, rest) = fax.text.split_once(fax.text.strip_prefix(url, "fax:")?, "/")?
+    if token.len() < 16 || given != token { return .None }
+    let (name, id) = fax.text.split_once(rest, "/")?
+    let kind: fax.reply.Respond = match name { "reply" => .Reply, "reply-all" => .ReplyAll, "forward" => .Forward, _ => return .None }
+    if plain(id) { .Some((kind, id.clone())) } else { .None }
+}
+
+/// The id of a message.
+fn plain(id: str) -> bool {
+    for i in 0..id.len() { if !"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-".contains(id[i..i + 1]) { return false } }
+    !id.is_empty()
+}
+
+/// The link of a draft in the page of the mail: `fax:<token>/draft/<message id>`.
+pub fn parse_draft_link(url: str, token: str) -> Option<str> {
+    let (given, rest) = fax.text.split_once(fax.text.strip_prefix(url, "fax:")?, "/")?
+    let id = fax.text.strip_prefix(rest, "draft/")?
+    if token.len() >= 16 && given == token && plain(id) { .Some(id.clone()) } else { .None }
+}
+
+/// The addresses of the user: the account and its send-as addresses.
+pub fn my_addresses(s: fax.app.State) -> Vec<str> {
+    let out: Vec<str> = [s.me.clone()]
+    for a in s.composer.aliases { out.push(a.email.clone()) }
+    out
+}
+
+/// A click on Reply, Reply all or Forward, for the message `id` or else the newest message. Reply to
+/// the newest message opens the reply box. With `command`, and for an older message, the composer
+/// opens.
+pub fn answer(mut s: fax.app.State, kind: fax.reply.Respond, id: Option<str>, command: bool, mut cmds: ui.Cmds<fax.app.Msg>) needs { fax.app.World } {
+    let .Some(t) = s.thread() else { return }
+    if kind == .Reply && !command && (id is .None || id == .Some(t.last().id.clone())) { fax.reply_ui.update(mut s, .Open, mut cmds); return }
+    let message: Option<fax.gmail.Message> = .None
+    if id is .Some(wanted) { for m in t.messages { if m.id == wanted { message = .Some(m.clone()) } } } else { message = .Some(t.last().to_owned()) }
+    let .Some(m) = message else { return }
+    if !fax.composer_ui.open_new(mut s) { return }
+    let (to, cc) = fax.reply.recipients(m, my_addresses(s), kind)
+    let store = s.signatures.store.clone()
+    let alias = fax.from.alias_for(s.composer.aliases, m)
+    fax.composer_ui.with(mut s) { mut c =>
+        c.respond(store, to, cc, fax.reply.subject(kind, m.subject))
+        if alias is .Some(a) { c.set_from(store, a.email, true) }
+    }
+    s.composer.answer = .Some(fax.send.Answer { thread_id: t.id.clone(), message: m, kind })
+    follow(mut s)
+    fax.composer_ui.show(mut s, mut cmds)
+}
+
+/// The quote of `m` with the inline images that the page has, and the attachments that a forward
+/// carries. `.None` while the bodies of the thread load.
+pub fn quote_of(s: fax.app.State, thread: str, m: fax.gmail.Message, kind: fax.reply.Respond) -> Option<(fax.reply.Quote, Vec<fax.attach.Attached>)> needs { std.sys.Clock } {
+    if s.mail.partial(thread) { return .None }
+    let quote = fax.reply.Quote.new(m, kind).with_images(m) { id => s.files.inline.get_cloned((m.id.clone(), id.clone())) }
+    let files: Vec<fax.attach.Attached> = []
+    if kind == .Forward { files = fax.attach.forwarded(m.id, fax.reply.forwarded_attachments(m, quote)) }
+    if s.is_demo() {
+        // Demo mode loads nothing.
+        for i in 0..files.len() { if files[i].source is .Loading { .. } { files[i].source = .Bytes(fax.demo.file_bytes(files[i].size)) } }
+    }
+    .Some((quote, files))
+}
+
+/// The bodies of the thread are there: the composer gets the quote that waited for them, and the
+/// attachments of a forward load.
+pub fn follow(mut s: fax.app.State) needs { std.sys.Clock } {
+    let waits = if s.composer.composer is .Some(c) { c.waiting } else { false }
+    if !waits { return }
+    let .Some(a) = s.composer.answer.clone() else { return }
+    let .Some(found) = s.mail.data.get_view(a.thread_id) else { return }
+    let message: Option<fax.gmail.Message> = .None
+    for m in found.thread.messages { if m.id == a.message.id { message = .Some(m.clone()) } }
+    let .Some(m) = message else { return }
+    let .Some((quote, files)) = quote_of(s, a.thread_id, m, a.kind) else { return }
+    // The full message has the attachments that the metadata lacks.
+    s.composer.answer = .Some(fax.send.Answer { thread_id: a.thread_id.clone(), message: m.clone(), kind: a.kind })
+    for f in files {
+        let .Loading { message: from, part } = f.source else { continue }
+        for x in m.attachments { if x.part_id == part { s.work.push(.Attachment { composer: s.composer.number, message: from.clone(), file: x.clone() }) } }
+    }
+    fax.composer_ui.with(mut s) { mut c => c.set_quote(quote, files) }
+}
+
+/// The bytes of a forwarded attachment arrived. A new composer can have come meanwhile.
+pub fn loaded(mut s: fax.app.State, composer: u64, message: str, part: str, result: Result<Vec<u8>, str>) {
+    if s.composer.number == composer { fax.composer_ui.with(mut s) { mut c => fax.attach.loaded(mut c.files, message, part, result) } }
+}

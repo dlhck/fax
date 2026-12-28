@@ -1,0 +1,441 @@
+namespace fax.draft_ui
+
+fn step(mut s: fax.app.State, step: Step) needs { fax.app.World } { fax.app.play(mut s, [.Drafts(.Demo(step.clone()))]) }
+
+/// The page of the body answers with this text.
+fn body(mut s: fax.app.State, text: str) needs { fax.app.World } {
+    let cmds = ui.Cmds.new<fax.app.Msg>()
+    fax.composer_ui.answer(mut s, .Compose, text, mut cmds)
+}
+
+fn write(mut s: fax.app.State) needs { fax.app.World } {
+    fax.app.play(mut s, [
+        .Composer(.Open), .Composer(.Address { field: .To, text: "ann@example.com," }), .Composer(.Subject("Hello"))
+        .Editor { kind: .Compose, text: r#"{"t":"changed","empty":false}"# }, .Editor { kind: .Compose, text: r#"{"t":"edit"}"# }
+    ])
+}
+
+fn send(mut s: fax.app.State, text: str) needs { fax.app.World } {
+    fax.app.play(mut s, [.Composer(.Send)])
+    body(mut s, text)
+}
+
+fn composing(s: fax.app.State) -> bool { s.composer.composer is .Some(_) }
+fn made(s: fax.app.State) -> u64 { s.drafts.demo.made }
+fn raw(s: fax.app.State, at: u64) -> str { s.drafts.demo.drafts[at].1.clone() }
+
+/// The answer to the open question, or "".
+fn asks(s: fax.app.State) -> str {
+    let .Some(c) = s.composer.composer else { return "" }
+    let .Some(q) = c.confirm else { return "none" }
+    match q.ask { .Changed => "changed", .Gone => "gone", .NotSaved(e) => e.clone(), .Discard { .. } => "discard" }
+}
+
+test "a close saves the message as a draft, and a change updates the same draft" {
+    provide { fax.app.Fake } {
+        let s = fax.app.State.demo()
+        write(mut s)
+        step(mut s, .Save)
+        body(mut s, "First words")
+        assert composing(s) && s.drafts.count == 1 && made(s) == 1
+        assert s.composer.composer is .Some(c) && c.saved == .Some("Saved") && c.has_draft
+        fax.app.play(mut s, [.Composer(.Subject("Hello again")), .Composer(.Close)])
+        assert composing(s)
+        body(mut s, "First words")
+        assert !composing(s) && s.drafts.demo.drafts.len() == 1 && made(s) == 2 && s.drafts.jobs.is_empty()
+        assert raw(s, 0).contains("Subject: Hello again") && raw(s, 0).contains("X-Fax-Draft: v=1; token=")
+    }
+}
+
+test "an empty message leaves no draft, and an opened draft without a change saves nothing" {
+    provide { fax.app.Fake } {
+        let s = fax.app.State.demo()
+        fax.app.play(mut s, [.Composer(.Open), .Composer(.Close)])
+        body(mut s, "")
+        assert !composing(s) && made(s) == 0
+        step(mut s, .All([.Drafts, .Open("r-offsite")]))
+        assert composing(s) && s.drafts.count == 4 && s.mail.status == ""
+        body(mut s, "The agenda")
+        fax.app.play(mut s, [.Composer(.Close)])
+        body(mut s, "The agenda")
+        assert !composing(s) && made(s) == 0
+    }
+}
+
+test "a draft of an answer opens with its thread and its kind" {
+    provide { fax.app.Fake } {
+        let s = fax.app.State.demo()
+        step(mut s, .All([.Drafts, .Open("r-contract")]))
+        let .Some(a) = s.composer.answer else { assert false; return }
+        assert a.thread_id == "contract" && a.kind == .Reply && a.message.id == ""
+        fax.app.play(mut s, [.Drafts(.Open { message: "r-budget-m0", edit: false })])
+        assert s.mail.status == "Close the open message first"
+    }
+}
+
+test "a save waits three seconds after the last change" {
+    provide { fax.app.Fake } {
+        let s = fax.app.State.demo()
+        write(mut s)
+        fax.app.play(mut s, [.Drafts(.Tick(s.session.number))])
+        let .Some(id) = composer_job(mut s) else { assert false; return }
+        assert s.drafts.jobs.get_view(id) is .Some(j) && j.autosave.dirty()
+        let past = std.sys.Clock.now() - 4_000_000_000
+        change(mut s, id) { mut j => j.autosave = fax.autosave.Autosave {}; j.autosave.edit(past) }
+        fax.app.play(mut s, [.Drafts(.Tick(s.session.number))])
+        body(mut s, "Text")
+        assert made(s) == 1
+    }
+}
+
+test "a failed save shows the next try, and a close asks" {
+    provide { fax.app.Fake } {
+        let s = fax.app.State.demo()
+        step(mut s, .SaveError(.Some("HTTP 503: Backend Error")))
+        write(mut s)
+        step(mut s, .Save)
+        body(mut s, "Text")
+        assert s.composer.composer is .Some(c) && c.saved == .Some("Not saved. Retry in 5 s")
+        fax.app.play(mut s, [.Composer(.Close)])
+        body(mut s, "Text")
+        assert asks(s) == "HTTP 503: Backend Error"
+    }
+}
+
+test "a draft that changed in another app is not overwritten without an answer" {
+    provide { fax.app.Fake } {
+        for gone in [false, true] {
+            let s = fax.app.State.demo()
+            step(mut s, .All([.Drafts, .Open("r-offsite")]))
+            body(mut s, "The agenda")
+            step(mut s, .All([.Elsewhere(gone), .Save]))
+            body(mut s, "A new agenda")
+            assert asks(s) == (if gone { "gone" } else { "changed" }) && made(s) == 0
+            resolved(mut s, if gone { .New } else { .Mine })
+            fax.app.play(mut s, [.Drafts(.Tick(s.session.number))])
+            body(mut s, "A new agenda")
+            assert made(s) == 1 && s.drafts.demo.drafts.len() == 4
+        }
+    }
+}
+
+test "their version of a changed draft opens again" {
+    provide { fax.app.Fake } {
+        let s = fax.app.State.demo()
+        step(mut s, .All([.Drafts, .Open("r-offsite")]))
+        body(mut s, "The agenda")
+        let number = s.composer.number
+        resolved(mut s, .Theirs)
+        fax.app.play(mut s, [.Nothing])
+        assert composing(s) && s.composer.number == number + 1 && made(s) == 0
+    }
+}
+
+test "a discard in the composer deletes the draft and its message in the thread" {
+    provide { fax.app.Fake } {
+        let s = fax.app.State.demo()
+        fax.app.play(mut s, [.Show(view())])
+        step(mut s, .All([.Drafts, .Open("r-offsite")]))
+        assert s.mail.listed.len() == 4
+        discarded(mut s)
+        fax.app.play(mut s, [.Nothing])
+        assert !composing(s) && s.drafts.count == 3 && s.mail.listed.len() == 3 && s.mail.status == "Draft discarded"
+    }
+}
+
+test "a discard in the Drafts view asks, and deletes only the drafts of a thread" {
+    provide { fax.app.Fake } {
+        let s = fax.app.State.demo()
+        step(mut s, .Drafts)
+        fax.app.play(mut s, [.Show(view()), .Open("contract"), .Drafts(.AskDiscard(["contract"])), .Escape])
+        assert s.drafts.confirm is .None && s.drafts.count == 4 && s.mail.selected is .Some(_)
+        fax.app.play(mut s, [.Drafts(.AskDiscard(["contract", "draft-offsite"])), .Drafts(.Confirm)])
+        assert s.drafts.count == 2 && s.mail.status == "2 drafts discarded" && s.drafts.confirm is .None
+        fax.app.play(mut s, [.Show(.Inbox), .Open("contract")])
+        assert s.thread() is .Some(t) && t.draft() is .None && t.messages.len() == 3
+    }
+}
+
+test "a save that needs the new permission ends the session" {
+    provide { fax.app.Fake } {
+        let s = fax.app.State.demo()
+        step(mut s, .SaveError(.Some(fax.net.NEW_PERMISSION)))
+        write(mut s)
+        step(mut s, .Save)
+        body(mut s, "Text")
+        assert !s.signed_in() && s.mail.status == fax.net.NEW_PERMISSION && s.drafts.jobs.is_empty()
+    }
+}
+
+test "a send waits for the save that runs, and a held draft goes after the content" {
+    provide { fax.app.Fake } {
+        let s = fax.app.State.new()
+        s.session.on = true
+        write(mut s)
+        let .Some(id) = composer_job(mut s) else { assert false; return }
+        change(mut s, id) { mut j => j.saving = true }
+        send(mut s, "Text")
+        assert s.work.is_empty() && s.mail.status == "Sending…"
+        let draft = fax.gmail.DraftRef { id: "r-1", message_id: "m-1", thread_id: "t-1" }
+        fax.app.play(mut s, [.Answer(.Draft(.Saved { job: id, message: fax.compose.Outgoing {}, result: .Ok(.Done(.Some(draft.clone()))) }))])
+        let sends = s.work.any({ w => w is .Draft(.Send(o)) && o.known.draft == .Some(draft.clone()) && o.letter.message.text.contains("Text") })
+        assert sends
+    }
+}
+
+test "undo send holds the message as a draft, and brings it back" {
+    provide { fax.app.Fake } {
+        let s = fax.app.State.demo()
+        fax.app.play(mut s, [.Drafts(.UndoSeconds(10))])
+        write(mut s)
+        send(mut s, "Text")
+        // The composer closes, the message is a draft, and nothing went out.
+        assert !composing(s) && s.drafts.demo.drafts.len() == 1 && s.composer.outbox.is_empty() && send_held(s)
+        assert s.notice is .Some(n) && n.text == "Sending…" && n.reopen is .Some(.Undo(_)) && n.time == std.time.seconds(11)
+        let .Some((id, hold)) = holding(s) else { assert false; return }
+        fax.app.play(mut s, [.Undo])
+        assert s.composer.composer is .Some(c) && c.fields[0].chips[0].email == "ann@example.com" && c.subject == "Hello"
+        // The timer of the first hold does nothing.
+        fax.app.play(mut s, [.Drafts(.Release { session: s.session.number, id, state: hold })])
+        assert s.composer.outbox.is_empty() && s.drafts.held.entries.is_empty()
+        // At the end of the hold the message goes. Demo mode has no network, so the draft stays.
+        body(mut s, "Text")
+        send(mut s, "Text")
+        step(mut s, .Release)
+        assert s.composer.outbox.len() == 1 && s.drafts.demo.drafts.len() == 1 && !send_held(s)
+        assert s.notice is .Some(n) && n.text == "Not sent. The message is in Drafts" && n.reopen is .Some(.Open(_))
+        fax.app.play(mut s, [.Drafts(.Reopen)])
+        assert composing(s)
+    }
+}
+
+fn holding(s: fax.app.State) -> Option<(u64, fax.hold.State)> {
+    let out: Option<(u64, fax.hold.State)> = .None
+    s.drafts.jobs.for_each { id, j => if j.held is .Some(h) { out = .Some((id, h.state)) } }
+    out
+}
+
+test "a held message stays when its save needs the new permission" {
+    provide { fax.app.Fake } {
+        let s = fax.app.State.demo()
+        step(mut s, .SaveError(.Some(fax.net.NEW_PERMISSION)))
+        fax.app.play(mut s, [.Drafts(.UndoSeconds(10))])
+        write(mut s)
+        send(mut s, "Text")
+        step(mut s, .Release)
+        assert s.signed_in() && s.notice is .Some(n) && n.reopen is .Some(.Open(_))
+        fax.app.play(mut s, [.Drafts(.Reopen)])
+        assert s.composer.composer is .Some(c) && c.fields[0].chips[0].email == "ann@example.com"
+    }
+}
+
+test "a hold that the app did not finish shows at the start" {
+    provide { fax.app.Fake } {
+        let s = fax.app.State.demo()
+        step(mut s, .Unsent(1))
+        assert s.notice is .Some(n) && n.text == "A message was not sent. It is in Drafts" && n.reopen == .Some(.Drafts)
+        assert s.drafts.held.entries.is_empty()
+        fax.app.play(mut s, [.Drafts(.Reopen)])
+        assert s.view == view() && s.notice is .None
+        step(mut s, .Unsent(2))
+        assert s.notice is .Some(n) && n.text == "2 messages were not sent. They are in Drafts"
+    }
+}
+
+test "a file of a draft that loads stops the save, and arrives in its composer only" {
+    provide { fax.app.Fake } {
+        let s = fax.app.State.demo()
+        write(mut s)
+        let file = fax.attach.Attached { name: "plan.pdf", mime_type: "application/pdf", size: 3, source: .Loading { message: "m1", part: "1" } }
+        fax.composer_ui.with(mut s) { mut c => c.files.push(file.clone()) }
+        step(mut s, .Save)
+        body(mut s, "Text")
+        assert made(s) == 0
+        let number = s.composer.number
+        fax.respond.loaded(mut s, number + 1, "m1", "1", .Ok([1, 2, 3]))
+        assert s.composer.composer is .Some(c) && c.files[0].source is .Loading { .. }
+        fax.respond.loaded(mut s, number, "m1", "1", .Ok([1, 2, 3]))
+        step(mut s, .Save)
+        body(mut s, "Text")
+        assert made(s) == 1 && raw(s, 0).contains("plan.pdf")
+    }
+}
+
+test "a hold ends in its account while another one shows" {
+    provide { fax.app.Fake } {
+        let s = fax.account_ui.several(2)
+        fax.app.play(mut s, [.Drafts(.UndoSeconds(10))])
+        write(mut s)
+        send(mut s, "Text")
+        let .Some((id, hold)) = holding(s) else { assert false; return }
+        let session = s.session.number
+        fax.account_ui.show(mut s, fax.accounts.Account { number: 2 })
+        assert s.drafts.undo_send == 10 && !send_held(s)
+        fax.app.play(mut s, [.Drafts(.Release { session, id, state: hold })])
+        assert s.drafts.jobs.is_empty() && s.accounts.hub.others[0].drafts.jobs.get_view(id) is .Some(j) && j.then is .Send(_)
+    }
+}
+
+test "in all inboxes, z undoes the send of another account" {
+    provide { fax.app.Fake } {
+        let s = fax.account_ui.several(2)
+        fax.app.play(mut s, [.Drafts(.UndoSeconds(10))])
+        write(mut s)
+        send(mut s, "Text")
+        fax.app.play(mut s, [.Show(.Unified)])
+        fax.account_ui.bring(mut s, 0)
+        assert !composing(s) && s.session.account.number == 2
+        fax.app.play(mut s, [.Undo])
+        assert composing(s) && s.session.account.number == 1
+    }
+}
+
+test "in the Drafts view, # asks for the selected threads, or else for the open one" {
+    provide { fax.app.Fake } {
+        let s = fax.app.State.demo()
+        step(mut s, .Drafts)
+        fax.app.play(mut s, [.Show(view()), .Open("contract")])
+        fax.app.press(mut s, "#")
+        assert s.drafts.confirm == .Some(["contract"])
+        fax.app.play(mut s, [.Escape, .Select(.Open)])
+        fax.app.press(mut s, "#")
+        assert s.drafts.confirm is .Some(ids) && ids.len() == 4
+    }
+}
+
+// ---- the reply box ----
+
+fn reply_page(mut s: fax.app.State, text: str) needs { fax.app.World } {
+    let cmds = ui.Cmds.new<fax.app.Msg>()
+    fax.composer_ui.answer(mut s, .Reply, text, mut cmds)
+}
+
+/// The user opens the box and types.
+fn reply(mut s: fax.app.State) needs { fax.app.World } {
+    fax.app.play(mut s, [.Reply(.Open), .Editor { kind: .Reply, text: r#"{"t":"changed","empty":false}"# }, .Editor { kind: .Reply, text: r#"{"t":"edit"}"# }])
+}
+
+fn opened(s: fax.app.State) -> fax.gmail.Opened { fax.gmail.open_raw(s.drafts.demo.drafts[0].0, s.drafts.demo.drafts[0].1) }
+
+test "the reply box saves a draft when it or its thread closes" {
+    provide { fax.app.Fake } {
+        for next in [fax.app.Msg.Open("contract"), fax.app.Msg.Reply(.Close)] {
+            let s = fax.reply_ui.conversation()
+            reply(mut s)
+            fax.app.play(mut s, [next.clone()])
+            assert !s.reply.open
+            reply_page(mut s, "Draft text")
+            let o = opened(s)
+            assert made(s) == 1 && o.reference.thread_id == "a" && o.message.body.contains("Draft text") && o.in_reply_to == "<a2@example.com>"
+            assert o.marker is .Some(m) && m.contains("kind=reply")
+            assert s.drafts.jobs.is_empty()
+            // A box without text saves nothing.
+            fax.app.play(mut s, [.Reply(.Open), .Reply(.Close)])
+            assert made(s) == 1 && s.reply.editor.asked.is_empty()
+        }
+    }
+}
+
+test "undo opens the reply box again, and a send shows sent" {
+    provide { fax.app.Fake } {
+        let s = fax.reply_ui.conversation()
+        s.drafts.undo_send = 10
+        reply(mut s)
+        fax.app.play(mut s, [.Reply(.Send)])
+        reply_page(mut s, "Thanks")
+        assert !s.reply.open && s.notice is .Some(n) && n.text == "Sending…"
+        fax.app.play(mut s, [.Undo])
+        assert s.reply.open && !s.reply.editor.empty && s.composer.composer is .None && s.notice is .Some(n) && n.text == "Sending undone"
+        // The box has the job and the draft of the message again.
+        reply_page(mut s, "Thanks")
+        fax.app.play(mut s, [.Reply(.Send)])
+        reply_page(mut s, "Thanks")
+        assert s.drafts.demo.drafts.len() == 1
+        let .Some((id, _)) = holding(s) else { assert false; return }
+        held_result(mut s, id, .Ok(.Done(.None)))
+        assert s.notice is .Some(n) && n.text == "Sent"
+    }
+}
+
+test "a refused reply without a hold keeps its text, and Open brings it back" {
+    provide { fax.app.Fake } {
+        let s = fax.reply_ui.conversation()
+        assert s.drafts.undo_send == 0
+        reply(mut s)
+        // Demo mode has no network, so the send fails.
+        fax.app.play(mut s, [.Reply(.Send)])
+        reply_page(mut s, "Thanks")
+        assert !s.reply.open && s.notice is .Some(n) && n.text == "Not sent" && n.reopen is .Some(.Open(_))
+        fax.app.play(mut s, [.Nothing])
+        assert s.drafts.demo.drafts.len() == 1 && opened(s).message.body.contains("Thanks")
+        fax.app.play(mut s, [.Drafts(.Reopen)])
+        assert s.reply.open && !s.reply.editor.empty && s.drafts.demo.drafts.len() == 1
+    }
+}
+
+test "the reply box answers the message of its first text" {
+    provide { fax.app.Fake } {
+        let s = fax.reply_ui.conversation()
+        s.drafts.undo_send = 10
+        reply(mut s)
+        // Bob answers the thread, and the sync gives the new message.
+        let _ = s.mail.data.modify("a") { mut x =>
+            let bob = fax.gmail.Message { id: "a-3", from_name: "Bob", from_email: "bob@example.com", rfc_id: "<a3@example.com>", ..x.thread.messages[1].clone() }
+            x.thread.messages.push(bob)
+        }
+        s.page += 1
+        fax.app.play(mut s, [.Reply(.Send)])
+        reply_page(mut s, "For Ann only")
+        let o = opened(s)
+        assert o.in_reply_to == "<a2@example.com>" && o.message.to.contains("ann@example.com") && !o.message.to.contains("bob@example.com")
+    }
+}
+
+test "Edit draft opens a reply draft in the reply box, and the page leaves it out" {
+    provide { fax.app.Fake } {
+        let s = fax.reply_ui.conversation()
+        reply(mut s)
+        fax.app.play(mut s, [.Reply(.Close)])
+        reply_page(mut s, "First words")
+        let o = opened(s)
+        let _ = s.mail.data.modify("a") { mut x => x.thread.messages.push(o.message.clone()) }
+        fax.app.play(mut s, [.Link("fax:${s.token}/draft/${o.reference.message_id}")])
+        assert s.reply.open && s.composer.composer is .None && !s.reply.editor.empty
+        assert s.thread() is .Some(t) && t.messages.len() == 3 && without_open_draft(s, t).messages.len() == 2
+        reply_page(mut s, "First words")
+        assert s.reply.saved == .Some("Saved")
+        fax.app.play(mut s, [.Editor { kind: .Reply, text: r#"{"t":"edit"}"# }, .Reply(.Close)])
+        reply_page(mut s, "First words and more")
+        assert s.drafts.demo.drafts.len() == 1 && opened(s).reference.id == o.reference.id && opened(s).message.body.contains("and more")
+    }
+}
+
+test "a draft that the reply box cannot show opens in the composer" {
+    provide { fax.app.Fake } {
+        let s = fax.app.State.demo()
+        step(mut s, .Drafts)
+        s.token = "0123456789abcdef0123456789abcdef"
+        fax.app.play(mut s, [.Open("budget"), .Link("fax:${s.token}/draft/r-budget-m0")])
+        assert !s.reply.open && composing(s)
+    }
+}
+
+test "a move into the composer keeps one draft, and a save that runs ends on the moved job" {
+    provide { fax.app.Fake } {
+        let s = fax.reply_ui.conversation()
+        reply(mut s)
+        step(mut s, .Save)
+        fax.app.play(mut s, [.Reply(.Move)])
+        // The answers of the save and of the move.
+        reply_page(mut s, "Moved text")
+        reply_page(mut s, "Moved text")
+        assert composing(s) && !s.reply.open && made(s) == 1
+        let .Some(id) = composer_job(mut s) else { assert false; return }
+        assert s.drafts.jobs.len() == 1 && s.drafts.jobs.get_view(id) is .Some(j) && j.autosave.known.draft is .Some(d) && d.id == "r-new-1"
+        // The composer saves into the same draft.
+        body(mut s, "Moved text")
+        step(mut s, .Save)
+        body(mut s, "Moved text and more")
+        assert s.drafts.demo.drafts.len() == 1 && opened(s).message.body.contains("and more")
+    }
+}

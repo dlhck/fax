@@ -1,0 +1,108 @@
+/// Suggested descriptions of smart filters and the sender rule of a filter, from local rules over
+/// the examples. No model and no request: the common sender or domain, the Jev category and the
+/// common subject words.
+///
+/// Mail is hostile input, and a description goes into the questions to Jev. So a suggestion takes
+/// from the mail only an address and a few words of letters and digits, and the user sees and can
+/// change it before the save.
+namespace fax.smart_suggest
+
+/// Subject words that say nothing about a kind of mail.
+const COMMON: [str; 24] = ["about", "also", "been", "from", "have", "here", "into", "just", "more", "only", "that",
+    "than", "their", "them", "then", "there", "they", "this", "were", "what", "when", "which", "will", "your"]
+const WORDS: u64 = 3
+
+/// The sender that all examples share.
+@derive(Eq, Show)
+pub enum Sender {
+    Address(str),
+    /// Never a domain of a public mail provider.
+    Domain(str),
+}
+
+pub fn Sender.text(s: Sender) -> str { match s { .Address(text) | .Domain(text) => text.clone() } }
+
+/// An address or a domain of letters, digits and `.-_+@` only.
+fn plain(text: str) -> bool {
+    if text.is_empty() || text.len() > 100 { return false }
+    for i in 0..text.len() { if !fax.text.is_alnum(text.byte(i)) && !fax.text.has_byte(".-_+@", text.byte(i)) { return false } }
+    true
+}
+
+/// The address that each example has, or else the domain that each has.
+pub fn common_sender(examples: Vec<fax.smart.ExampleText>) -> Option<Sender> {
+    if examples.is_empty() { return .None }
+    let first = fax.smart.address(examples[0].from)
+    if !plain(first) { return .None }
+    let host = fax.smart.domain(first) ?? ""
+    let same_address = true
+    let same_host = !host.is_empty() && !fax.text.one_of(host, fax.smart.PUBLIC_MAIL)
+    for e in examples {
+        let address = fax.smart.address(e.from)
+        if address != first { same_address = false }
+        if (fax.smart.domain(address) ?? "") != host { same_host = false }
+    }
+    if same_address { .Some(.Address(first)) } else if same_host { .Some(.Domain(host)) } else { .None }
+}
+
+/// The Gmail filter for the sender that all examples share, with the actions of the smart filter.
+/// Gmail applies it to each new mail from that sender, without Jev. A domain becomes `@domain`,
+/// as Gmail web writes it.
+pub fn gmail_filter(examples: Vec<fax.smart.ExampleText>, actions: fax.smart.Actions) -> Option<fax.filters.Filter> {
+    let plan = fax.filters.Plan { label: actions.label.clone(), skip_inbox: actions.skip_inbox, mark_read: actions.mark_read, star: actions.star }
+    if plan == (fax.filters.Plan {}) { return .None }
+    let from = match common_sender(examples)? { .Address(address) => address.clone(), .Domain(domain) => "@$domain" }
+    .Some(fax.filters.from_sender(from, plan))
+}
+
+/// The words of a subject that can describe a kind of mail, in lower case.
+fn words(subject: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word: str = ""
+    for c in "$subject ".chars() {
+        if c == '-' || std.text.is_alphanumeric(std.text.Char(c)) {
+            word.push_scalar(c)
+            continue
+        }
+        let found = fax.text.lower_all(fax.text.trim_start_set(fax.text.trim_end_set(word, "-"), "-"))
+        let count = fax.text.char_count(found)
+        let letters = false
+        for l in found.chars() { if std.text.is_alphabetic(std.text.Char(l)) { letters = true } }
+        if count >= 4 && count <= 20 && letters && !fax.text.one_of(found, COMMON) && !out.contains(found) { out.push(found) }
+        word = ""
+    }
+    out
+}
+
+/// With one example, its first words. With more, the words of two or more subjects.
+fn common_words(examples: Vec<fax.smart.ExampleText>) -> Vec<str> {
+    let lists: Vec<Vec<str>> = []
+    for e in examples { lists.push(words(e.subject)) }
+    let common: Vec<str> = []
+    for list in lists {
+        for word in list {
+            let count: u64 = 0
+            for other in lists { if other.contains(word) { count += 1 } }
+            if (lists.len() == 1 || count >= 2) && !common.contains(word) { common.push(word.clone()) }
+        }
+    }
+    common.truncate(WORDS)
+    common
+}
+
+/// A description such as "Notification mail from trips@example.com about check-in, flight and
+/// lisbon.", or `.None` when the rules find nothing. `category` is the Jev category that the
+/// examples share.
+pub fn suggest(examples: Vec<fax.smart.ExampleText>, category: Option<str>) -> Option<str> {
+    let sender = common_sender(examples)
+    let found = common_words(examples)
+    if category is .None && sender is .None && found.is_empty() { return .None }
+    let text: str = if category is .Some(c) { "$c mail" } else { "Mail" }
+    if sender is .Some(s) { text.push(" from ${s.text()}") }
+    for i in 0..found.len() {
+        text.push(if i == 0 { " about " } else if i + 1 == found.len() { " and " } else { ", " })
+        text.push(found[i])
+    }
+    text.push(".")
+    .Some(text)
+}

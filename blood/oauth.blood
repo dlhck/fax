@@ -1,0 +1,196 @@
+/// Google OAuth for installed apps: a loopback redirect with PKCE. The refresh token is in the
+/// keychain.
+namespace fax.oauth
+
+const AUTH_URL: str = "https://accounts.google.com/o/oauth2/v2/auth"
+const TOKEN_URL: str = "https://oauth2.googleapis.com/token"
+/// `gmail.modify`: read, label, archive and send. It does not permit permanent deletion.
+/// `gmail.settings.basic`: create a Gmail filter for a smart filter. A token without one of
+/// them needs a new sign-in.
+const REQUIRED: [str; 2] = ["https://www.googleapis.com/auth/gmail.modify", "https://www.googleapis.com/auth/gmail.settings.basic"]
+/// The scope of the photo. Without it, the photo is missing and the sign-in stays.
+pub const PROFILE_SCOPE: str = "https://www.googleapis.com/auth/userinfo.profile"
+/// The scope of IMAP, only for the signal of new mail (see `fax.imap_idle`). Without it, the check
+/// each minute stays.
+pub const MAIL_SCOPE: str = "https://mail.google.com/"
+/// The scope of the answers to calendar invites. Without it, the invite card has no buttons.
+pub const CALENDAR_SCOPE: str = "https://www.googleapis.com/auth/calendar.events"
+/// The error of a sign-in when the user cleared a box of a required scope.
+const BOX_CLEARED: str = "Google did not give Fax all the permissions. Continue with Google again and select all the boxes."
+const TOKEN_ITEM: str = "google-refresh-token"
+
+fn all_scopes() -> str { "${REQUIRED[0]} ${REQUIRED[1]} $PROFILE_SCOPE $MAIL_SCOPE $CALENDAR_SCOPE" }
+
+pub fn stored_refresh_token(a: fax.accounts.Account) -> Option<str> needs { fax.os.Keychain } {
+    fax.os.Keychain.get(a.keychain_name(TOKEN_ITEM))
+}
+/// False when macOS did not save it.
+pub fn store_refresh_token(a: fax.accounts.Account, token: str) -> bool needs { fax.os.Keychain } {
+    fax.os.Keychain.set(a.keychain_name(TOKEN_ITEM), token)
+}
+pub fn sign_out(a: fax.accounts.Account) needs { fax.os.Keychain } { let _ = fax.os.Keychain.delete(a.keychain_name(TOKEN_ITEM)) }
+
+@derive(std.Json)
+struct TokenResponse {
+    access_token: str
+    expires_in: u64
+    refresh_token: Option<str> = .None
+    /// The granted scopes, with spaces between them.
+    @std.Json(rename: "scope") scopes: Option<str> = .None
+}
+
+/// True when the list `scopes` has `scope`.
+pub fn granted(scopes: str, scope: str) -> bool {
+    for s in scopes.split(" ") { if s == scope { return true } }
+    false
+}
+
+/// A token that lacks a required scope of Fax needs a new sign-in. An answer without scopes
+/// passes, and a request without the scope fails on its own.
+fn has_required(scopes: Option<str>) -> bool {
+    let .Some(s) = scopes else { return true }
+    granted(s, REQUIRED[0]) && granted(s, REQUIRED[1])
+}
+
+/// A sign-in that waits for the browser.
+pub struct Login {
+    verifier: str
+    state: str
+    redirect_uri: str
+    /// Open this URL in the browser.
+    pub url: str
+}
+
+fn random_token() -> str needs { std.sys.Random } fails { fax.net.Error } {
+    match try std.sys.Random.bytes(32) {
+        .Ok(bytes) => std.enc.base64_str(bytes, .UrlNoPad),
+        .Err(_) => fail .Other("macOS gave no random bytes"),
+    }
+}
+
+/// The sign-in for a listener on `port` of the loopback address.
+pub fn begin_login(config: fax.config.Config, port: u16) -> Login needs { std.sys.Random } fails { fax.net.Error } {
+    let redirect_uri = "http://127.0.0.1:$port"
+    let verifier = random_token()?
+    let state = random_token()?
+    let challenge = std.enc.base64_str(std.crypto.sha256(std.bytes.of_str(verifier)), .UrlNoPad)
+    let client = fax.net.encode(config.google_client_id)
+    let url = "$AUTH_URL?response_type=code&access_type=offline&prompt=select_account%20consent&code_challenge_method=S256&client_id=$client&redirect_uri=${fax.net.encode(redirect_uri)}&scope=${fax.net.encode(all_scopes())}&code_challenge=$challenge&state=$state"
+    Login { verifier, state, redirect_uri, url }
+}
+
+/// What the first line of a request of the browser means (browsers also ask for /favicon.ico), such as `GET /?code=…&state=… HTTP/1.1`.
+@derive(Eq, Show)
+pub enum Answer { Code(str), Refused(str), NotIt }
+
+pub fn Login.read(l: Login, request_line: str) -> Answer {
+    let words: Vec<str> = []
+    for w in request_line.split(" ") { words.push(w.clone()) }
+    if words.len() < 2 { return .NotIt }
+    let .Some((_, query)) = fax.text.split_once(words[1], "?") else { return .NotIt }
+    let code = param(query, "code")
+    if code is .Some(c) {
+        return if param(query, "state") == .Some(l.state.clone()) { .Code(c) } else { .Refused("OAuth state mismatch") }
+    }
+    if param(query, "error") is .Some(e) { return .Refused("Google refused the sign-in: $e") }
+    .NotIt
+}
+
+fn param(query: str, name: str) -> Option<str> {
+    for pair in query.split("&") {
+        if fax.text.split_once(pair, "=") is .Some((key, value)) && key == name { return .Some(fax.net.decode(value)) }
+    }
+    .None
+}
+
+/// The answer to the browser.
+pub fn page(a: Answer) -> str {
+    let text = match a {
+        .NotIt => return "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n",
+        .Code(_) => "Fax is signed in. You can close this tab.",
+        .Refused(_) => "Sign-in failed. Go back to Fax and try again.",
+    }
+    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: ${text.len()}\r\n\r\n$text"
+}
+
+/// Exchanges the code for the refresh token.
+pub fn Login.finish(l: Login, config: fax.config.Config, code: str) -> str
+    needs { fax.os.Http, std.sys.Clock } fails { fax.net.Error } {
+    let tokens = token([
+        ("grant_type", "authorization_code"), ("code", code.clone()), ("code_verifier", l.verifier.clone()), ("redirect_uri", l.redirect_uri.clone()),
+        ("client_id", config.google_client_id.clone()), ("client_secret", config.google_client_secret.clone()),
+    ])?
+    if !has_required(tokens.scopes) { fail .Other(BOX_CLEARED) }
+    let .Some(refresh) = tokens.refresh_token else { fail .Other("Google returned no refresh token") }
+    refresh
+}
+
+fn token(fields: [(str, str)]) -> TokenResponse needs { fax.os.Http, std.sys.Clock } fails { fax.net.Error } {
+    let headers: Vec<(str, str)> = [("Content-Type", "application/x-www-form-urlencoded")]
+    let reply = fax.net.send(fax.os.Request { method: "POST", url: TOKEN_URL, headers, body: fax.net.form(fields) })?
+    if reply.status < 200 || reply.status >= 300 {
+        // The answer can hold no token here. `invalid_grant` is the end of the session.
+        if reply.body.contains("invalid_grant") { fail .Other(fax.net.REVOKED) }
+        fail .Other("HTTP ${reply.status}: ${reply.body.trim()}")
+    }
+    let parsed: Option<TokenResponse> = try std.json.decode<TokenResponse>(reply.body)
+    let .Some(tokens) = parsed else { fail .Parse }
+    tokens
+}
+
+/// The access token of a session. Its age comes from the wall clock, because the monotonic
+/// clock of macOS stops while the computer sleeps and the token expires at Google.
+pub struct Auth {
+    config: fax.config.Config
+    refresh_token: str
+    access: str = ""
+    /// Unix nanoseconds.
+    issued: i64 = 0
+    /// Seconds.
+    lifetime: i64 = 0
+    /// The scopes of the last access token.
+    scopes: str = ""
+}
+
+pub fn auth(config: fax.config.Config, refresh_token: str) -> Auth {
+    Auth { config: config.clone(), refresh_token: refresh_token.clone() }
+}
+
+/// The session of demo mode: each request fails and nothing goes to the network.
+pub fn offline() -> Auth {
+    Auth { config: fax.config.Config { google_client_id: "", google_client_secret: "", client_from: .File, own: false, typesafe_api_key: .None, jev_key_from: .None }, refresh_token: "" }
+}
+
+/// True while a token is valid at `now`. If the clock went back, the age is not known, so the
+/// token is not valid.
+fn valid(issued: i64, lifetime: i64, now: i64) -> bool { now >= issued && now - issued < lifetime * 1_000_000_000 }
+
+pub fn Auth.access_token(mut a: Auth) -> str needs { fax.os.Http, std.sys.Clock } fails { fax.net.Error } {
+    if a.refresh_token.is_empty() { fail .Other("Demo mode has no network") }
+    let now = std.time.wall_ns()
+    if !a.access.is_empty() && valid(a.issued, a.lifetime, now) { return a.access.clone() }
+    let tokens = token([
+        ("grant_type", "refresh_token"), ("refresh_token", a.refresh_token.clone()),
+        ("client_id", a.config.google_client_id.clone()), ("client_secret", a.config.google_client_secret.clone()),
+    ])?
+    if !has_required(tokens.scopes) { fail .Other(fax.net.NEW_PERMISSION) }
+    a.access = tokens.access_token.clone()
+    a.issued = now
+    // Refresh one minute early.
+    a.lifetime = std.num.max(tokens.expires_in.to_i64() - 60, 0)
+    a.scopes = tokens.scopes ?? ""
+    a.access.clone()
+}
+
+/// A new access token after Gmail refused `refused` (HTTP 401). If another thread got a new
+/// token already, that token stays.
+pub fn Auth.renew(mut a: Auth, refused: str) -> str needs { fax.os.Http, std.sys.Clock } fails { fax.net.Error } {
+    if a.access == refused { a.access = "" }
+    a.access_token()?
+}
+
+/// True when the session has `scope`.
+pub fn Auth.permits(mut a: Auth, scope: str) -> bool needs { fax.os.Http, std.sys.Clock } fails { fax.net.Error } {
+    let _ = a.access_token()?
+    granted(a.scopes, scope)
+}

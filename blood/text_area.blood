@@ -1,0 +1,273 @@
+/// A text field with more than one line. `ui.View.editor` needs a `ui.Scene`, and Fax has a runner.
+/// It does not show the text of an input method before the commit.
+namespace fax.text_area
+
+/// The height of a line.
+const LINE: f32 = 17.5
+const PAD: f32 = 10.0
+/// The undo steps that a field keeps.
+const UNDO_STEPS: u64 = 100
+
+/// The text of a field. `caret` and `anchor` are offsets in bytes, and the selection is between
+/// them.
+pub struct Area {
+    pub text: str = ""
+    pub caret: u64 = 0
+    pub anchor: u64 = 0
+    pub focused: bool = false
+    /// The button of the pointer is down in the field.
+    held: bool = false
+    past: Vec<(str, u64)> = []
+    future: Vec<(str, u64)> = []
+}
+
+pub enum Edit {
+    /// The caret goes to an offset. With `extend`, the other end of the selection stays.
+    Caret { at: u64, extend: bool },
+    /// The same for the pointer. Its moves select until `Release`.
+    Press { at: u64, extend: bool },
+    Release,
+    Select { from: u64, to: u64 },
+    /// This text takes the place of the selection.
+    Insert(str),
+    Delete { unit: ui.CaretUnit, right: bool },
+    Focus(bool),
+    Copy, Cut, Paste, Undo, Redo,
+}
+
+pub fn new(text: str) -> Area { Area { text: text.clone(), caret: text.len(), anchor: text.len() } }
+
+fn Area.range(a: Area) -> (u64, u64) { (std.num.min(a.caret, a.anchor), std.num.max(a.caret, a.anchor)) }
+
+/// An offset can come from a drawing of an older text.
+fn Area.near(a: Area, at: u64) -> u64 { ui.edit_snap(a.text, 0, a.text.len(), at) }
+
+fn Area.replace(mut a: Area, from: u64, to: u64, with: str) {
+    a.past.push((a.text.clone(), a.caret))
+    if a.past.len() > UNDO_STEPS { let _ = a.past.try_remove(0) }
+    a.future = []
+    a.text = "${a.text[..from]}$with${a.text[to..]}"
+    a.caret = from + with.len()
+    a.anchor = a.caret
+}
+
+pub fn Area.apply(mut a: Area, e: Edit) needs { fax.os.Desktop } {
+    let (from, to) = a.range()
+    match e {
+        .Press { at, extend } => { a.apply(.Caret { at, extend }); a.held = true }
+        .Release => a.held = false
+        .Caret { at, extend } => {
+            a.caret = a.near(at)
+            if !extend { a.anchor = a.caret }
+        }
+        .Select { from, to } => { a.anchor = a.near(from); a.caret = a.near(to) }
+        .Insert(text) => a.replace(from, to, text)
+        .Delete { unit, right } => {
+            if from != to { a.replace(from, to, ""); return }
+            let at = target(a.text, a.caret, right, unit)
+            if at != a.caret { a.replace(std.num.min(at, a.caret), std.num.max(at, a.caret), "") }
+        }
+        .Focus(on) => a.focused = on
+        .Copy => if from != to { fax.os.Desktop.copy(a.text[from..to]) }
+        .Cut => if from != to { fax.os.Desktop.copy(a.text[from..to]); a.replace(from, to, "") }
+        .Paste => {
+            let text = fax.os.Desktop.paste()
+            if !text.is_empty() { a.replace(from, to, text) }
+        }
+        .Undo => if a.past.try_pop() is .Some((text, caret)) {
+            a.future.push((std.mem.replace(mut a.text, text), a.caret))
+            a.caret = caret
+            a.anchor = caret
+        }
+        .Redo => if a.future.try_pop() is .Some((text, caret)) {
+            a.past.push((std.mem.replace(mut a.text, text), a.caret))
+            a.caret = caret
+            a.anchor = caret
+        }
+    }
+}
+
+/// Where a step from `from` ends. A line ends at a line break of the text.
+fn target(text: str, from: u64, right: bool, unit: ui.CaretUnit) -> u64 {
+    if unit is .Line {
+        let at = from
+        if right { while at < text.len() && text.byte(at) != '\n' { at += 1 } } else { while at > 0 && text.byte(at - 1) != '\n' { at -= 1 } }
+        return at
+    }
+    ui.edit_step(text, 0, text.len(), from, right, unit)
+}
+
+/// The lines of `text` in `width` as ranges of bytes. A line that wraps keeps its space.
+pub fn wrap(text: str, width: f32, measure: (str) -> f32) -> Vec<(u64, u64)> {
+    let lines: Vec<(u64, u64)> = []
+    let start: u64 = 0
+    let used: f32 = 0.0
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == '\n' {
+            lines.push((start, i))
+            i += 1
+            start = i
+            used = 0.0
+            continue
+        }
+        let end = i
+        while end < text.len() && text.byte(end) != ' ' && text.byte(end) != '\n' { end += 1 }
+        let word = measure(text[i..end].clone())
+        if used + word > width && i > start {
+            lines.push((start, i))
+            start = i
+            used = 0.0
+        }
+        // A word that is wider than a line breaks inside.
+        while word > width {
+            let cut = i
+            let sum: f32 = 0.0
+            while cut < end {
+                let next = ui.edit_step(text, 0, text.len(), cut, true, .Grapheme)
+                let one = measure(text[cut..next].clone())
+                if sum + one > width && cut > i { break }
+                sum += one
+                cut = next
+            }
+            if cut >= end { break }
+            lines.push((i, cut))
+            i = cut
+            start = cut
+            word = measure(text[i..end].clone())
+        }
+        used += word
+        i = end
+        while i < text.len() && text.byte(i) == ' ' { used += measure(" "); i += 1 }
+    }
+    lines.push((start, text.len()))
+    lines
+}
+
+/// The line that has the offset.
+fn line_of(lines: Vec<(u64, u64)>, at: u64) -> u64 {
+    let i = lines.len() - 1
+    while i > 0 && lines[i].0 > at { i -= 1 }
+    i
+}
+
+/// The line ends the text or a paragraph. A line that wraps does not.
+fn ends(lines: Vec<(u64, u64)>, i: u64) -> bool { i + 1 >= lines.len() || lines[i + 1].0 > lines[i].1 }
+
+/// The offset in the line that is nearest to `x`. `letters` has the width of each letter by its
+/// offset. With `last`, the caret can be after the last letter.
+fn offset_at(line: (u64, u64), last: bool, x: f32, letters: Vec<(u64, f32)>) -> u64 {
+    let sum: f32 = 0.0
+    let before = line.0
+    for (at, w) in letters {
+        if at < line.0 { continue }
+        if at >= line.1 { break }
+        if x < sum + w / 2.0 { return at }
+        sum += w
+        before = at
+    }
+    if last { line.1 } else { before }
+}
+
+/// The size of a field, and what it shows while it is empty.
+pub struct Look {
+    pub w: f32
+    pub min_lines: u64 = 3
+    pub max_lines: u64 = 6
+    pub placeholder: str = ""
+    /// Enter makes a new line. Without it, only ⇧Enter does.
+    pub enter: bool = true
+}
+
+/// The height of the field with this text.
+pub fn height(look: Look, lines: u64) -> f32 { std.num.clamp(lines, look.min_lines, look.max_lines).to_f32() * LINE + 13.0 }
+
+/// Draws the field.
+pub fn draw(mut v: ui.View<fax.app.Msg>, p: fax.theme.Palette, key: str, a: Area, look: Look, send: (move Edit) -> fax.app.Msg) {
+    let ink = fax.draw.Ink { color: p.text }
+    let font = fax.draw.font(ink)
+    let lines = wrap(a.text, look.w - 2.0 * PAD - 2.0, { t => v.measure_text(t, font) })
+    let letters: Vec<(u64, f32)> = []
+    let i: u64 = 0
+    while i < a.text.len() {
+        let next = ui.edit_step(a.text, 0, a.text.len(), i, true, .Grapheme)
+        letters.push((i, v.measure_text(a.text[i..next], font)))
+        i = next
+    }
+    let (from, to) = a.range()
+    let current = line_of(lines, a.caret)
+    let shown = std.num.min(lines.len(), look.max_lines)
+    let first = if current >= shown { current + 1 - shown } else { 0 }
+    let style = v.style(ui.Style { bg: .Some(p.field), border: .Some(if a.focused { p.brand } else { p.field_border }), border_w: 1.0, radius: fax.theme.RADIUS_8, clip_children: true })
+    v.col(key, ui.Box { w: .Fixed(look.w), h: .Fixed(height(look, lines.len())), pad: ui.Insets.xy(PAD, 6.0), style }) { mut v =>
+        if a.text.is_empty() { v.row("line 0", ui.Box { w: .Fill, h: .Fixed(LINE) }) { mut v =>
+            v.stack("in", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                fax.draw.text(mut v, "hint", look.placeholder, fax.draw.Ink { color: p.text_tertiary })
+                if a.focused { bar(mut v, "caret", 0.0, 1.5, p.text) }
+            }
+        }; return }
+        for n in first..first + shown {
+            let (start, end) = lines[n]
+            v.stack("line $n", ui.Box { w: .Fill, h: .Fixed(LINE) }) { mut v =>
+                let x = v.measure_text(a.text[start..std.num.clamp(from, start, end)], font)
+                if from < to && from <= end && to > start {
+                    let past = v.measure_text(a.text[start..std.num.clamp(to, start, end)], font)
+                    bar(mut v, "selection", x, std.num.max(past - x, 4.0), fax.draw.over(p, p.field).accent)
+                }
+                fax.draw.text(mut v, "text", a.text[start..end], ink)
+                if a.focused && from == to && n == current { bar(mut v, "caret", x, 1.5, p.text) }
+            }
+        }
+    }
+    let caret_x = v.measure_text(a.text[lines[current].0..a.caret], font)
+    v.on_input { move e =>
+        let n = first + std.num.max((e.y - 6.5) / LINE, 0.0).to_u64()
+        let row = std.num.min(n, lines.len() - 1)
+        let hit = offset_at(lines[row], ends(lines, row), e.x - PAD - 1.0, letters)
+        match e.kind {
+            .Down { button: .Left, clicks } => {
+                if clicks == 2 { let (lo, hi) = ui.edit_run(a.text, 0, a.text.len(), hit); return .Send(send(.Select { from: lo, to: hi })) }
+                if clicks > 2 { return .Send(send(.Select { from: 0, to: a.text.len() })) }
+                .Send(send(.Press { at: hit, extend: e.mods.shift }))
+            }
+            .Move => if a.held { .Send(send(.Caret { at: hit, extend: true })) } else { .Pass }
+            .Up { .. } | .Cancel => .Send(send(.Release))
+            .Focus => .Send(send(.Focus(true)))
+            .Blur => .Send(send(.Focus(false)))
+            .Text { text } => .Send(send(.Insert(text.clone())))
+            .Key { key: k, .. } => {
+                let mods = e.mods
+                if k is .Enter && !mods.cmd { return if look.enter || mods.shift { .Send(send(.Insert("\n"))) } else { .Pass } }
+                if k is .Space && !mods.cmd && !mods.ctrl { return .Send(send(.Insert(" "))) }
+                if (k is .Up || k is .Down) && !mods.cmd {
+                    let at = if k is .Up { if current == 0 { 0 } else { offset_at(lines[current - 1], ends(lines, current - 1), caret_x, letters) } }
+                        else if current + 1 >= lines.len() { a.text.len() } else { offset_at(lines[current + 1], ends(lines, current + 1), caret_x, letters) }
+                    return .Send(send(.Caret { at, extend: mods.shift }))
+                }
+                match ui.edit_key(k, mods) {
+                    .Pass => .Pass
+                    .Move { unit, right, extend } => {
+                        // Without ⇧, an arrow key leaves the selection at its end.
+                        let at = if from != to && !extend && unit is .Grapheme { if right { to } else { from } } else { target(a.text, a.caret, right, unit) }
+                        .Send(send(.Caret { at, extend }))
+                    }
+                    .Delete { unit, right } => .Send(send(.Delete { unit, right }))
+                    .SelectAll => .Send(send(.Select { from: 0, to: a.text.len() }))
+                    .Copy => .Send(send(.Copy))
+                    .Cut => .Send(send(.Cut))
+                    .Paste => .Send(send(.Paste))
+                    .Undo => .Send(send(.Undo))
+                    .Redo => .Send(send(.Redo))
+                }
+            }
+            _ => .Pass
+        }
+    }
+}
+
+fn bar(mut v: ui.View<fax.app.Msg>, key: str, x: f32, w: f32, color: ui.Color) {
+    let style = v.style(ui.Style { bg: .Some(color) })
+    v.row(key, ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets { left: x } }) { mut v =>
+        v.col("bar", ui.Box { w: .Fixed(w), h: .Fixed(17.0), style }) { mut _v => () }
+    }
+}

@@ -1,0 +1,345 @@
+namespace fax.autosave
+
+const S: u64 = 1_000_000_000
+const MS: u64 = 1_000_000
+const T0: u64 = 100_000_000_000
+const TOKEN: str = "feed"
+
+struct Kept { reference: fax.gmail.DraftRef, marker: str }
+
+struct Drafts {
+    kept: Vec<Kept> = []
+    log: Vec<str> = []
+    /// The next create or update fails with this error after Gmail did it.
+    unsure: bool = false
+    /// The next request fails before Gmail did it.
+    down: bool = false
+    next: u32 = 0
+}
+
+fn Drafts.request(mut d: Drafts, entry: str) fails { fax.net.Error } {
+    d.log.push(entry.clone())
+    if d.down {
+        d.down = false
+        fail .Other("HTTP 503: down")
+    }
+}
+
+fn Drafts.message(mut d: Drafts) -> str {
+    d.next += 1
+    "m${d.next}"
+}
+
+fn Drafts.after(mut d: Drafts) fails { fax.net.Error } {
+    if d.unsure {
+        d.unsure = false
+        fail .Unsure { text: "connection reset", network: true }
+    }
+}
+
+/// What the tests see of `Store.Fake`.
+priv service Control {
+    fn unsure()
+    fn down()
+    /// Another app saves the draft `id`.
+    fn change(id: str)
+    fn clear()
+    fn requests() -> Vec<str>
+    fn ids() -> Vec<str>
+}
+
+/// Drafts in memory, with a log of the requests.
+priv layer Store.Fake: Store, Control {
+    let state: std.sync.Shared<std.sync.Mutex<Drafts>> = std.sync.Shared.new_mutex<Drafts>(Drafts {})
+    fn list(_b: bool) -> (Vec<fax.gmail.DraftRef>, bool) fails { fax.net.Error } {
+        std.sync.Shared.with_mutex(state) { mut d =>
+            d.request("list")?
+            let out: Vec<fax.gmail.DraftRef> = []
+            for k in d.kept { out.push(k.reference.clone()) }
+            (out, true)
+        }
+    }
+    fn get(id: str, _b: bool) -> Option<fax.gmail.DraftRef> fails { fax.net.Error } {
+        std.sync.Shared.with_mutex(state) { mut d =>
+            d.request("get $id")?
+            let out: Option<fax.gmail.DraftRef> = .None
+            for k in d.kept { if k.reference.id == id { out = .Some(k.reference.clone()) } }
+            out
+        }
+    }
+    fn create(draft: fax.gmail.Draft, thread: Option<str>, _b: bool) -> fax.gmail.DraftRef fails { fax.net.Error } {
+        std.sync.Shared.with_mutex(state) { mut d =>
+            d.request("create")?
+            let id = "r${d.kept.len() + 1}"
+            let saved = fax.gmail.DraftRef { id, message_id: d.message(), thread_id: thread.clone() ?? "t-new" }
+            d.kept.push(Kept { reference: saved.clone(), marker: draft.marker.clone() ?? "" })
+            d.after()?
+            saved
+        }
+    }
+    fn update(id: str, _d: fax.gmail.Draft, _t: Option<str>, _b: bool) -> fax.gmail.DraftRef fails { fax.net.Error } {
+        std.sync.Shared.with_mutex(state) { mut d =>
+            d.request("update $id")?
+            let message = d.message()
+            let saved: Option<fax.gmail.DraftRef> = .None
+            for i in 0..d.kept.len() {
+                if d.kept[i].reference.id == id {
+                    d.kept[i].reference.message_id = message.clone()
+                    saved = .Some(d.kept[i].reference.clone())
+                }
+            }
+            let .Some(s) = saved else { fail .NotFound("HTTP 404: not found") }
+            d.after()?
+            s
+        }
+    }
+    fn find(token: str, _b: bool) -> Option<fax.gmail.DraftRef> fails { fax.net.Error } {
+        std.sync.Shared.with_mutex(state) { mut d =>
+            d.request("find")?
+            let out: Option<fax.gmail.DraftRef> = .None
+            for k in d.kept { if k.marker == "v=1; token=$token" { out = .Some(k.reference.clone()) } }
+            out
+        }
+    }
+    fn send(id: Option<str>, _d: fax.gmail.Draft, _t: Option<str>) fails { fax.net.Error } {
+        let gone = id ?? "new"
+        std.sync.Shared.with_mutex(state) { mut d =>
+            d.request("send $gone")?
+            d.kept.retain(|k: Kept| -> bool { k.reference.id != gone })
+        }
+    }
+    fn delete(id: str) fails { fax.net.Error } {
+        std.sync.Shared.with_mutex(state) { mut d =>
+            d.request("delete $id")?
+            d.kept.retain(|k: Kept| -> bool { k.reference.id != id })
+        }
+    }
+    // The tests of autosave open no draft and send no scheduled message.
+    fn create_raw(_raw: str, _t: Option<str>) -> fax.gmail.DraftRef fails { fax.net.Error } { fail .Other("not in the tests") }
+    fn open(_id: str) -> fax.gmail.Opened fails { fax.net.Error } { fail .Other("not in the tests") }
+    fn raw(_id: str) -> Option<(fax.gmail.DraftRef, str)> fails { fax.net.Error } { fail .Other("not in the tests") }
+    fn send_raw(_id: str, _raw: str, _t: Option<str>) fails { fax.net.Error } { fail .Other("not in the tests") }
+
+    fn unsure() { std.sync.Shared.with_mutex(state) { mut d => d.unsure = true } }
+    fn down() { std.sync.Shared.with_mutex(state) { mut d => d.down = true } }
+    fn change(id: str) {
+        std.sync.Shared.with_mutex(state) { mut d =>
+            let message = d.message()
+            for i in 0..d.kept.len() { if d.kept[i].reference.id == id { d.kept[i].reference.message_id = message.clone() } }
+        }
+    }
+    fn clear() { std.sync.Shared.with_mutex(state) { mut d => d.kept = [] } }
+    fn requests() -> Vec<str> { std.sync.Shared.with_mutex(state) { mut d => d.log.clone() } }
+    fn ids() -> Vec<str> {
+        std.sync.Shared.with_mutex(state) { mut d =>
+            let out: Vec<str> = []
+            for k in d.kept { out.push(k.reference.id.clone()) }
+            out
+        }
+    }
+}
+
+fn draft() -> fax.gmail.Draft {
+    fax.gmail.Draft { marker: .Some("v=1; token=$TOKEN"), to: ["ann@example.com"], subject: "Plan", body: "Hi" }
+}
+
+/// One save as the app does it: start, the requests, the result.
+fn run(mut a: Autosave, now: u64) -> Result<Outcome, fax.net.Error> needs { Store } {
+    a.start()
+    let result = try save(a.known, TOKEN, draft(), .None, true)
+    a.finish(result, now)
+    result
+}
+
+test "saves after a pause or after a long run of typing" {
+    let a = Autosave.of(Known {})
+    // Nothing changed: no save.
+    assert a.wait(T0) is .None
+    // A key resets the pause.
+    a.edit(T0)
+    assert a.wait(T0 + S) == .Some(2 * S)
+    a.edit(T0 + 2_500 * MS)
+    assert !a.due(T0 + 5_000 * MS)
+    assert a.due(T0 + 5_500 * MS)
+    // Typing without a pause still saves after 30 s.
+    let typing = Autosave.of(Known {})
+    for i in 0u64..80 {
+        let ms = i * 500
+        typing.edit(T0 + ms * MS)
+        if typing.due(T0 + ms * MS) {
+            assert ms == 30_000
+            typing.start()
+            break
+        }
+    }
+    assert typing.busy
+    // A save that runs is never due again, and the keys meanwhile wait for the next one.
+    typing.edit(T0 + 30_200 * MS)
+    assert typing.wait(T0 + 40_000 * MS) is .None
+    typing.finish(.Ok(Outcome.Done(.None)), T0 + 30_400 * MS)
+    assert typing.wait(T0 + 30_400 * MS) == .Some(2_800 * MS)
+    assert typing.shown == Shown.Saved
+}
+
+test "the first save creates and the next ones update after a check" {
+    provide { Store.Fake } {
+        let a = Autosave.of(Known {})
+        for _ in 0u8..3 { assert run(mut a, T0) is .Ok(_) }
+        assert Control.requests() == ["create", "list", "update r1", "list", "update r1"]
+        assert Control.ids() == ["r1"]
+        assert a.known.expect == .Some("m3")
+    }
+}
+
+test "a failed save tries again and makes no second draft" {
+    provide { Store.Fake } {
+        let a = Autosave.of(Known {})
+        a.edit(T0)
+        // Gmail did not take it: a plain retry.
+        Control.down()
+        assert run(mut a, T0) is .Err(_)
+        let retry = T0 + 5 * S
+        assert a.shown == Shown.Retry(retry, "HTTP 503: down")
+        assert a.shown.text(T0) == .Some("Not saved. Retry in 5 s")
+        assert !a.due(retry - MS)
+        assert a.due(retry)
+        // Gmail made the draft, and the answer was lost.
+        Control.unsure()
+        assert run(mut a, retry) is .Err(_)
+        assert a.known.unsure
+        assert a.shown == Shown.Retry(retry + 15 * S, "connection reset")
+        // The next save finds that draft and updates it.
+        assert run(mut a, retry) is .Ok(_)
+        assert Control.ids() == ["r1"]
+        assert Control.requests() == ["create", "create", "find", "update r1"]
+        assert a.known.draft is .Some(d) && d.id == "r1"
+        assert !a.known.unsure
+        assert a.shown == Shown.Saved
+    }
+}
+
+test "an unsure update takes the next message id" {
+    provide { Store.Fake } {
+        let a = Autosave.of(Known {})
+        assert run(mut a, T0) is .Ok(_)
+        Control.unsure()
+        assert run(mut a, T0) is .Err(_)
+        assert a.known.expect is .None
+        // Gmail did the update, so the id differs, and that is no conflict.
+        assert run(mut a, T0) == .Ok(Outcome.Done(.Some(fax.gmail.DraftRef { id: "r1", message_id: "m3", thread_id: "t-new" })))
+    }
+}
+
+test "a change in another app is not overwritten" {
+    provide { Store.Fake } {
+        let a = Autosave.of(Known {})
+        assert run(mut a, T0) is .Ok(_)
+        Control.change("r1")
+        assert run(mut a, T0) == .Ok(Outcome.Changed)
+        assert a.shown == Shown.Stopped("Changed in another app")
+        a.edit(T0)
+        // No save until the user decides.
+        assert a.wait(T0) is .None
+        // A send asks too.
+        assert send(a.known, TOKEN, draft(), .None)? == Outcome.Changed
+        for r in Control.requests() { assert !r.starts_with("send") }
+        // The user keeps the version of Fax.
+        let known = a.known.clone()
+        known.expect = .None
+        a.resume(known, T0)
+        assert a.due(T0)
+        assert run(mut a, T0) is .Ok(_)
+        let requests = Control.requests()
+        assert requests[requests.len() - 1] == "update r1"
+    }
+}
+
+test "a draft sent or discarded elsewhere is gone" {
+    provide { Store.Fake } {
+        let a = Autosave.of(Known {})
+        assert run(mut a, T0) is .Ok(_)
+        Control.clear()
+        assert run(mut a, T0) == .Ok(Outcome.Gone)
+        // Keep the text as a new draft.
+        a.resume(Known {}, T0)
+        assert run(mut a, T0) is .Ok(_)
+        assert Control.ids() == ["r1"]
+        let requests = Control.requests()
+        assert requests[requests.len() - 1] == "create"
+    }
+}
+
+test "a send goes through the saved draft" {
+    provide { Store.Fake } {
+        let a = Autosave.of(Known {})
+        // Without a draft: a new message.
+        assert send(a.known, TOKEN, draft(), .None)? == Outcome.Done(.None)
+        assert Control.requests() == ["send new"]
+        // With a draft: its id, after the check, and the draft is gone after it.
+        assert run(mut a, T0) is .Ok(_)
+        let _ = send(a.known, TOKEN, draft(), .None)?
+        assert Control.requests() == ["send new", "create", "list", "send r1"]
+        assert Control.ids().is_empty()
+    }
+}
+
+test "a send after an unsure create uses that draft" {
+    provide { Store.Fake } {
+        let a = Autosave.of(Known {})
+        Control.unsure()
+        assert run(mut a, T0) is .Err(_)
+        let _ = send(a.known, TOKEN, draft(), .None)?
+        assert Control.requests() == ["create", "find", "send r1"]
+        // No draft stays behind.
+        assert Control.ids().is_empty()
+    }
+}
+
+// The order of the app: a send waits for the save that runs.
+test "a send waits for the save that runs" {
+    provide { Store.Fake } {
+        let a = Autosave.of(Known {})
+        a.edit(T0)
+        a.start()
+        // The user sends while the create runs: the app keeps the send.
+        assert a.busy
+        let result = try save(a.known, TOKEN, draft(), .None, true)
+        a.finish(result, T0)
+        assert !a.busy
+        let _ = send(a.known, TOKEN, draft(), .None)?
+        assert Control.requests() == ["create", "list", "send r1"]
+        assert Control.ids().is_empty()
+    }
+}
+
+test "a discard deletes the draft it knows or finds" {
+    provide { Store.Fake } {
+        discard(Known {}, TOKEN)?
+        assert Control.requests().is_empty()
+        let a = Autosave.of(Known {})
+        Control.unsure()
+        assert run(mut a, T0) is .Err(_)
+        discard(a.known, TOKEN)?
+        assert Control.requests() == ["create", "find", "delete r1"]
+        assert Control.ids().is_empty()
+    }
+}
+
+layer Zeros: std.sys.Random { fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } { Vec.filled(n, 0) } }
+
+fn reply(body: str) needs { fax.os.HttpTape } { fax.os.HttpTape.push(.Some(fax.os.Reply { status: 200, body: std.bytes.of_str(body) })) }
+
+test "the store of Gmail sends the requests of the session" {
+    provide { fax.os.Http.Script, std.sys.Clock.Test, Zeros, std.sys.Stdio.Null } {
+        reply("{\"access_token\": \"one\", \"expires_in\": 3600}")
+        reply("{\"id\": \"r1\", \"message\": {\"id\": \"m1\", \"threadId\": \"t1\"}}")
+        let config = fax.config.Config { google_client_id: "client", google_client_secret: "secret", client_from: .Keychain, own: false, typesafe_api_key: .None, jev_key_from: .None }
+        let g = fax.gmail.connect(fax.oauth.auth(config, "refresh"))
+        provide { Store.Gmail(g) } {
+            assert (try save(Known {}, TOKEN, draft(), .None, false)) == .Ok(Outcome.Done(.Some(fax.gmail.DraftRef { id: "r1", message_id: "m1", thread_id: "t1" })))
+        }
+        let sent = fax.os.HttpTape.requests()
+        assert sent.len() == 2 && sent[1].method == "POST" && sent[1].url.ends_with("/drafts")
+        g.release()
+    }
+}

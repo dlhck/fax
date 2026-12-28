@@ -1,0 +1,331 @@
+namespace fax.reply_ui
+
+/// The services of the tests, with the Command key down.
+layer CommandKey: fax.native.Native {
+    fn macos() -> str { "unknown" }
+    fn command_down() -> bool { true }
+    fn quarantine(_path: str) -> bool { true }
+    fn open_file(_path: str, _reveal: bool) -> bool { false }
+    fn preview(_path: str) {}
+    fn end_preview() {}
+    fn shares() -> Option<str> { .None }
+    fn tile(_file: [u8], mut _pixels: Vec<u8>) -> bool { false }
+}
+
+const ASK: fax.gmail.Message = fax.gmail.Message { from_name: "Ann Lee", from_email: "ann@example.com", to: "alex.morgan@example.com" }
+
+/// Demo mode with the thread "a" of two messages open. The first has a file.
+pub fn conversation() -> fax.app.State needs { fax.app.World } {
+    let s = fax.app.State.demo()
+    put(mut s)
+    s.token = TOKEN.clone()
+    fax.app.play(mut s, [.Open("a")])
+    s
+}
+
+/// The thread "a" goes to the end of the list.
+fn put(mut s: fax.app.State) {
+    let plan = fax.gmail.Attachment { part_id: "1", name: "plan.pdf", mime_type: "application/pdf", size: 4, body: .Id("x") }
+    let one = fax.gmail.Message { id: "a-1", subject: "Subject a", to: "alex.morgan@example.com, Bob <bob@example.com>", cc: "Cy <cy@example.com>", rfc_id: "<a1@example.com>", body: "First", attachments: [plan], label_ids: ["INBOX"], ..ASK.clone() }
+    let two = fax.gmail.Message { id: "a-2", subject: "Re: Subject a", rfc_id: "<a2@example.com>", body: "Second", label_ids: ["INBOX"], ..ASK.clone() }
+    s.mail.data.insert("a", fax.mailbox.Stored { thread: fax.gmail.Thread { id: "a", messages: [one, two] }, history_id: "", bodies: true })
+    s.mail.listed.push(fax.gmail.ThreadRef { id: "a" })
+}
+
+const TOKEN: str = "0123456789abcdef0123456789abcdef"
+
+fn link(s: fax.app.State, what: str) -> fax.app.Msg { .Link("fax:${s.token}/$what") }
+
+/// The user typed `text`, and the page answers the message `m` with it.
+fn send_with(mut s: fax.app.State, text: str, move m: fax.app.Msg) needs { fax.app.World } {
+    fax.app.play(mut s, [.Editor { kind: .Reply, text: r#"{"t":"changed","empty":false}"# }, m])
+    let cmds = ui.Cmds.new<fax.app.Msg>()
+    fax.composer_ui.answer(mut s, .Reply, text, mut cmds)
+}
+
+fn subject(s: fax.app.State) -> str { if s.composer.composer is .Some(c) { c.subject.clone() } else { "none" } }
+
+fn chips(s: fax.app.State) -> str {
+    let .Some(c) = s.composer.composer else { return "none" }
+    std.text.join(c.fields[0].chips.map({ r => "${r.name} <${r.email}>" }), " ")
+}
+
+const NO_MODS: ui.Mods = ui.Mods {}
+
+test "a thread opens without the reply box, and r opens it" {
+    provide { fax.app.Fake } {
+        let s = conversation()
+        assert !s.reply.open && s.editors.keys is .None
+        fax.account_ui.press(mut s, .Char { ch: 'r' }, NO_MODS)
+        assert s.reply.open && s.editors.keys == .Some(.Reply)
+        // The next thread opens without it.
+        fax.app.play(mut s, [.Open("contract")])
+        assert !s.reply.open && s.editors.keys is .None
+    }
+}
+
+test "the Reply button opens the box, and with the Command key the composer" {
+    provide { fax.app.Fake } {
+        let s = conversation()
+        fax.app.play(mut s, [.Reply(.Click)])
+        assert s.reply.open && s.composer.composer is .None
+        fax.app.play(mut s, [.Reply(.Close)])
+        assert !s.reply.open
+        provide { CommandKey } { fax.app.play(mut s, [.Reply(.Click)]) }
+        assert !s.reply.open && chips(s) == "Ann Lee <ann@example.com>" && subject(s) == "Re: Subject a"
+    }
+}
+
+test "the Reply link of the newest message opens the box, and an older one the composer" {
+    provide { fax.app.Fake } {
+        let s = conversation()
+        fax.app.play(mut s, [link(s, "reply/a-2")])
+        assert s.reply.open && s.composer.composer is .None
+        fax.app.play(mut s, [.Reply(.Close)])
+        provide { CommandKey } { fax.app.play(mut s, [link(s, "reply/a-2")]) }
+        assert !s.reply.open && s.composer.composer is .Some(_)
+        fax.composer_ui.finish(mut s)
+        fax.app.play(mut s, [link(s, "reply/a-1")])
+        assert !s.reply.open && s.composer.answer is .Some(a) && a.message.id == "a-1"
+    }
+}
+
+test "the page loads again at the newest message when the box opens and closes" {
+    provide { fax.app.Fake } {
+        let s = conversation()
+        let closed = s.page
+        fax.app.play(mut s, [.Reply(.Open)])
+        let opened = s.page
+        assert opened != closed && s.fold.anchor == "m-a-2"
+        // A second Reply does not load the page again.
+        fax.app.play(mut s, [.Reply(.Open)])
+        assert s.page == opened
+        fax.app.play(mut s, [.Editor { kind: .Reply, text: r#"{"t":"key","key":"escape"}"# }, .Reply(.Close)])
+        assert s.page != opened && !s.reply.open
+    }
+}
+
+test "a send closes the box, and a reply without text does not go out" {
+    provide { fax.app.Fake } {
+        let s = conversation()
+        fax.app.play(mut s, [.Reply(.Open)])
+        send_with(mut s, "", .Reply(.Send))
+        assert s.reply.open && s.composer.outbox.is_empty()
+        send_with(mut s, "Thanks", .Reply(.Send))
+        assert !s.reply.open && s.reply.editor.empty && s.composer.outbox.len() == 1
+        for line in ["threadId: a\r\n", "To: Ann Lee <ann@example.com>", "Subject: Re: Subject a", "In-Reply-To: <a2@example.com>", "Thanks"] { assert s.composer.outbox[0].contains(line) }
+    }
+}
+
+test "the move key opens the reply in the composer" {
+    provide { fax.app.Fake } {
+        let s = conversation()
+        fax.app.play(mut s, [.Reply(.Open), .Reply(.Attach)])
+        send_with(mut s, "Moved text", .Reply(.Move))
+        assert !s.reply.open && s.reply.files.is_empty() && s.composer.outbox.is_empty()
+        assert chips(s) == "Ann Lee <ann@example.com>" && subject(s) == "Re: Subject a"
+        let cmds = ui.Cmds.new<fax.app.Msg>()
+        // The content as it came over.
+        fax.composer_ui.answer(mut s, .Compose, "Moved text", mut cmds)
+        fax.app.play(mut s, [.Composer(.Send)])
+        fax.composer_ui.answer(mut s, .Compose, "Moved text", mut cmds)
+        assert s.composer.outbox.len() == 1
+        for line in ["threadId: a\r\n", "In-Reply-To: <a2@example.com>", "Moved text", "Attachment: Halden proposal.pdf"] { assert s.composer.outbox[0].contains(line) }
+    }
+}
+
+test "the box sends its files once, and the next thread starts without files" {
+    provide { fax.app.Fake } {
+        let s = conversation()
+        fax.app.play(mut s, [.Reply(.AttachHere)])
+        assert s.reply.open && s.reply.files.len() == 2
+        send_with(mut s, "Here they are", .Reply(.Send))
+        assert s.composer.outbox[0].contains("\r\nAttachment: Halden proposal.pdf") && !s.composer.outbox[0].contains("plan.pdf")
+        assert s.reply.files.is_empty()
+        fax.app.play(mut s, [.Reply(.AttachHere)])
+        assert s.reply.files.len() == 2
+        fax.app.play(mut s, [.Open("contract")])
+        assert s.reply.files.is_empty()
+        // A selection hides the box.
+        fax.app.play(mut s, [.Select(.Toggle(.Some("contract"))), .Reply(.AttachHere)])
+        assert s.reply.files.is_empty() && !s.reply.open
+    }
+}
+
+test "a snapshot keeps the thread that it was taken in" {
+    provide { fax.app.Fake } {
+        let s = conversation()
+        fax.app.play(mut s, [.Reply(.AttachHere)])
+        assert snapshot(mut s)
+        // The draft of the box saves too when its thread closes.
+        fax.app.play(mut s, [.Open("contract")])
+        assert s.reply.asked.len() == 2 && s.reply.asked[0].answer.thread_id == "a" && s.reply.asked[0].files.len() == 2
+    }
+}
+
+test "the From address of the box is for the open thread only" {
+    provide { fax.app.Fake } {
+        let s = conversation()
+        fax.composer_ui.take_aliases(mut s, fax.demo.aliases())
+        let first = if alias(s) is .Some(a) { a.email.clone() } else { "" }
+        fax.app.play(mut s, [.Reply(.FromHere)])
+        assert popup_open(s)
+        fax.app.play(mut s, [.Reply(.ListKey("down")), .Reply(.ListKey("enter"))])
+        assert !popup_open(s) && alias(s) is .Some(a) && a.email == s.composer.aliases[1].email && a.email != first
+        fax.app.play(mut s, [.Open("contract")])
+        assert alias(s) is .Some(a) && a.email == first
+    }
+}
+
+test "a forward carries the attachments of the original, and a reply does not" {
+    provide { fax.app.Fake } {
+        let s = conversation()
+        fax.app.play(mut s, [link(s, "reply-all/a-1")])
+        assert s.composer.composer is .Some(c) && c.files.is_empty()
+        fax.composer_ui.finish(mut s)
+        fax.app.play(mut s, [link(s, "forward/a-1"), .Composer(.Address { field: .To, text: "zed@example.com," }), .Composer(.Send)])
+        let cmds = ui.Cmds.new<fax.app.Msg>()
+        fax.composer_ui.answer(mut s, .Compose, "", mut cmds)
+        assert s.composer.outbox.len() == 1 && s.composer.outbox[0].contains("\r\nAttachment: plan.pdf <> application/pdf 4 bytes")
+    }
+}
+
+test "a forward waits for the bytes of its attachments" {
+    provide { fax.app.Fake } {
+        let s = conversation()
+        // Not demo mode: the bytes load from Gmail.
+        s.fixture = .None
+        s.session.on = true
+        fax.app.play(mut s, [link(s, "forward/a-1")])
+        assert s.composer.composer is .Some(c) && c.files[0].source is .Loading { .. }
+        assert s.work.any({ w => w is .Attachment { message, .. } && message == "a-1" })
+        let number = s.composer.number
+        fax.app.play(mut s, [.Answer(.Attachment { composer: number, message: "a-1", part: "1", result: .Err("no network") })])
+        assert s.composer.composer is .Some(c) && c.files[0].source is .Failed(_)
+        fax.app.play(mut s, [.Composer(.Address { field: .To, text: "zed@example.com," }), .Composer(.Send)])
+        assert !s.composer.sending && s.composer.composer is .Some(c) && c.footer_note() is .Some(_)
+    }
+}
+
+/// The addresses in a field of the composer.
+fn field(s: fax.app.State, at: u64) -> str {
+    let .Some(c) = s.composer.composer else { return "none" }
+    std.text.join(c.fields[at].chips.map({ r => "${r.name} <${r.email}>" }), " ")
+}
+
+/// Type an address and send. The page has `text` as the body.
+fn send_composer(mut s: fax.app.State, to: str, text: str) needs { fax.app.World } {
+    if !to.is_empty() { fax.app.play(mut s, [.Composer(.Address { field: .To, text: "$to," })]) }
+    let cmds = ui.Cmds.new<fax.app.Msg>()
+    fax.app.play(mut s, [.Composer(.Send)])
+    fax.composer_ui.answer(mut s, .Compose, text, mut cmds)
+}
+
+test "reply all answers the message of its control" {
+    provide { fax.app.Fake } {
+        let s = conversation()
+        fax.app.play(mut s, [link(s, "reply-all/a-1")])
+        assert field(s, 0) == "Ann Lee <ann@example.com> Bob <bob@example.com>" && field(s, 1) == "Cy <cy@example.com>" && subject(s) == "Re: Subject a"
+        send_composer(mut s, "", "Sounds good")
+        assert s.composer.outbox.len() == 1
+        for line in ["threadId: a\r\n", "To: Ann Lee <ann@example.com>, Bob <bob@example.com>\r\n", "Cc: Cy <cy@example.com>\r\n", "Subject: Re: Subject a\r\n", "In-Reply-To: <a1@example.com>\r\nReferences: <a1@example.com>\r\n", "Sounds good"] {
+            assert s.composer.outbox[0].contains(line)
+        }
+    }
+}
+
+test "the keys and the menu answer the newest message" {
+    provide { fax.app.Fake } {
+        for menu in [false, true] {
+            let s = conversation()
+            // The newest message is from the user, so a reply all goes to its recipients.
+            let own = s.mail.data.get("a")?.clone()
+            own.thread.messages[1].from_name = "Alex Morgan"
+            own.thread.messages[1].from_email = "alex.morgan@example.com"
+            own.thread.messages[1].to = "Ann Lee <ann@example.com>"
+            s.mail.data.insert("a", own)
+            if menu { fax.app.play(mut s, [.Context(.Open), .Context(.Choose(0))]) } else { fax.app.press(mut s, "a") }
+            assert field(s, 0) == "Ann Lee <ann@example.com>" && field(s, 1) == ""
+            // An answer without text closes without a question, after the page gave its content.
+            let cmds = ui.Cmds.new<fax.app.Msg>()
+            fax.app.play(mut s, [.Composer(.Escape)])
+            fax.composer_ui.answer(mut s, .Compose, "", mut cmds)
+            assert s.composer.composer is .None
+            if menu { fax.app.play(mut s, [.Context(.Open), .Context(.Choose(1))]) } else { fax.app.press(mut s, "f") }
+            assert field(s, 0) == "" && subject(s) == "Fwd: Re: Subject a"
+            send_composer(mut s, "zed@example.com", "")
+            for line in ["threadId: a\r\n", "To: zed@example.com\r\n", "Subject: Fwd: Re: Subject a\r\n", "In-Reply-To: <a2@example.com>\r\n"] { assert s.composer.outbox[0].contains(line) }
+        }
+    }
+}
+
+test "reply all and forward work in all mail and in a search" {
+    provide { fax.app.Fake } {
+        for view in [fax.views.View.All, fax.views.View.Search("subject")] {
+            let s = conversation()
+            fax.app.play(mut s, [.Show(view.clone())])
+            // The fixture took the place of the mail.
+            put(mut s)
+            fax.app.play(mut s, [.Open("a")])
+            assert s.view == view && s.mail.selected == .Some("a")
+            fax.app.play(mut s, [link(s, "reply-all/a-1")])
+            assert field(s, 0) == "Ann Lee <ann@example.com> Bob <bob@example.com>"
+            let cmds = ui.Cmds.new<fax.app.Msg>()
+            fax.app.play(mut s, [.Composer(.Escape)])
+            fax.composer_ui.answer(mut s, .Compose, "", mut cmds)
+            fax.app.press(mut s, "f")
+            assert subject(s) == "Fwd: Re: Subject a"
+            send_composer(mut s, "zed@example.com", "")
+            assert s.composer.outbox.len() == 1 && s.composer.outbox[0].contains("To: zed@example.com\r\n")
+        }
+    }
+}
+
+test "only the controls of the page open a composer" {
+    provide { fax.app.Fake } {
+        let s = conversation()
+        fax.app.play(mut s, [.Link("fax:forward/a-1"), .Link("fax:00000000000000000000000000000000/forward/a-1"), .Link("fax:/forward/a-1")])
+        assert s.composer.composer is .None
+        fax.app.play(mut s, [link(s, "forward/a-1")])
+        assert s.composer.composer is .Some(_)
+    }
+}
+
+test "a reply quotes the newest message" {
+    provide { fax.app.Fake } {
+        let s = conversation()
+        fax.app.play(mut s, [.Reply(.Open)])
+        let .Some(quote) = s.reply.editor.quote.clone() else { assert false; return }
+        let (text, html) = quote.wrap("<p>Second</p>", "Second")
+        assert text.starts_with("\n\nOn ") && text.ends_with(" Ann Lee <ann@example.com> wrote:\n\n> Second")
+        assert html.contains("<blockquote class=\"gmail_quote\"")
+    }
+}
+
+test "an answer waits for the bodies of the thread" {
+    provide { fax.app.Fake } {
+        let s = fax.session.signed_in(["a"])
+        let stored = s.mail.data.get("a")?.clone()
+        let slim = stored.clone()
+        slim.bodies = false
+        s.mail.data.insert("a", slim)
+        fax.app.play(mut s, [.Open("a"), .Reply(.Answer(.Forward))])
+        assert s.composer.composer is .Some(c) && c.waiting
+        s.mail.data.insert("a", stored)
+        fax.app.play(mut s, [.Nothing])
+        assert s.composer.composer is .Some(c) && !c.waiting && c.editor.quote is .Some(_)
+    }
+}
+
+test "the key removes the signature from this reply only" {
+    provide { fax.app.Fake } {
+        let s = conversation()
+        fax.composer_ui.take_aliases(mut s, fax.demo.aliases())
+        fax.app.play(mut s, [.Reply(.Open)])
+        assert s.reply.editor.key is .Some(_)
+        fax.app.play(mut s, [.Reply(.ToggleSignature)])
+        assert s.reply.editor.key is .None
+        fax.app.play(mut s, [.Open("contract")])
+        assert s.reply.editor.key is .Some(_)
+    }
+}

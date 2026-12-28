@@ -1,0 +1,60 @@
+namespace fax.accounts
+
+const SECOND: Account = Account { number: 2 }
+const THIRD: Account = Account { number: 3 }
+
+fn two() -> Vec<Entry> {
+    [Entry { account: FIRST, address: "a@example.com" }, Entry { account: SECOND, address: "b@example.com" }]
+}
+
+test "the first account has names without a number" {
+    assert FIRST.below("/fax") == "/fax"
+    assert FIRST.keychain_name("google-refresh-token") == "google-refresh-token"
+}
+
+test "two accounts share no place" {
+    assert SECOND.below("/fax") == "/fax/accounts/2"
+    assert SECOND.keychain_name("google-refresh-token") == "google-refresh-token-2"
+    assert SECOND.below("/fax") != THIRD.below("/fax")
+    assert SECOND.keychain_name("x") != THIRD.keychain_name("x")
+}
+
+test "a notification names its account" {
+    assert of_notification(SECOND.notification("18f/a")) == .Some((SECOND, "18f/a"))
+    assert of_notification("18fa") == .None
+}
+
+test "the list survives a restart" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let path = "/data/accounts.json"
+        let d = load(path)
+        assert d.entries.is_empty() && d.active == FIRST
+        d.put(FIRST, "a@example.com")
+        assert d.free() == SECOND
+        d.put(SECOND, "b@example.com")
+        d.show(SECOND)
+
+        let loaded = load(path)
+        assert loaded.entries == two() && loaded.active == SECOND
+        // An account that the user only began to add is not in the file.
+        loaded.show(THIRD)
+        assert load(path).active == SECOND
+        loaded.show(SECOND)
+        loaded.remove(SECOND)
+        let last = load(path)
+        assert last.entries.len() == 1 && last.entries[0] == two()[0] && last.active == FIRST
+
+        std.sys.Fs.write(path, std.bytes.of_str("not json"))?
+        let broken = load(path)
+        broken.put(SECOND, "b@example.com")
+        assert fax.os.read(path) == .Some("not json")
+    }
+}
+
+test "one address signs in once" {
+    let d = with(two())
+    assert (d.refuses(THIRD, "B@example.com") ?? "").contains("already")
+    assert (d.refuses(SECOND, "c@example.com") ?? "").contains("Sign in with b@example.com")
+    assert d.refuses(SECOND, "B@example.com") == .None
+    assert d.refuses(THIRD, "c@example.com") == .None
+}

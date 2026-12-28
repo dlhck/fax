@@ -1,0 +1,440 @@
+/// Schedule Send. The Gmail API has no send time, so Fax sends a scheduled message itself, when it
+/// runs at that time.
+///
+/// - A scheduled message is a Gmail draft. The record (`scheduled.json`) has the draft id, the id
+///   of its message at the time of the schedule, the send time in UTC and the From address. It has
+///   no subject, no recipient and no body.
+/// - Before the send, Fax reads the draft. When its message id changed or the draft is gone, a
+///   different client changed, sent or deleted it, and Fax does not send.
+/// - Fax marks the entry as `sending` before the send request. After a result that is not known,
+///   it reads the draft again before it tries again: a sent draft is gone. So Fax never sends a
+///   message two times.
+/// - A message that is late by more than `LATE`, such as after a start or after the Mac woke from
+///   sleep, waits for the user.
+///
+/// The rules here make no requests and do not read the time: the app gives the time `now` in Unix
+/// seconds, and the results of its requests.
+namespace fax.schedule
+
+/// The longest delay after the send time at which Fax sends without a question.
+pub const LATE: i64 = 900
+/// The longest wait between two checks of the time. So a check comes soon after a change of the
+/// clock or a wake from sleep.
+pub const CHECK: i64 = 30
+/// The largest number of entries in `scheduled.json`.
+const MAX_ENTRIES: u64 = 100
+/// The longest id that the record accepts.
+const MAX_ID: u64 = 64
+/// The largest send time that the record accepts: the year 3000.
+const MAX_TIME: i64 = 32_503_680_000
+
+/// One scheduled message.
+@derive(Eq, Show)
+pub struct Entry {
+    /// The Gmail draft id.
+    pub draft: str
+    /// The id of the message of the draft after the last save of Fax.
+    pub message: str
+    /// The send time, in Unix seconds (UTC).
+    pub at: i64
+    /// The send-as address of the From header.
+    pub from: Option<str> = .None
+    /// The send request started, and Fax does not know its result.
+    pub sending: bool = false
+}
+
+/// An `Entry` in `scheduled.json`. It leaves out a `from` that is not there and a `sending` that
+/// is false.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct Saved {
+    draft: str
+    message: str
+    at: i64
+    @std.Json(omit_empty)
+    from: Option<str> = .None
+    @std.Json(omit_empty)
+    sending: Option<bool> = .None
+}
+
+/// Why the schedule did not take a time.
+@derive(Eq, Show, Copy)
+pub enum Refused {
+    Past,
+    /// A request for this message runs now.
+    Busy,
+    Full,
+    Invalid,
+}
+
+/// Why a message waits for the user.
+@derive(Eq, Show)
+pub enum Ask {
+    /// Late by more than `LATE`.
+    Late,
+    /// The send failed with this error. The message is still a draft.
+    Failed(str),
+}
+
+/// What to do after Fax read the draft of a due message.
+@derive(Eq, Show, Copy)
+pub enum Verdict {
+    /// Send it now. Call `sending` first.
+    Send,
+    /// It is late by more than `LATE`. It waits for the user.
+    Ask,
+    /// A different client changed, sent or deleted the draft. Fax does not send it.
+    Changed,
+    /// The send with the unknown result went: the draft is gone.
+    Sent,
+}
+
+/// A Gmail id has letters, digits, `-` and `_` only.
+fn valid_id(id: str) -> bool {
+    if id.is_empty() || id.len() > MAX_ID { return false }
+    for b in std.bytes.of_str(id) { if !fax.text.is_alnum(b) && b != '-' && b != '_' { return false } }
+    true
+}
+
+fn valid(e: Entry) -> bool {
+    let from_ok: bool = match e.from { .Some(f) => fax.compose.valid_email(f), .None => true }
+    valid_id(e.draft) && valid_id(e.message) && e.at >= 0 && e.at < MAX_TIME && from_ok
+}
+
+/// The scheduled messages. Without a path, as in demo mode, in a capture and in tests, nothing goes
+/// to disk.
+pub struct Schedule {
+    /// In the order of their send times.
+    pub entries: Vec<Entry> = []
+    /// A request runs for these drafts: a read or a send.
+    busy: Vec<str> = []
+    /// The messages that wait for the user, in the order that they came.
+    waiting: Vec<(str, Ask)> = []
+    path: Option<str> = .None
+}
+
+/// The record of `account`.
+pub fn load(account: fax.accounts.Account) -> Schedule needs { std.sys.Fs, std.sys.Env } {
+    load_from(std.path.join(account.dir(), "scheduled.json"))
+}
+
+/// A file that does not parse, that has an unknown field or a bad value, gives no entries. The next
+/// save replaces it.
+fn load_from(path: str) -> Schedule needs { std.sys.Fs } {
+    let parsed: Option<Vec<Saved>> = try std.json.decode<Vec<Saved>>(fax.os.read(path) ?? "")
+    let entries: Vec<Entry> = []
+    for e in parsed ?? [] {
+        entries.push(Entry { draft: e.draft.clone(), message: e.message.clone(), at: e.at, from: e.from.clone(), sending: e.sending ?? false })
+    }
+    let good = entries.len() <= MAX_ENTRIES
+    for e in entries { if !valid(e) { good = false } }
+    let s = Schedule { entries: if good { entries } else { [] }, path: .Some(path.clone()) }
+    s.sort()
+    s
+}
+
+fn Schedule.sort(mut s: Schedule) { s.entries.sort_by_key(|e: Entry| -> i64 { e.at }) }
+
+fn Schedule.index(s: Schedule, draft: str) -> Option<u64> {
+    for i in 0..s.entries.len() { if s.entries[i].draft == draft { return .Some(i) } }
+    .None
+}
+
+fn Schedule.is_busy(s: Schedule, draft: str) -> bool {
+    for d in s.busy { if d == draft { return true } }
+    false
+}
+
+fn Schedule.not_busy(mut s: Schedule, draft: str) { s.busy.retain(|d: str| -> bool { d != draft }) }
+
+fn Schedule.not_asked(mut s: Schedule, draft: str) { s.waiting.retain(|w: (str, Ask)| -> bool { w.0 != draft }) }
+
+pub fn Schedule.get(s: Schedule, draft: str) -> Option<Entry> { .Some(s.entries[s.index(draft)?].clone()) }
+
+/// The first message that waits for the user, and why.
+pub fn Schedule.asked(s: Schedule) -> Option<(Entry, Ask)> {
+    if s.waiting.is_empty() { return .None }
+    .Some((s.get(s.waiting[0].0)?, s.waiting[0].1.clone()))
+}
+
+pub fn Schedule.is_asked(s: Schedule, draft: str) -> bool {
+    for w in s.waiting { if w.0 == draft { return true } }
+    false
+}
+
+/// Schedule a message. A new time for a draft replaces its old one.
+pub fn Schedule.add(mut s: Schedule, entry: Entry, now: i64) needs { std.sys.Fs } fails { Refused } {
+    if !valid(entry) { fail Refused.Invalid }
+    if entry.at <= now { fail Refused.Past }
+    if s.index(entry.draft) is .Some(_) {
+        s.free(entry.draft)?
+        s.entries.retain(|e: Entry| -> bool { e.draft != entry.draft })
+    } else if s.entries.len() >= MAX_ENTRIES {
+        fail Refused.Full
+    }
+    s.not_asked(entry.draft)
+    s.entries.push(entry.clone())
+    s.sort()
+    s.save()
+}
+
+/// The drafts to read now: the due messages, and the sends with an unknown result. A message that
+/// is late by more than `LATE` waits for the user.
+pub fn Schedule.due(mut s: Schedule, now: i64) -> Vec<str> {
+    let due: Vec<str> = []
+    for e in s.entries.clone() {
+        if s.is_busy(e.draft) || s.is_asked(e.draft) { continue }
+        if e.sending || (e.at <= now && now - e.at <= LATE) {
+            due.push(e.draft.clone())
+        } else if e.at <= now {
+            s.waiting.push((e.draft.clone(), Ask.Late))
+        }
+    }
+    for d in due { s.busy.push(d.clone()) }
+    due
+}
+
+/// The draft of a due message as Gmail has it: the id of its message, or `.None` when it is gone.
+pub fn Schedule.checked(mut s: Schedule, draft: str, found: Option<str>, now: i64) -> Option<Verdict> needs { std.sys.Fs } {
+    let i = s.index(draft)?
+    let entry = s.entries[i].clone()
+    if found == .Some(entry.message.clone()) {
+        s.entries[i].sending = false
+        let late = now - entry.at > LATE
+        if late {
+            s.not_busy(draft)
+            s.waiting.push((draft.clone(), Ask.Late))
+        }
+        if entry.sending || late { s.save() }
+        return .Some(if late { Verdict.Ask } else { Verdict.Send })
+    }
+    s.drop_entry(draft)
+    .Some(if found is .None && entry.sending { Verdict.Sent } else { Verdict.Changed })
+}
+
+/// The send request starts now.
+pub fn Schedule.sending(mut s: Schedule, draft: str) needs { std.sys.Fs } {
+    let .Some(i) = s.index(draft) else { return }
+    s.entries[i].sending = true
+    s.save()
+}
+
+pub fn Schedule.sent(mut s: Schedule, draft: str) needs { std.sys.Fs } { s.drop_entry(draft) }
+
+/// The send failed, and Gmail did not send it.
+pub fn Schedule.failed(mut s: Schedule, draft: str, error: str) needs { std.sys.Fs } {
+    s.not_busy(draft)
+    let .Some(i) = s.index(draft) else { return }
+    s.entries[i].sending = false
+    s.waiting.push((draft.clone(), Ask.Failed(error.clone())))
+    s.save()
+}
+
+/// Fax does not know if Gmail sent it, such as after a timeout. The next check reads the draft
+/// before it tries again.
+pub fn Schedule.unsure(mut s: Schedule, draft: str) { s.not_busy(draft) }
+
+/// A read of the draft failed. The next check tries again.
+pub fn Schedule.unread(mut s: Schedule, draft: str) { s.not_busy(draft) }
+
+/// The message stays a draft and is not sent. Not while a request runs.
+pub fn Schedule.cancel(mut s: Schedule, draft: str) needs { std.sys.Fs } fails { Refused } {
+    s.free(draft)?
+    s.drop_entry(draft)
+}
+
+/// A new send time in the future.
+pub fn Schedule.change(mut s: Schedule, draft: str, at: i64, now: i64) needs { std.sys.Fs } fails { Refused } {
+    s.free(draft)?
+    if at <= now { fail Refused.Past }
+    s.set_time(draft, at)?
+}
+
+/// Send it at the next check, also when it is late.
+pub fn Schedule.send_now(mut s: Schedule, draft: str, now: i64) needs { std.sys.Fs } fails { Refused } {
+    s.free(draft)?
+    s.set_time(draft, now)?
+}
+
+/// The seconds until the next check, or `.None` when no message waits for its time.
+pub fn Schedule.next(s: Schedule, now: i64) -> Option<i64> {
+    let least: Option<i64> = .None
+    for e in s.entries {
+        if s.is_busy(e.draft) || s.is_asked(e.draft) { continue }
+        let wait: i64 = if e.sending { 0 } else { e.at - now }
+        if wait < (least ?? std.i64.MAX) { least = .Some(wait) }
+    }
+    let wait = least?
+    .Some(if wait < 1 { 1 } else if wait > CHECK { CHECK } else { wait })
+}
+
+/// Forget each entry, at a sign-out. The messages stay drafts.
+pub fn Schedule.clear(mut s: Schedule) needs { std.sys.Fs } {
+    let had = !s.entries.is_empty()
+    s = Schedule { path: s.path.clone() }
+    if had { s.save() }
+}
+
+/// An empty record removes the file.
+fn Schedule.save(s: Schedule) needs { std.sys.Fs } {
+    let .Some(path) = s.path else { return }
+    if s.entries.is_empty() {
+        let _done: Option<()> = try std.sys.Fs.remove(path)
+        return
+    }
+    let saved: Vec<Saved> = []
+    for e in s.entries {
+        let sending: Option<bool> = if e.sending { .Some(true) } else { .None }
+        saved.push(Saved { draft: e.draft.clone(), message: e.message.clone(), at: e.at, from: e.from.clone(), sending })
+    }
+    let _done: Option<()> = try fax.os.write_private(path, std.bytes.of_str(std.json.encode(saved)))
+}
+
+/// `Busy` while a request runs for the draft or its send result is not known.
+fn Schedule.free(s: Schedule, draft: str) fails { Refused } {
+    let .Some(i) = s.index(draft) else { fail Refused.Invalid }
+    if s.entries[i].sending || s.is_busy(draft) { fail Refused.Busy }
+}
+
+fn Schedule.set_time(mut s: Schedule, draft: str, at: i64) needs { std.sys.Fs } fails { Refused } {
+    let .Some(i) = s.index(draft) else { fail Refused.Invalid }
+    s.entries[i].at = at
+    s.not_asked(draft)
+    s.sort()
+    s.save()
+}
+
+fn Schedule.drop_entry(mut s: Schedule, draft: str) needs { std.sys.Fs } {
+    s.not_busy(draft)
+    s.not_asked(draft)
+    let before = s.entries.len()
+    s.entries.retain(|e: Entry| -> bool { e.draft != draft })
+    if s.entries.len() != before { s.save() }
+}
+
+const DAY: i64 = 86400
+
+/// The seconds east of UTC at `at`. A time of `std.sys.Clock` ends in the year 2262, so a later
+/// time takes the offset of its last year.
+fn offset(at: i64) -> i64 needs { std.sys.Clock } {
+    let seconds: i64 = if at > 9_000_000_000 { 9_000_000_000 } else { at }
+    let found: Option<i64> = try std.sys.Clock.zone_offset(std.time.Timestamp { ns: seconds * 1_000_000_000 })
+    found ?? 0
+}
+
+/// The first time at which the local clock shows `local`, in seconds since 1970 of that clock.
+/// `.None` when the clock skips it at the change to summer time.
+fn earliest(local: i64) -> Option<i64> needs { std.sys.Clock } {
+    let before = local - offset(local - DAY)
+    let after = local - offset(local + DAY)
+    let first = if before < after { before } else { after }
+    let last = if before < after { after } else { before }
+    if first + offset(first) == local { return .Some(first) }
+    if last + offset(last) == local { .Some(last) } else { .None }
+}
+
+fn local_date(at: i64) -> std.time.Date needs { std.sys.Clock } {
+    std.time.civil_from_days(std.i64.div_floor(at + offset(at), DAY))
+}
+
+/// The quick choices at `now`, each with its name and its time: tomorrow at 08:00, today at 13:00
+/// before 13:00, and Monday at 08:00 when that is not tomorrow.
+pub fn choices(now: i64) -> Vec<(str, i64)> needs { std.sys.Clock } {
+    let local = now + offset(now)
+    let today = std.i64.div_floor(local, DAY)
+    let out: Vec<(str, i64)> = []
+    if earliest((today + 1) * DAY + 8 * 3600) is .Some(t) { out.push(("Tomorrow morning", t)) }
+    if local - today * DAY < 13 * 3600 {
+        if earliest(today * DAY + 13 * 3600) is .Some(t) { out.push(("This afternoon", t)) }
+    }
+    // Day 0, 1970-01-01, is a Thursday.
+    let monday = 7 - std.i64.rem_floor(today + 3, 7)
+    if monday > 1 {
+        if earliest((today + monday) * DAY + 8 * 3600) is .Some(t) { out.push(("Monday morning", t)) }
+    }
+    out
+}
+
+/// The error for a time that is not after now.
+pub const PAST: str = "This time has passed"
+
+/// Why a typed time is not a send time, as a text for the user.
+@derive(Eq, Show)
+pub struct BadTime { pub text: str }
+
+/// A number of 1 to `most` digits.
+fn digits(text: str, most: u64) -> Option<i64> {
+    if text.is_empty() || text.len() > most { return .None }
+    let n: i64 = 0
+    for b in std.bytes.of_str(text) {
+        if !fax.text.is_digit(b) { return .None }
+        n = n * 10 + (b - '0').to_i64()
+    }
+    .Some(n)
+}
+
+/// The seconds since 1970 of a date and a time, on the clock that shows them.
+fn typed(text: str) -> Option<i64> {
+    let (date, time) = fax.text.split_once(text, " ")?
+    let (year, rest) = fax.text.split_once(date, "-")?
+    let (month, day) = fax.text.split_once(rest, "-")?
+    let (hour, minute) = fax.text.split_once(time, ":")?
+    let (y, m, d) = (digits(year, 4)?, digits(month, 2)?, digits(day, 2)?)
+    let (h, min) = (digits(hour, 2)?, digits(minute, 2)?)
+    if m < 1 || m > 12 || d < 1 || d > 31 || h > 23 || min > 59 { return .None }
+    let valid_date: Option<std.time.Date> = try std.time.date(y.to_i32(), std.time.Month(m.to_u8()), std.time.Day(d.to_u8()))
+    .Some(std.time.days_from_civil(valid_date?) * DAY + h * 3600 + min * 60)
+}
+
+/// The time of a typed date and time, `2026-12-04 09:30`, in the zone of the Mac. It must be after
+/// `now`.
+pub fn parse(text: str, now: i64) -> i64 needs { std.sys.Clock } fails { BadTime } {
+    let .Some(local) = typed(text.trim()) else { fail BadTime { text: "Type the date and time as YYYY-MM-DD HH:MM" } }
+    let .Some(time) = earliest(local) else { fail BadTime { text: "This time does not exist in the time zone of the Mac" } }
+    if time <= now { fail BadTime { text: PAST } }
+    time
+}
+
+/// A send time for the user, near `now` with a day name: `Today, 13:00`, `Tomorrow, 08:00`,
+/// `Mon 7 Dec, 08:00`, or `7 Dec 2027, 08:00` in another year.
+pub fn label(at: i64, now: i64) -> str needs { std.sys.Clock } {
+    let (date, today) = (local_date(at), local_date(now))
+    let days = std.time.days_from_civil(date) - std.time.days_from_civil(today)
+    let month = std.time.month_short(date.month)
+    let day_number: u8 = date.day
+    let day: str = if days == 0 { "Today" } else if days == 1 { "Tomorrow" } else if days == -1 { "Yesterday" }
+        else if date.year == today.year { "${std.time.weekday_short(std.time.weekday(date))} $day_number $month" }
+        else { "$day_number $month ${date.year}" }
+    "$day, ${clock(at)}"
+}
+
+/// The time of day, `08:00`.
+pub fn clock(at: i64) -> str needs { std.sys.Clock } {
+    let minutes = std.i64.rem_floor(at + offset(at), DAY) / 60
+    "${two(minutes / 60)}:${two(minutes % 60)}"
+}
+
+/// Tomorrow at 09:00, as the user types it.
+pub fn example(now: i64) -> str needs { std.sys.Clock } {
+    let d = local_date(now + DAY)
+    let month: u8 = d.month
+    let day: u8 = d.day
+    "${d.year}-${two(month.to_i64())}-${two(day.to_i64())} 09:00"
+}
+
+/// The time today at which the local clock shows `seconds` after midnight.
+pub fn today(now: i64, seconds: i64) -> i64 needs { std.sys.Clock } {
+    earliest(std.i64.div_floor(now + offset(now), DAY) * DAY + seconds) ?? now
+}
+
+fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// The zone of a time as an offset from UTC: `UTC`, `UTC+1`, `UTC-3:30`.
+pub fn zone(at: i64) -> str needs { std.sys.Clock } {
+    let seconds = offset(at)
+    let sign = if seconds < 0 { "-" } else { "+" }
+    let size = if seconds < 0 { -seconds } else { seconds }
+    let (hours, minutes) = (size / 3600, size % 3600 / 60)
+    if hours == 0 && minutes == 0 { return "UTC" }
+    if minutes == 0 { "UTC$sign$hours" } else { "UTC$sign$hours:${two(minutes)}" }
+}

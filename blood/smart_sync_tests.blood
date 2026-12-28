@@ -1,0 +1,311 @@
+namespace fax.smart_sync
+
+fn sample(id: u32, description: str) -> fax.smart.SmartFilter {
+    let f = fax.smart.new(id, "Filter $id", description)
+    f.add_example(fax.smart.Example { thread_id: "t$id", message_id: "m$id", matches: true })
+    f
+}
+
+fn no_choices() -> std.Map<u32, Side> { std.Map.new() }
+
+fn choose_all(side: Side) -> std.Map<u32, Side> {
+    let out = no_choices()
+    out.insert(1, side)
+    out
+}
+
+/// A machine: its state and its local filters.
+struct Machine { state: SyncState, filters: Vec<fax.smart.SmartFilter> }
+
+fn machine(filters: Vec<fax.smart.SmartFilter>) -> Machine { Machine { state: SyncState { on: true }, filters: filters.clone() } }
+
+fn Machine.step(mut m: Machine) -> Outcome needs { Mailbox, std.sys.Random } fails { fax.net.Error } {
+    step(mut m.state, shared(m.filters), 1_764_000_000)?
+}
+
+fn Machine.accept(mut m: Machine, candidate: Candidate) needs { Mailbox, std.sys.Random } fails { fax.net.Error } {
+    let merged = accept(mut m.state, shared(m.filters), candidate, no_choices(), 1_764_000_100)?
+    m.filters = apply(m.filters, merged)
+}
+
+/// The step ends with a review. The result is its record.
+fn Machine.review(mut m: Machine) -> Candidate needs { Mailbox, std.sys.Random } fails { fax.net.Error } {
+    match m.step()? { .Review(candidate) => candidate.clone(), other => fail .Other("no review: $other") }
+}
+
+/// A record that no machine here wrote, with the label.
+fn foreign(more_labels: Vec<str>, filters: Vec<fax.smart.SmartFilter>) -> str needs { MemoryBox, std.sys.Random } fails { fax.net.Error } {
+    let record = new_record([Known { id: new_id()?, hash: std.text.repeat("07", 32) }], 1, shared(filters))?
+    let labels: Vec<str> = [MEMORY_LABEL]
+    labels.append_cloned(more_labels)
+    MemoryBox.put(labels, body(record).0)
+}
+
+fn wrapped(json: str) -> str { "$BEGIN\n$json\n$END" }
+
+test "a record parses only in its strict format" {
+    provide { std.sys.Random.Live } {
+        let record = new_record([], 5, shared([sample(1, "Flights.")]))?
+        let (text, hash) = body(record)
+        assert parse(text) == .Some((record.clone(), hash))
+        assert !text.contains("m1-") && text.contains("Fax/Smart filters")
+        let json = std.json.encode(record)
+        assert parse(wrapped(json)) is .Some(_)
+        let extra = "{\"script\":\"x\",${json[1..]}"
+        assert parse(wrapped(extra)) is .None
+        // The other levels are strict too, and a field that is not there is no record.
+        assert parse(wrapped(json.replace("\"star\":", "\"trash\":true,\"star\":"))) is .None
+        assert parse(wrapped(json.replace("\"star\":false,", ""))) is .None
+        assert parse(wrapped(json.replace("\"mode\":\"preview\"", "\"mode\":\"delete\""))) is .None
+        assert parse(wrapped(json.replace("Filter 1", "Bad\\u0007name"))) is .None
+        let label = record.clone()
+        label.filters[0].actions.label = .Some("\"}{")
+        assert parse(body(label).0) is .None
+        // Two filters with one id.
+        let many = record.clone()
+        many.filters.push(record.filters[0].clone())
+        assert parse(body(many).0) is .None
+        assert parse("Hello, a mail with the label.") is .None
+    }
+}
+
+test "a record goes through the mail format unchanged" {
+    provide { std.sys.Random.Live } {
+        let record = new_record([], 5, shared([sample(1, "Flüge und Hotels.")]))?
+        let (text, hash) = body(record)
+        let message = fax.gmail.parse_rfc822(rfc822("me@example.com", text, "Mon, 30 Nov 2026 10:00:00 +0000"))
+        assert message.subject == SUBJECT
+        assert parse(message.body) == .Some((record, hash))
+        assert mail_date(std.time.Timestamp { ns: 1_796_032_800_000_000_000 }) == "Mon, 30 Nov 2026 10:00:00 +0000"
+    }
+}
+
+test "a record has the JSON of the Rust app" {
+    let json = r#"{"version":1,"id":"00112233445566778899aabbccddeeff","prev":[],"time":5,"filters":[{"id":1,"name":"Trips","description":"Flights.","examples":[{"thread_id":"t1","message_id":"m1","matches":true}],"actions":{"label":null,"star":false,"skip_inbox":true,"mark_read":false},"mode":"on"}]}"#
+    let .Some((record, hash)) = parse(wrapped(json)) else { assert false; return }
+    assert record.filters[0].hides() && record.filters[0].mode == .On
+    assert std.json.encode(record) == json
+    assert hash == "a27d3371bfcb255925feb13aad19db238277cad038f9ca0416e9d2c6b209f3c2"
+}
+
+test "a foreign labeled message is not applied and not trashed" {
+    provide { Mailbox.Memory, std.sys.Random.Live } {
+        let a = machine([sample(1, "Flights.")])
+        assert a.step()? == .Synced
+        let mine = MemoryBox.ids()
+        // Another client puts a record with the label into the mailbox.
+        let stranger = foreign([], [sample(9, "Everything. Skip the inbox.")])?
+        let before = a.filters.clone()
+        let outcome = a.step()?
+        let .Unclear { candidates, broken } = outcome else { assert false; return }
+        assert candidates.len() == 2 && broken.is_empty()
+        assert a.filters == before
+        assert MemoryBox.trashed().is_empty()
+        assert MemoryBox.ids() == [mine[0].clone(), stranger]
+    }
+}
+
+test "a labeled mail that does not parse stays, and the user can decline it" {
+    provide { Mailbox.Memory, std.sys.Random.Live } {
+        let b = machine([])
+        let id = MemoryBox.put([MEMORY_LABEL], "Hi, please read this.")
+        let outcome = b.step()?
+        let .Unclear { broken, .. } = outcome else { assert false; return }
+        assert broken == [id.clone()]
+        assert MemoryBox.ids().len() == 1
+        // After the user declines it, the first record goes in, and the mail stays.
+        decline(mut b.state, id)
+        assert b.step()? == .Synced
+        assert MemoryBox.ids().len() == 2
+        assert MemoryBox.trashed().is_empty()
+    }
+}
+
+test "a message in the inbox and a draft are no candidates" {
+    for label in [fax.gmail.INBOX, fax.gmail.DRAFT] {
+        provide { Mailbox.Memory, std.sys.Random.Live } {
+            let c = machine([])
+            let first = foreign([label.clone()], [sample(9, "x")])?
+            assert c.step()? == .Synced
+            assert MemoryBox.ids().contains(first) && MemoryBox.trashed().is_empty()
+        }
+    }
+}
+
+test "more records than the limit are unclear" {
+    provide { Mailbox.Memory, std.sys.Random.Live } {
+        for _ in 0..MAX_RECORDS + 1 { let _ = foreign([], [])? }
+        let a = machine([])
+        let outcome = a.step()?
+        let .Unclear { candidates, broken } = outcome else { assert false; return }
+        assert candidates.len() == MAX_RECORDS && broken.len() == 1
+    }
+}
+
+test "a second machine asks before it takes the filters" {
+    provide { Mailbox.Memory, std.sys.Random.Live } {
+        let a = machine([sample(1, "Flights.")])
+        assert a.step()? == .Synced
+        let b = machine([sample(2, "Receipts.")])
+        let candidate = b.review()?
+        // Nothing changed before the user accepts.
+        assert b.filters == [sample(2, "Receipts.")]
+        assert MemoryBox.ids().len() == 1
+        b.accept(candidate)?
+        assert b.filters.len() == 2 && b.filters[0].name == "Filter 2" && b.filters[1].name == "Filter 1"
+        // B wrote the merge and trashed the record that it replaces.
+        assert MemoryBox.ids().len() == 1
+        assert MemoryBox.trashed().len() == 1
+    }
+}
+
+test "a remote record that descends from the known one waits for the user" {
+    provide { Mailbox.Memory, std.sys.Random.Live } {
+        let a = machine([sample(1, "Flights.")])
+        assert a.step()? == .Synced
+        let b = machine([])
+        b.accept(b.review()?)?
+        // B changes the filter and turns on a hiding action.
+        b.filters[0].set_text("Filter 1", "Flights and hotels.")
+        b.filters[0].actions.skip_inbox = true
+        assert b.step()? == .Synced
+        let candidate = a.review()?
+        assert a.filters[0].description == "Flights."
+        let list = changes(a.state.base, shared(a.filters), candidate.record.filters)
+        assert list.len() == 1 && !list[0].conflict
+        a.accept(candidate)?
+        assert a.filters[0].description == "Flights and hotels."
+        // The hiding action came through sync, so it waits for the editor.
+        assert a.filters[0].unconfirmed
+        assert a.step()? == .Synced
+    }
+}
+
+test "changes of other filters on two machines both stay" {
+    provide { Mailbox.Memory, std.sys.Random.Live } {
+        let a = machine([sample(1, "Flights.")])
+        assert a.step()? == .Synced
+        let b = machine([])
+        b.accept(b.review()?)?
+        // Both change other filters at the same time, from the same record.
+        a.filters.push(sample(2, "Receipts."))
+        b.filters.push(sample(3, "Builds."))
+        // A writes first. Its record replaces the known one.
+        assert a.step()? == .Synced
+        // B reads before it writes, so it reviews the record of A first.
+        let candidate = b.review()?
+        assert b.filters.len() == 2
+        // Each filter that only one side changed stays, without a question.
+        b.accept(candidate)?
+        let ids = b.filters.map(|f: fax.smart.SmartFilter| -> u32 { f.id })
+        ids.sort()
+        assert ids == [1, 2, 3]
+    }
+}
+
+test "two heads keep everything and ask" {
+    // Two machines that wrote at the same time leave two heads of one base.
+    provide { Mailbox.Memory, std.sys.Random.Live } {
+        let c = machine([sample(1, "Flights.")])
+        assert c.step()? == .Synced
+        let .Some(base) = c.state.known.clone() else { assert false; return }
+        for description in ["One.", "Two."] {
+            let record = new_record([base.clone()], 2, shared([sample(1, description)]))?
+            let _ = MemoryBox.put([MEMORY_LABEL], body(record).0)
+        }
+        let outcome = c.step()?
+        let .Unclear { candidates, .. } = outcome else { assert false; return }
+        assert candidates.len() == 3
+        assert MemoryBox.ids().len() == 3
+        assert MemoryBox.trashed().is_empty()
+        assert c.filters == [sample(1, "Flights.")]
+    }
+}
+
+test "a concurrent edit of one filter asks" {
+    let base = shared([sample(1, "Flights."), sample(2, "Receipts.")])
+    let here = base.clone()
+    here[0].description = "Flights and trains."
+    let there = base.clone()
+    there[0].description = "Flights and hotels."
+    there[1].description = "Receipts and invoices."
+    let list = changes(base, here, there)
+    assert list.len() == 2
+    assert list[0].id == 1 && list[0].conflict && list[1].id == 2 && !list[1].conflict
+    assert merge(base, here, there, no_choices()) is .None
+    let .Some(mine) = merge(base, here, there, choose_all(.Here)) else { assert false; return }
+    assert mine[0].description == "Flights and trains."
+    assert mine[1].description == "Receipts and invoices."
+    let .Some(theirs) = merge(base, here, there, choose_all(.There)) else { assert false; return }
+    assert theirs[0].description == "Flights and hotels."
+    // A filter that the record removed, and that this machine did not change, goes.
+    let .Some(gone) = merge(base, base, [there[1].clone()], no_choices()) else { assert false; return }
+    assert gone.len() == 1
+}
+
+test "turn off trashes only known records" {
+    provide { Mailbox.Memory, std.sys.Random.Live } {
+        let a = machine([sample(1, "Flights.")])
+        assert a.step()? == .Synced
+        let mine = MemoryBox.ids()[0].clone()
+        let stranger = foreign([], [sample(9, "x")])?
+        let plan = turn_off_plan(a.state)?
+        assert plan == TurnOff { trash: [mine.clone()], delete_label: false }
+        turn_off(mut a.state, plan)?
+        assert MemoryBox.trashed() == [mine]
+        assert MemoryBox.ids() == [stranger]
+        assert MemoryBox.has_label()
+        assert !a.state.on && a.state.known is .None
+    }
+    // Without another message, the label goes too.
+    provide { Mailbox.Memory, std.sys.Random.Live } {
+        let b = machine([sample(1, "Flights.")])
+        assert b.step()? == .Synced
+        let plan = turn_off_plan(b.state)?
+        assert plan.delete_label
+        turn_off(mut b.state, plan)?
+        assert !MemoryBox.has_label() && MemoryBox.ids().is_empty()
+    }
+}
+
+test "the state file has ids only" {
+    provide { std.sys.MemFs, Mailbox.Memory, std.sys.Random.Live } {
+        let file = "/data/smart_sync.json"
+        let store = load_from(file)
+        assert !store.state.on
+        store.state.on = true
+        assert step(mut store.state, shared([sample(1, "Flights.")]), 9)? == .Synced
+        store.save()
+        let loaded = load_from(file)
+        assert loaded.state.on && loaded.state == store.state
+        loaded.delete()
+        assert !std.sys.Fs.exists(file)?
+    }
+}
+
+fn reply(body: str) needs { fax.os.HttpTape } { fax.os.HttpTape.push(.Some(fax.os.Reply { status: 200, body: std.bytes.of_str(body) })) }
+
+fn step_in_gmail(gmail: fax.gmail.Gmail, label: std.sync.Shared<std.sync.Mutex<Option<str>>>, mut state: SyncState) -> Outcome
+    needs { fax.gmail.Web } fails { fax.net.Error } {
+    provide { Mailbox.Gmail(gmail, "me@example.com", label) } { step(mut state, [], 5)? }
+}
+
+test "the first step in Gmail makes the label and puts one message in" {
+    provide { fax.os.Http.Script, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null } {
+        reply("{\"access_token\": \"one\", \"expires_in\": 3600}")
+        reply("{\"id\": \"Label_7\", \"name\": \"$LABEL\", \"type\": \"user\"}")
+        reply("{\"id\": \"m-1\"}")
+        let gmail = fax.gmail.connect(fax.oauth.auth(fax.config.Config { google_client_id: "client", google_client_secret: "secret", client_from: .Keychain, own: false, typesafe_api_key: .None, jev_key_from: .None }, "refresh"))
+        defer gmail.release()
+        let label = std.sync.Shared.new_mutex<Option<str>>(.None)
+        defer std.sync.Shared.release_mutex(move label)
+        let state = SyncState { on: true }
+        assert (try step_in_gmail(gmail, label, mut state)) == .Ok(.Synced)
+        assert cached(label) == .Some("Label_7")
+        assert state.own.len() == 1 && state.own[0].message == "m-1"
+        let sent = fax.os.HttpTape.sent()
+        assert sent.len() == 3
+        assert sent[1].contains("/labels") && sent[1].contains(LABEL)
+        assert sent[2].contains("/messages") && sent[2].contains("Label_7")
+    }
+}

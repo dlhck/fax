@@ -1,0 +1,78 @@
+namespace fax.recipients
+
+fn r(name: str, email: str) -> fax.compose.Recipient { fax.compose.Recipient { name: name.clone(), email: email.clone() } }
+
+fn message(to: str, cc: str, bcc: str) -> fax.gmail.Message {
+    fax.gmail.Message { id: "m", from_email: "me@example.com", to: to.clone(), cc: cc.clone(), bcc: bcc.clone() }
+}
+
+test "parses names and bare addresses" {
+    assert parse("Maya Okafor <maya@example.com>, \"Brandt, Theo\" <theo@example.com>, sam@example.com")
+        == [r("Maya Okafor", "maya@example.com"), r("Brandt, Theo", "theo@example.com"), r("", "sam@example.com")]
+    assert parse("").is_empty()
+}
+
+test "decodes encoded words" {
+    assert parse("=?utf-8?Q?J=C3=BCrgen_M=C3=BCller?= <jm@example.com>, =?UTF-8?B?w4lsaXNl?= <e@example.com>")
+        == [r("Jürgen Müller", "jm@example.com"), r("Élise", "e@example.com")]
+}
+
+test "reads a group and drops broken items" {
+    assert parse("Team: Ann Lee <ann@example.com>, bob@example.com;, undisclosed-recipients:;")
+        == [r("Ann Lee", "ann@example.com"), r("", "bob@example.com")]
+    assert parse("Ann Lee, <no address>, x@, \"Bob\" <bob@example.com").is_empty()
+    // A colon in quotes is part of the name.
+    assert parse("\"Re: Ann\" <ann@example.com>") == [r("Re: Ann", "ann@example.com")]
+}
+
+test "removes control and direction characters from a name" {
+    assert parse("\"Ann\u{202e}moc.evil\u{7}\" <ann@example.com>") == [r("Annmoc.evil", "ann@example.com")]
+}
+
+test "the account is me" {
+    assert label(r("Alex Morgan", "Alex.Morgan@example.com"), "alex.morgan@example.com") == "me"
+    assert label(r("", "sam@example.com"), "alex.morgan@example.com") == "sam@example.com"
+    assert label(r("Sam", "sam@example.com"), "") == "Sam"
+}
+
+test "the line shows the names that fit and counts the rest" {
+    let sections: Vec<Section> = [
+        Section { kind: "to", list: [r("Maya Okafor", "maya@example.com"), r("Theo Brandt", "theo@example.com")] }
+        Section { kind: "cc", list: [r("", "me@example.com")] }
+        Section { kind: "bcc", list: [r("Sam Rivera", "sam@example.com")] }
+    ]
+    assert line(sections, "me@example.com", 100) == ("to Maya Okafor, Theo Brandt, cc me, bcc Sam Rivera", 0)
+    assert line(sections, "me@example.com", 30) == ("to Maya Okafor, Theo Brandt", 2)
+    // The first name shows also when it is longer than the budget.
+    assert line(sections, "", 4) == ("to Maya Okafor", 3)
+    // After the first name that does not fit, no later name shows.
+    let long: Vec<Section> = [Section { kind: "to", list: [
+        r("A very long name indeed", "a@example.com"), r("Long name two", "b@example.com"), r("C", "c@example.com")
+    ] }]
+    assert line(long, "", 30) == ("to A very long name indeed", 2)
+}
+
+test "the HTML escapes names and addresses" {
+    let html = html(message("\"<b>Ann</b>\" <ann@example.com>", "", "me@example.com"), "me@example.com", true, "fax:t/recipients/m")
+    assert html.contains("<span class=\"line\">to &lt;b&gt;Ann&lt;/b&gt;, bcc me</span>")
+    assert html.contains("<div>to</div><div>&lt;b&gt;Ann&lt;/b&gt; &lt;ann@example.com&gt;</div>")
+    assert html.contains("<div>bcc</div><div>me@example.com</div>")
+    assert !html.contains("<b>")
+}
+
+test "many recipients end in a count" {
+    let to: Vec<str> = []
+    for n in 1..10 { to.push("Person Number$n <p$n@example.com>") }
+    let message = message(std.text.join(to, ", "), "", "")
+    let closed = html(message, "", false, "fax:t/recipients/m")
+    assert closed.contains("<span class=\"more\">+")
+    assert closed.contains("<a href=\"fax:t/recipients/m\" title=\"Show all recipients\">")
+    // The line has no address, and the full list has each address.
+    assert !closed.contains("@example.com")
+    assert html(message, "", true, "fax:t/recipients/m").count("@example.com") == 9
+}
+
+test "no recipient gives no line" {
+    let empty = message("", "", "")
+    assert row(empty, "") == "" && html(empty, "", true, "fax:t/recipients/m") == ""
+}

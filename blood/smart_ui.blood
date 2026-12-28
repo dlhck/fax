@@ -1,0 +1,580 @@
+/// The smart filters: the sidebar, the editor, the picker and the banner of a view.
+namespace fax.smart_ui
+
+pub struct Part {
+    pub smart: fax.ui_smart.Smart = fax.ui_smart.Smart {}
+    /// The field with the description in the editor.
+    pub description: fax.text_area.Area = fax.text_area.Area {}
+}
+
+@derive(Copy, Eq, Show)
+pub enum Flag { Star, SkipInbox, MarkRead }
+
+pub enum Msg {
+    /// The editor of a new filter, and that of the filter of the view.
+    Open, Edit,
+    Close,
+    /// "More like this" for the open thread, and "not this" in the view of a filter.
+    More, NotThis,
+    PickerKey(str),
+    Pick(Option<u32>),
+    Name(str),
+    Description(fax.text_area.Edit),
+    Suggest,
+    /// Take the example of this thread out of the editor.
+    RemoveExample(str),
+    Mode(fax.smart.Mode),
+    Label(Option<str>),
+    /// Make a Gmail label with the name of the filter.
+    NewLabel,
+    Turn(Flag),
+    CreateGmailFilter,
+    Save, Delete,
+    /// Demo mode: put in the example filters, or take the Jev key away.
+    DemoFilters, DemoJevOff,
+}
+
+/// The work in the background.
+pub enum Work {
+    /// Load the example messages with these ids.
+    Examples(Vec<str>),
+}
+
+pub enum Event {
+    Examples { texts: Vec<(str, fax.smart.ExampleText)>, failed: u64 },
+}
+
+pub fn perform(g: fax.gmail.Gmail, w: Work) -> Event needs { fax.gmail.Web } {
+    match w {
+        .Examples(ids) => { let (texts, failed) = fax.ui_smart.fetch_examples(g, ids); .Examples { texts, failed } }
+    }
+}
+
+pub fn take(mut s: fax.app.State, e: Event) needs { fax.app.World } {
+    match e {
+        .Examples { texts, failed } => if s.smart.smart.take_examples(texts, failed) is .Some(status) { s.mail.status = status }
+    }
+}
+
+// ---- the session ----
+
+/// Read the filters and the log of the account.
+pub fn start(mut s: fax.app.State) needs { fax.app.World } {
+    let account = s.session.account
+    s.smart = Part { smart: fax.ui_smart.Smart { store: fax.smart.load(account), log: fax.smart_log.load(account) } }
+}
+
+/// The session ended. With `forget`, the files go too.
+pub fn end(mut s: fax.app.State, forget: bool) needs { fax.app.World } {
+    if forget { s.smart.smart.store.delete(); s.smart.smart.log.delete() }
+    s.smart = Part {}
+}
+
+/// Demo mode has the triage of its fixture, and the answers of the filters need it in the cache.
+pub fn demo(mut s: fax.app.State) {
+    let .Some(all) = s.fixture else { return }
+    for t in all { if s.triage.get_view(t.id) is .Some(x) { s.session.cache.insert(t.id, t.last().id, x) } }
+}
+
+// ---- the data ----
+
+/// The threads of the list, in its order.
+fn threads(s: fax.app.State) -> Vec<fax.gmail.Thread> {
+    let out: Vec<fax.gmail.Thread> = []
+    for r in s.mail.listed { if s.mail.data.get_view(r.id) is .Some(x) { out.push(x.thread.clone()) } }
+    out
+}
+
+/// The threads that the filters and Jev look at.
+fn page(s: fax.app.State) -> Vec<str> {
+    if s.mail.loaded != .Label(fax.gmail.INBOX.clone()) { return [] }
+    let out: Vec<str> = []
+    s.session.removed.for_each { id => out.push(id.clone()) }
+    fax.ui_smart.first_page(s.mail.listed.map({ r => r.id.clone() }), out)
+}
+
+/// The name of a label of the user.
+pub fn label_name(s: fax.app.State, id: str) -> Option<str> { name_in(s.labels, id) }
+
+fn name_in(labels: Vec<fax.gmail.Label>, id: str) -> Option<str> {
+    for l in labels { if l.id == id { return .Some(l.name.clone()) } }
+    .None
+}
+
+pub fn title(s: fax.app.State, view: fax.views.View) -> str {
+    let .Smart(id) = view else { return view.title(s.labels) }
+    if s.smart.smart.store.get(id) is .Some(f) { f.name.clone() } else { "" }
+}
+
+/// The threads of the view of the filter `id`. Older pages have no answers.
+pub fn rows(s: fax.app.State, id: u32) -> Vec<fax.views.Row> needs { std.sys.Clock } {
+    let out: Vec<fax.views.Row> = []
+    for at in 0..std.num.min(s.mail.listed.len(), fax.gmail.PAGE_SIZE) {
+        let thread = s.mail.listed[at].id
+        let .Some(x) = s.mail.data.get_view(thread) else { continue }
+        let .Some(a) = fax.ui_smart.answer(s.session.cache, id, x.thread) else { continue }
+        if a.probability < fax.smart.MATCH { continue }
+        let line = fax.views.line(x.thread, false, .None, s.now)
+        line.percent = fax.ui_smart.percent(a.probability)
+        out.push(.Thread { at, id: thread.clone(), line: .Some(line) })
+    }
+    out
+}
+
+fn count(s: fax.app.State, id: u32) -> u64 {
+    if s.mail.loaded != .Label(fax.gmail.INBOX.clone()) { return 0 }
+    let n: u64 = 0
+    for at in 0..std.num.min(s.mail.listed.len(), fax.gmail.PAGE_SIZE) {
+        if s.mail.data.get_view(s.mail.listed[at].id) is .Some(x) { if fax.ui_smart.is_match(s.session.cache, id, x.thread) { n += 1 } }
+    }
+    n
+}
+
+/// Do the changes of a filter in the data and in Gmail. A thread that left the inbox leaves an
+/// inbox view, except the open thread.
+pub fn make(mut s: fax.app.State, changes: Vec<fax.ui_smart.Change>) needs { fax.app.World } {
+    for c in changes {
+        let ops: Vec<fax.gmail.Op> = [.Labels { add: c.add.clone(), remove: c.remove.clone() }]
+        s.apply(c.thread, ops)
+        let _ = s.send(.Edit, c.thread, ops)
+        if c.skipped { leave(mut s, c.thread) }
+    }
+}
+
+fn leave(mut s: fax.app.State, thread: str) {
+    if s.view.source() == .Label(fax.gmail.INBOX.clone()) && s.mail.selected != .Some(thread.clone()) { s.mail.take_out(thread) }
+}
+
+/// A filter changed: save it and sync it.
+pub fn changed(mut s: fax.app.State) needs { fax.app.World } {
+    s.smart.smart.store.save()
+    fax.sync_ui.filters_changed(mut s)
+    reload(mut s)
+}
+
+/// The filters changed: load their examples, and ask Jev again.
+pub fn reload(mut s: fax.app.State) needs { fax.app.World } {
+    let _ = load_examples(mut s)
+    if s.is_demo() { if fax.setup.jev_key(s) is .Some(_) { demo_answers(mut s) } } else { fax.session.ask_jev(mut s) }
+    s.refresh(.None)
+}
+
+fn demo_answers(mut s: fax.app.State) needs { fax.app.World } {
+    let all = threads(s)
+    let first = page(s)
+    let done = s.smart.smart.demo_answers(mut s.session.cache, mut all, first, fax.dates.now())
+    make(mut s, done)
+}
+
+/// Load the texts of the examples that Fax does not have. While they load, Jev waits: a mail gets
+/// one request for the triage and the filters.
+pub fn load_examples(mut s: fax.app.State) -> bool {
+    let ids = s.smart.smart.start_loading(fax.setup.jev_key(s) is .Some(_))
+    if ids.is_empty() { return s.smart.smart.loading }
+    if s.fixture is .Some(all) {
+        let texts: Vec<(str, fax.smart.ExampleText)> = []
+        for t in all { for m in t.messages { if ids.contains(m.id) { texts.push((m.id.clone(), fax.smart.text_of(m))) } } }
+        let _ = s.smart.smart.take_examples(texts, 0)
+        return false
+    }
+    s.work.push(.Smart(.Examples(ids)))
+    true
+}
+
+/// Jev answered for the message `last` of a thread.
+pub fn answered(mut s: fax.app.State, id: str, last: str, asked: fax.jev_job.Asked) needs { fax.app.World } {
+    fax.ui_smart.take_answers(mut s.session.cache, id, last, asked)
+    if s.smart.smart.log_acts(id, asked.done, fax.dates.now()) { leave(mut s, id) }
+    if fax.log_ui.covers(s) { fax.log_ui.date(mut s) }
+}
+
+fn act_on_matches(mut s: fax.app.State, id: u32) needs { fax.app.World } {
+    let done = s.smart.smart.act_on_matches(mut s.session.cache, threads(s), page(s), id, fax.dates.now())
+    make(mut s, done)
+}
+
+// ---- the messages ----
+
+pub fn update(mut s: fax.app.State, m: Msg, mut cmds: ui.Cmds<fax.app.Msg>) needs { fax.app.World } {
+    match m {
+        .Open => open_editor(mut s, .None, mut cmds)
+        .Edit => if s.view is .Smart(id) { open_editor(mut s, .Some(id), mut cmds) }
+        .Close => { let _ = close(mut s) }
+        .More => if s.thread() is .Some(t) { if s.smart.smart.open_picker(t) is .Some(status) { s.mail.status = status } }
+        .NotThis => not_this(mut s)
+        .PickerKey(key) => if s.smart.smart.picker_key(key) is .Pick(row) { pick(mut s, row, mut cmds) }
+        .Pick(row) => pick(mut s, row, mut cmds)
+        .Description(edit) => {
+            s.smart.description.apply(edit)
+            let text = s.smart.description.text.clone()
+            edit_with(mut s, { mut e => e.description = text.clone() })
+        }
+        .Suggest => {
+            let .Some(e) = s.smart.smart.editor else { return }
+            let .Some(text) = s.smart.smart.suggestion(e.examples, threads(s), s.session.cache) else { return }
+            s.smart.description = fax.text_area.new(text)
+            edit_with(mut s, { mut e => e.description = text.clone() })
+        }
+        .Name(text) => edit_with(mut s, { mut e => e.name = text.clone() })
+        .RemoveExample(id) => edit_with(mut s, { mut e => e.examples.retain({ x => x.thread_id != id }) })
+        .Mode(mode) => edit_with(mut s, { mut e => e.mode = mode })
+        .Label(id) => edit_with(mut s, { mut e => e.actions.label = id.clone() })
+        .Turn(.Star) => edit_with(mut s, { mut e => e.actions.star = !e.actions.star })
+        .Turn(.SkipInbox) => edit_with(mut s, { mut e => e.actions.skip_inbox = !e.actions.skip_inbox })
+        .Turn(.MarkRead) => edit_with(mut s, { mut e => e.actions.mark_read = !e.actions.mark_read })
+        .NewLabel => {
+            let .Some(name) = new_label_name(s) else { return }
+            fax.label_edit_ui.create(mut s, name, .None, .Some(.SmartEditor))
+        }
+        .CreateGmailFilter => create_gmail_filter(mut s)
+        .Save => save(mut s)
+        .Delete => {
+            let .Some(id) = s.smart.smart.delete_filter(mut s.session.cache) else { return }
+            fax.sync_ui.filters_changed(mut s)
+            if s.view == .Smart(id) { s.show(.Inbox) }
+        }
+        .DemoFilters => if s.is_demo() {
+            s.smart.smart.store.filters = fax.demo.smart_filters()
+            let _ = load_examples(mut s)
+            demo_answers(mut s)
+            s.refresh(.None)
+        }
+        .DemoJevOff => if s.is_demo() { s.setup.demo_key = .None }
+    }
+}
+
+fn edit_with(mut s: fax.app.State, change: (mut fax.ui_smart.Editor) -> ()) {
+    let .Some(e) = s.smart.smart.editor.take() else { return }
+    change(mut e)
+    s.smart.smart.editor = .Some(e)
+}
+
+fn open_editor(mut s: fax.app.State, id: Option<u32>, mut cmds: ui.Cmds<fax.app.Msg>) {
+    s.smart.smart.open_editor(id, [], threads(s), s.session.cache)
+    show_editor(mut s, mut cmds)
+}
+
+/// The editor opened: put its description in the field, and the caret in the name.
+fn show_editor(mut s: fax.app.State, mut cmds: ui.Cmds<fax.app.Msg>) {
+    let .Some(e) = s.smart.smart.editor else { return }
+    s.smart.description = fax.text_area.new(e.description)
+    cmds.focus(ui.key("root").child("smart-editor").child("box").child("form").child("name").child("field"))
+}
+
+fn pick(mut s: fax.app.State, row: Option<u32>, mut cmds: ui.Cmds<fax.app.Msg>) needs { fax.app.World } {
+    let added = s.smart.smart.pick(mut s.session.cache, threads(s), page(s), row, fax.dates.now())
+    let .Some(a) = added else { show_editor(mut s, mut cmds); return }
+    s.tell(a.notice, .None)
+    make(mut s, a.changes)
+    changed(mut s)
+}
+
+fn not_this(mut s: fax.app.State) needs { fax.app.World } {
+    let (.Smart(id), .Some(t)) = (s.view.clone(), s.thread()) else { return }
+    let all = threads(s)
+    let _ = s.step(1)
+    let names = s.labels.clone()
+    let .Some(a) = s.smart.smart.not_this(mut s.session.cache, all, id, t.id, { x => name_in(names, x) }) else { return }
+    s.tell(a.notice, .None)
+    changed(mut s)
+    let .Some(label) = a.label else { return }
+    s.act(.Label(label), t.id)
+    if s.notice is .Some(n) { s.notice = .Some(fax.app.Notice { text: a.notice.clone(), ..n.clone() }) }
+}
+
+fn save(mut s: fax.app.State) needs { fax.app.World } {
+    let all = threads(s)
+    let saved = match try s.smart.smart.save_editor(mut s.session.cache, all) {
+        .Ok(x) => x
+        .Err(e) => { s.mail.status = e.text(); return }
+    }
+    let .Some(done) = saved else { return }
+    if s.view != .Smart(done.id) { s.show(.Smart(done.id)) }
+    changed(mut s)
+    if done.turned_on { act_on_matches(mut s, done.id); s.refresh(.None) }
+}
+
+/// Save the smart filter, and make a Gmail filter for the sender of its examples.
+fn create_gmail_filter(mut s: fax.app.State) needs { fax.app.World } {
+    let .Some((_, .Some(filter))) = s.smart.smart.editor_gmail_filter(threads(s)) else { return }
+    let .Some(e) = s.smart.smart.editor else { return }
+    if !e.complete() || !(s.is_demo() || s.session.on) { return }
+    save(mut s)
+    fax.filter_ui.create(mut s, filter)
+}
+
+// ---- a new label ----
+
+/// The name of the filter in the editor, when Gmail can take it for a new label.
+fn new_label_name(s: fax.app.State) -> Option<str> {
+    let .Some(e) = s.smart.smart.editor else { return .None }
+    if fax.label_edit_ui.check_name(e.name, s.labels, "") is .Ok(name) { .Some(name.clone()) } else { .None }
+}
+
+/// Choose the label in the editor. The result is false when no editor is open.
+pub fn choose_label(mut s: fax.app.State, id: str) -> bool {
+    if s.smart.smart.editor is .None { return false }
+    edit_with(mut s, { mut e => e.actions.label = .Some(id.clone()) })
+    true
+}
+
+/// Escape. The result is true when something closed.
+pub fn close(mut s: fax.app.State) -> bool {
+    if !covers(s) { return false }
+    s.smart.smart.picker = .None
+    s.smart.smart.editor = .None
+    true
+}
+
+/// The keys while no dialog is open and a list shows.
+pub fn keys(s: fax.app.State, mut v: ui.View<fax.app.Msg>) {
+    if s.view is .Scheduled { return }
+    let open = s.mail.selected is .Some(_)
+    if open { v.key(.Char { ch: 'm' }, ui.Mods {}, .Smart(.More)) }
+    if s.view is .Smart(_) {
+        v.key(.Char { ch: 'm' }, ui.Mods { shift: true }, .Smart(.Edit))
+        if open { v.key(.Char { ch: 'n' }, ui.Mods {}, .Smart(.NotThis)) }
+    }
+}
+
+pub fn covers(s: fax.app.State) -> bool { s.smart.smart.editor is .Some(_) || s.smart.smart.picker is .Some(_) }
+
+// ---- the drawing ----
+
+/// The section of the sidebar.
+pub fn nav(s: fax.app.State, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    let store: view fax.smart.SmartStore = s.smart.smart.store
+    let any = !store.filters.is_empty()
+    fax.draw.title(mut v, p, "Smart filters") { mut v =>
+        if any { fax.draw.icon_button(mut v, p, "list", "What smart filters did", "⇧H", p.text_tertiary, .SmartLog(.Open), 16.25) }
+        if any || fax.sync_ui.is_on(s) { fax.draw.icon_button(mut v, p, "cloud", "Sync smart filters", "⇧Y", p.text_tertiary, .SmartSync(.Open), 16.25) }
+        if store.can_add() { fax.draw.icon_button(mut v, p, "plus", "New smart filter", "", p.text_tertiary, .Smart(.Open), 16.25) }
+    }
+    fax.sync_ui.notice(s, p, mut v)
+    if fax.setup.jev_key(s) is .None { note(mut v, p, "smart-jev-off", "Smart filters need Jev.", "Add key", .Settings(.Toggle)) }
+    for f in store.filters {
+        let view = fax.views.View.Smart(f.id)
+        let active = s.settings is .None && s.view == view
+        let n = count(s, f.id)
+        v.row("smart ${f.id}", fax.draw.nav_box(mut v, p, active, 6.5)) { mut v =>
+            v.on_click(.Show(view.clone()))
+            v.describe_click_label(f.name)
+            let color = if f.mode == .Off { p.text_quaternary } else if active { p.text } else { ui.Color.over_srgb(p.bg, p.text_secondary, 0.6) }
+            v.row("icon", fax.draw.slot(fax.draw.ICON, fax.draw.ICON)) { mut v => fax.draw.icon(mut v, "symbol", if f.mode == .On { "sparkles" } else { "eye" }, fax.draw.ICON, color) }
+            fax.draw.nav_text(mut v, p, f.name, active, 160.0)
+            if n > 0 { fax.draw.text(mut v, "count", "$n", fax.draw.Ink { color: p.text_tertiary, pt: 12.0 }) }
+        }
+    }
+}
+
+/// A line of the section with an action.
+pub fn note(mut v: ui.View<fax.app.Msg>, p: fax.theme.Palette, key: str, text: str, action: str, msg: fax.app.Msg, pt: f32 = 14.0) {
+    v.row(key, ui.Box { w: .Fill, h: .Fixed(pt * 10.0 / 7.0 + 3.25), gap: 3.25, align: .Center, pad: ui.Insets { left: 6.5, right: 6.5, bottom: 3.25 } }) { mut v =>
+        v.on_click(msg.clone())
+        v.describe_click_label("$text $action")
+        fax.draw.text(mut v, "text", text, fax.draw.Ink { color: p.text_tertiary, pt })
+        fax.draw.text(mut v, "action", action, fax.draw.Ink { color: p.text_secondary, pt })
+    }
+}
+
+/// The filter of the view, and the name of its label.
+fn of_view(s: fax.app.State) -> Option<(fax.smart.SmartFilter, Option<str>)> {
+    let .Smart(id) = s.view else { return .None }
+    let .Some(f) = s.smart.smart.store.get(id) else { return .None }
+    let name: Option<str> = if f.actions.label is .Some(l) { label_name(s, l) } else { .None }
+    .Some((f, name))
+}
+
+/// At least the height of the banner. The list needs it before the drawing measures the texts.
+pub fn banner_height(s: fax.app.State) -> f32 {
+    let .Some((f, name)) = of_view(s) else { return 0.0 }
+    let b = fax.ui_smart.banner(f, name)
+    let room = s.list_w() - 60.5
+    let what = ((b.start.len() + b.end.len() + (name ?? "").len() + 4).to_f32() * 7.0 / room).to_u64() + 1
+    let note = (b.note.len().to_f32() * 6.2 / room).to_u64() + 1
+    what.to_f32() * 20.0 + note.to_f32() * 17.0 + 16.0
+}
+
+/// Below the header of the list, while a smart filter shows.
+pub fn banner(s: fax.app.State, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    let .Some((f, name)) = of_view(s) else { return }
+    let b = fax.ui_smart.banner(f, name)
+    let ink = fax.draw.Ink { color: p.text_secondary }
+    v.row("banner", ui.Box { w: .Fill, h: .Hug, gap: 6.5, pad: ui.Insets.xy(13.0, 6.5) }) { mut v =>
+        v.col("texts", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+            if b.label is .Some(label) {
+                let (first, rest) = fax.text.split_once(b.end, ". ") ?? (b.end.clone(), "")
+                let words: Vec<str> = [b.start.clone(), label.clone(), if rest.is_empty() { first } else { "$first." }]
+                if !rest.is_empty() { words.push(rest) }
+                let widths: Vec<f32> = []
+                for i in 0..words.len() {
+                    widths.push(if i == 1 { v.measure_text(words[1], fax.draw.font(fax.draw.Ink { color: p.text, pt: 12.0 })) + 25.5 } else { v.measure_text(words[i], fax.draw.font(ink)) })
+                }
+                for (from, to) in fax.control.wrapped(widths, 3.25, s.list_w() - 60.5) {
+                    v.row("line $from", ui.Box { w: .Fill, h: .Fixed(20.0), gap: 3.25, align: .Center }) { mut v =>
+                        for i in from..to {
+                            if i == 1 {
+                                let color = if s.labels.find_index({ l => l.name == label }) is .Some(at) { fax.draw.label_color(p, s.labels[at]) } else { p.text_tertiary }
+                                fax.draw.pill(mut v, p, "label", label, color)
+                            } else { fax.draw.text(mut v, "text $i", words[i], ink) }
+                        }
+                    }
+                }
+            } else { fax.control.paragraph(mut v, "what", b.start, p.text_secondary, 14.0, ui.FACE_REGULAR, s.list_w() - 60.5) }
+            fax.control.paragraph(mut v, "note", b.note, p.text_tertiary, 12.0)
+        }
+        fax.draw.icon_button(mut v, p, "pencil", "Edit filter", "⇧M", p.text_tertiary, .Smart(.Edit))
+    }
+    fax.draw.hline(mut v, p)
+}
+
+pub fn draw(s: fax.app.State, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    if s.smart.smart.picker is .Some(x) { picker(s, x, p, mut v) }
+    if s.smart.smart.editor is .Some(e) { editor(s, e, p, mut v) }
+}
+
+/// The keys of a list in a dialog. `send` gets the name of the key.
+pub fn list_keys(mut v: ui.View<fax.app.Msg>, send: (str) -> fax.app.Msg) {
+    let none = ui.Mods {}
+    v.key(.Char { ch: 'j' }, none, send("j"))
+    v.key(.Down, none, send("j"))
+    v.key(.Char { ch: 'k' }, none, send("k"))
+    v.key(.Up, none, send("k"))
+    v.key(.Enter, none, send("enter"))
+}
+
+/// The box of a row in the list of a dialog.
+pub fn list_row(mut v: ui.View<fax.app.Msg>, p: fax.theme.Palette, on: bool, h: f32) -> ui.Box {
+    let bg: Option<ui.Color> = if on { .Some(p.selected) } else { .None }
+    let style = v.style(ui.Style { bg, hover_bg: .Some(if on { p.selected } else { p.hover }), pressed_bg: .Some(p.accent), radius: fax.theme.RADIUS_6 })
+    ui.Box { w: .Fill, h: .Fixed(h), gap: 10.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style }
+}
+
+fn picker(s: fax.app.State, open: fax.ui_smart.Picker, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    list_keys(mut v, { key => .Smart(.PickerKey(key.clone())) })
+    fax.control.dialog(mut v, p, "smart-picker", "More like this", fax.control.Frame { top: 96.0, radius: fax.theme.RADIUS_16, subtle: true }, .Smart(.Close), { mut v, p =>
+        fax.control.head(mut v, p, "sparkles", "More like this", "↵ adds it as an example")
+        v.col("rows", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.all(4.0) }) { mut v =>
+            let rows = s.smart.smart.picker_rows()
+            for i in 0..rows.len() {
+                let icon = "plus"
+                let text = "New smart filter…"
+                if rows[i] is .Some(id) {
+                    let matches = if s.mail.data.get_view(open.thread) is .Some(x) { fax.ui_smart.is_match(s.session.cache, id, x.thread) } else { false }
+                    icon = if matches { "check" } else { "sparkles" }
+                    text = title(s, .Smart(id))
+                }
+                v.row("row $i", list_row(mut v, p, i == open.highlight, 32.0)) { mut v =>
+                    v.on_click(.Smart(.Pick(rows[i])))
+                    v.describe_click_label(text)
+                    fax.draw.icon(mut v, "icon", icon, fax.draw.ICON, p.text_tertiary)
+                    let ink = fax.draw.Ink { color: p.text }
+                    fax.draw.text(mut v, "text", fax.draw.fit(mut v, text, ink, 380.0), ink)
+                }
+            }
+        }
+    })
+}
+
+/// The width of the content of the editor.
+const WIDTH: f32 = 487.5
+
+/// A part of the editor with its title.
+fn part(mut v: ui.View<fax.app.Msg>, p: fax.theme.Palette, key: str, name: str, body: (mut ui.View<fax.app.Msg>) -> ()) {
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 3.25 }) { mut v =>
+        fax.control.paragraph(mut v, "title", name, p.text_secondary, 12.0, ui.FACE_SEMIBOLD, WIDTH)
+        body(mut v)
+    }
+}
+
+fn editor(s: fax.app.State, e: fax.ui_smart.Editor, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    let shift = ui.Mods { cmd: true, shift: true }
+    v.key(.Enter, ui.Mods { cmd: true }, .Smart(.Save))
+    v.key(.Char { ch: 'e' }, shift, .Smart(.Suggest))
+    v.key(.Char { ch: 'g' }, shift, .Smart(.CreateGmailFilter))
+    let name = if e.id is .Some(_) { "Edit smart filter" } else { "New smart filter" }
+    fax.control.dialog(mut v, p, "smart-editor", name, fax.control.Frame { w: 520.0, top: 96.0, subtle: true }, .Smart(.Close), { mut v, p =>
+        v.col("form", ui.Box { w: .Fill, h: .Hug, gap: 13.0, pad: ui.Insets { left: 16.25, right: 16.25, top: 16.25 } }) { mut v =>
+            fax.control.paragraph(mut v, "title", name, p.text, 14.0, ui.FACE_SEMIBOLD)
+            part(mut v, p, "name", "Name", { mut v => fax.control.field(mut v, p, "field", "Name, such as Trips", e.name, { move text => .Smart(.Name(text)) }) })
+            part(mut v, p, "description", "What mail is it? Jev reads this.", { mut v =>
+                fax.text_area.draw(mut v, p, "area", s.smart.description, fax.text_area.Look { w: WIDTH, placeholder: "Such as: flights, hotels and check-in for my trips" }, { move edit => .Smart(.Description(edit)) })
+                v.row("suggest", ui.Box { w: .Fill, h: .Hug, gap: 6.5, align: .Center }) { mut v =>
+                    fax.control.paragraph(mut v, "text", "Fax can suggest a description from the examples.", p.text_tertiary, 12.0)
+                    fax.control.button(mut v, p, "button", fax.control.Button { label: "Suggest", look: .Ghost, small: true, pt: 12.0, icon: "sparkles" }, .Smart(.Suggest))
+                    fax.draw.tip(mut v, "Suggest", "⌘⇧E")
+                }
+            })
+            part(mut v, p, "examples", "Examples", { mut v =>
+                if e.examples.is_empty() { fax.control.paragraph(mut v, "empty", "Press M on a thread to add it as an example.", p.text_tertiary) }
+                let all = threads(s)
+                for x in e.examples {
+                    v.row("example ${x.thread_id}", ui.Box { w: .Fill, h: .Fixed(22.75), gap: 6.5, align: .Center }) { mut v =>
+                        fax.draw.icon(mut v, "icon", if x.matches { "check" } else { "x" }, fax.draw.ICON, if x.matches { p.green } else { p.destructive_text })
+                        let ink = fax.draw.Ink { color: p.text_secondary }
+                        v.row("subject", ui.Box { w: .Fill, h: .Hug }) { mut v => fax.draw.text(mut v, "text", fax.draw.fit(mut v, s.smart.smart.example_subject(x, all), ink, WIDTH - 45.5), ink) }
+                        fax.draw.icon_button(mut v, p, "x", "Remove example", "", p.text_tertiary, .Smart(.RemoveExample(x.thread_id.clone())), 19.5)
+                    }
+                }
+            })
+            part(mut v, p, "mode", "Mode", { mut v =>
+                fax.control.segments(mut v, p, "modes", { mut v =>
+                    for (mode, text) in [(fax.smart.Mode.Preview, "Preview"), (fax.smart.Mode.On, "On"), (fax.smart.Mode.Off, "Off")] {
+                        fax.control.segment(mut v, p, text, e.mode == mode, .Smart(.Mode(mode)), { mut _v => () }, 14.0, 11.0)
+                    }
+                })
+            })
+            part(mut v, p, "label", "When on, add a Gmail label. Gmail web and your phone see it.", { mut v =>
+                let chips: Vec<fax.control.Chip> = [fax.control.Chip { key: "none", label: "No label", on: e.actions.label is .None, msg: .Smart(.Label(.None)) }]
+                for l in s.labels { chips.push(fax.control.Chip { key: l.id.clone(), label: l.name.clone(), on: e.actions.label == .Some(l.id.clone()), dot: .Some(fax.draw.label_color(p, l)), msg: .Smart(.Label(.Some(l.id.clone()))) }) }
+                if new_label_name(s) is .Some(new) { chips.push(fax.control.Chip { key: "new", label: "New label “$new”", icon: "plus", msg: .Smart(.NewLabel) }) }
+                fax.control.chips(mut v, p, "chips", chips, WIDTH)
+            })
+            part(mut v, p, "acts", "When on, also do this. Fax hides mail only at 90% or more, when Jev says that it needs no action and its sender is a sender of an example.", { mut v =>
+                fax.control.chips(mut v, p, "chips", [
+                    fax.control.Chip { key: "star", label: "Star", on: e.actions.star, msg: .Smart(.Turn(.Star)) }
+                    fax.control.Chip { key: "skip-inbox", label: "Skip the inbox", on: e.actions.skip_inbox, msg: .Smart(.Turn(.SkipInbox)) }
+                    fax.control.Chip { key: "mark-read", label: "Mark as read", on: e.actions.mark_read, msg: .Smart(.Turn(.MarkRead)) }
+                ], WIDTH)
+            })
+            if unconfirmed(s, e) { fax.control.paragraph(mut v, "unconfirmed", "These actions came from another Mac. Fax does not skip the inbox or mark as read for this filter before you save it here.", p.text_tertiary, 12.0, ui.FACE_REGULAR, WIDTH) }
+            gmail_filter(s, p, mut v)
+        }
+        // The label of Delete aligns with the fields.
+        v.row("footer", ui.Box { w: .Fill, h: .Hug, gap: 6.5, align: .Center, pad: ui.Insets { left: 4.25, right: 16.25, top: 16.25, bottom: 16.25 } }) { mut v =>
+            if e.id is .Some(_) {
+                fax.control.button(mut v, p, "delete", fax.control.Button { label: if e.confirm_delete { "Click again to delete" } else { "Delete filter" }, look: .Ghost, color: .Some(p.destructive_text) }, .Smart(.Delete))
+            }
+            v.row("space", ui.Box { w: .Fill, h: .Hug }) { mut _v => () }
+            fax.control.button(mut v, p, "cancel", fax.control.Button { label: "Cancel", look: .Ghost }, .Smart(.Close))
+            fax.draw.tip(mut v, "Cancel", "Esc")
+            fax.control.button(mut v, p, "save", fax.control.Button { label: "Save", look: .Primary, dim: !e.complete() }, .Smart(.Save))
+            fax.draw.tip(mut v, "Save", "⌘↵")
+        }
+    })
+}
+
+/// The filter came from another Mac with actions that hide mail.
+fn unconfirmed(s: fax.app.State, e: fax.ui_smart.Editor) -> bool {
+    let .Some(id) = e.id else { return false }
+    if s.smart.smart.store.get(id) is .Some(f) { f.unconfirmed } else { false }
+}
+
+/// The Gmail filter that the editor can make, or what it needs first.
+fn gmail_filter(s: fax.app.State, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    let .Some((sender, filter)) = s.smart.smart.editor_gmail_filter(threads(s)) else { return }
+    part(mut v, p, "gmail", "Gmail filter for the sender of the examples", { mut v =>
+        let text = fax.ui_smart.gmail_filter_text(sender, filter, { id => label_name(s, id) })
+        if filter is .None { fax.control.paragraph(mut v, "note", text, p.text_tertiary, 12.0, ui.FACE_REGULAR, WIDTH); return }
+        // The button has its text, 24 points of padding and a gap before it.
+        let room = WIDTH - 30.5 - v.measure_text("Create Gmail filter", ui.Font.sized(14.0, ui.FACE_MEDIUM))
+        v.row("row", ui.Box { w: .Fill, h: .Hug, gap: 6.5, align: .Center }) { mut v =>
+            v.col("texts", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                fax.control.paragraph(mut v, "rule", text, p.text, 14.0, ui.FACE_REGULAR, room)
+                fax.control.paragraph(mut v, "note", "Gmail does this on its server to each new mail from this sender, without Jev, also while Fax is closed.", p.text_tertiary, 12.0, ui.FACE_REGULAR, room)
+            }
+            fax.control.button(mut v, p, "create", fax.control.Button { label: "Create Gmail filter" }, .Smart(.CreateGmailFilter))
+            fax.draw.tip(mut v, "Create Gmail filter", "⌘⇧G")
+        }
+    })
+}

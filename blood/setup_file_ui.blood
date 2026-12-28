@@ -1,0 +1,298 @@
+/// Export and import of the setup file. An import shows what the file holds and what it replaces,
+/// and changes nothing before the user confirms. It starts no sign-in and sends no request.
+namespace fax.setup_file_ui
+
+/// The Google client of demo mode. It has not the form of a real client: a release has no whole
+/// client ID in its binary.
+pub const DEMO_ID: str = "123456789012-demo.apps.example.com"
+
+pub enum Dialog {
+    /// What goes into an export.
+    Export { client: bool, jev: bool },
+    /// A file to import, before the user confirms.
+    Confirm(fax.setup_file.SetupFile),
+    Error(str),
+}
+
+pub struct Part {
+    pub dialog: Option<Dialog> = .None
+    /// The file to import is a client file of Google Cloud.
+    google: bool = false
+    /// The window loop opens this panel.
+    pub ask: Option<fax.panel.Panel> = .None
+    /// The export that waits for its path.
+    out: Option<fax.setup_file.SetupFile> = .None
+}
+
+pub enum Msg {
+    /// Import a file.
+    Open,
+    Close,
+    Export,
+    Client, Jev,
+    /// The action of the dialog.
+    Confirm,
+    /// The user chose or dropped this file.
+    Read(str),
+    /// The path for the export.
+    Save(str),
+    /// Only scenes use it.
+    Show(Dialog),
+}
+
+/// The setup file of demo mode. Demo mode reads no file and saves nothing.
+pub fn demo_file() -> fax.setup_file.SetupFile {
+    fax.setup_file.SetupFile { client: .Some(fax.setup_file.Client { id: DEMO_ID.clone(), secret: "demo-secret-0000" }), jev_key: .Some("ts_demo_0000000000") }
+}
+
+pub fn update(mut s: fax.app.State, m: Msg, mut cmds: ui.Cmds<fax.app.Msg>) needs { fax.app.World } {
+    match m {
+        .Open => if s.is_demo() { s.setup_file.dialog = .Some(.Confirm(demo_file())) } else { s.setup_file.ask = .Some(.Open) }
+        .Close => { let _ = close(mut s) }
+        .Export => {
+            let all = exportable(s)
+            if all.client is .None && all.jev_key is .None { s.mail.status = "Fax has no Google client and no Jev key to export"; return }
+            s.setup_file.dialog = .Some(.Export { client: all.client is .Some(_), jev: all.jev_key is .Some(_) })
+        }
+        .Client => if s.setup_file.dialog is .Some(.Export { client, jev }) { s.setup_file.dialog = .Some(.Export { client: !client, jev }) }
+        .Jev => if s.setup_file.dialog is .Some(.Export { client, jev }) { s.setup_file.dialog = .Some(.Export { client, jev: !jev }) }
+        .Confirm => match s.setup_file.dialog.clone() {
+            .Some(.Export { client, jev }) => save(mut s, client, jev)
+            .Some(.Confirm(file)) => import(mut s, file, mut cmds)
+            .Some(.Error(_)) => { let _ = close(mut s) }
+            .None => ()
+        }
+        .Read(path) => {
+            // Demo mode reads no file of this Mac.
+            if s.is_demo() { s.setup_file.dialog = .Some(.Confirm(demo_file())); return }
+            s.setup_file.google = fax.setup_file.is_google(path)
+            s.setup_file.dialog = .Some(match try fax.setup_file.read(path) { .Ok(file) => .Confirm(file.clone()), .Err(e) => .Error(e.text.clone()) })
+        }
+        .Save(path) => {
+            let .Some(file) = s.setup_file.out.take() else { return }
+            match try fax.setup_file.write(path, file) {
+                .Ok(_) => s.mail.status = "Setup file saved. Share it with a password manager"
+                .Err(e) => s.setup_file.dialog = .Some(.Error(e.text.clone()))
+            }
+        }
+        .Show(dialog) => s.setup_file.dialog = .Some(dialog.clone())
+    }
+}
+
+/// Escape. The result is true when something closed.
+pub fn close(mut s: fax.app.State) -> bool {
+    let was = s.setup_file.dialog is .Some(_)
+    s.setup_file.dialog = .None
+    was
+}
+
+/// The window takes a file that the user drops: the setup screens show.
+pub fn takes_drop(s: fax.app.State) -> bool { !s.signed_in() && (s.session.config is .None || s.setup.own_client || s.setup.other) }
+
+/// All that an export can hold.
+fn exportable(s: fax.app.State) -> fax.setup_file.SetupFile {
+    if s.is_demo() {
+        let all = demo_file()
+        if fax.setup.jev_key(s) is .None { all.jev_key = .None }
+        return all
+    }
+    let .Some(c) = s.session.config else { return fax.setup_file.SetupFile {} }
+    fax.setup_file.SetupFile { client: .Some(fax.setup_file.Client { id: c.google_client_id.clone(), secret: c.google_client_secret.clone() }), jev_key: c.typesafe_api_key.clone() }
+}
+
+fn save(mut s: fax.app.State, client: bool, jev: bool) {
+    let file = exportable(s)
+    if !client { file.client = .None }
+    if !jev { file.jev_key = .None }
+    if file.client is .None && file.jev_key is .None { return }
+    let _ = close(mut s)
+    if s.is_demo() { s.mail.status = "Demo mode saves nothing"; return }
+    s.setup_file.out = .Some(file)
+    s.setup_file.ask = .Some(.Save)
+}
+
+fn import(mut s: fax.app.State, file: fax.setup_file.SetupFile, mut cmds: ui.Cmds<fax.app.Msg>) needs { fax.app.World } {
+    let old = fax.setup.client(s)
+    let fixed = if old is .Some(c) { c.1 == .Env } else { false }
+    let same = if old is .Some(c) && file.client is .Some(new) { c.0 == new.id } else { false }
+    // A new client signs out and drops what waits.
+    if file.client is .Some(_) && !fixed && !same && !fax.storage.confirm_drop(mut s, mut cmds) { return }
+    let _ = close(mut s)
+    if s.is_demo() { s.mail.status = "Demo mode saves nothing"; return }
+    if file.client is .Some(c) {
+        if !fixed {
+            if fax.setup.store_client(mut s, c.id, c.secret) is .Some(e) { s.setup_file.dialog = .Some(.Error("Fax did not import the Google client: $e")); return }
+        }
+    }
+    let from = fax.setup.jev_key(s)
+    let added = file.jev_key is .Some(_) && (from is .None || from == .Some(.Keychain))
+    if file.jev_key is .Some(key) {
+        if added {
+            if (try fax.config.store_jev_key(key)) is .Err(e) { s.setup_file.dialog = .Some(.Error("Fax did not import the Jev key: ${e.text()}")); return }
+        }
+    }
+    fax.session.load_config(mut s)
+    // The old session must not go on with the new client.
+    let before: Option<str> = if old is .Some(c) { .Some(c.0.clone()) } else { .None }
+    let after: Option<str> = if fax.setup.client(s) is .Some(c) { .Some(c.0.clone()) } else { .None }
+    if before != after { fax.session.end(mut s, .SignOut) }
+    fax.account_ui.reload(mut s)
+    let ready = s.session.config is .Some(_)
+    let own = if file.client is .Some(_) && !s.signed_in() { s.setup_file.google && ready } else { s.setup.own_client }
+    if ready { s.setup = fax.setup.Setup {} }
+    s.setup.own_client = own
+    s.mail.status = "File imported"
+    fax.session.ask_jev(mut s)
+}
+
+/// What an import does on this Mac, one line for each part of the file. With `own`, the new client
+/// is only for the account that shows.
+fn effects(file: fax.setup_file.SetupFile, client: Option<(str, fax.config.KeySource)>, own: bool, jev: Option<fax.config.KeySource>, signed_in: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    if file.client is .Some(new) {
+        out.push(match client {
+            .None => "Adds the Google client. You can then sign in."
+            .Some((_, .Env)) => "Not imported: the Google client comes from FAX_GOOGLE_CLIENT_ID."
+            .Some((id, _)) => if id == new.id { "Replaces the secret of the same Google client." }
+                else if own && signed_in { "Only this account uses the new Google client. Fax signs it out. The other accounts stay signed in." }
+                else if own { "Only this account uses the new Google client. The other accounts keep theirs." }
+                else if signed_in { "Replaces the Google client $id. Fax signs you out." }
+                else { "Replaces the Google client $id." }
+        })
+    }
+    if file.jev_key is .Some(_) {
+        out.push(match jev {
+            .None => "Adds the Jev key to the keychain."
+            .Some(.Keychain) => "Replaces the Jev key in the keychain."
+            .Some(.Env) => "Not imported: the Jev key comes from TYPESAFE_API_KEY."
+            _ => "Not imported: the Jev key comes from config.json."
+        })
+    }
+    out
+}
+
+/// `⌘O` imports and `⌘S` exports.
+pub fn keys(s: fax.app.State, mut v: ui.View<fax.app.Msg>) {
+    let cmd = ui.Mods { cmd: true }
+    if takes_drop(s) || s.settings is .Some(_) { v.key(.Char { ch: 'o' }, cmd, .SetupFile(.Open)) }
+    if s.settings is .Some(_) { v.key(.Char { ch: 's' }, cmd, .SetupFile(.Export)) }
+}
+
+pub fn covers(s: fax.app.State) -> bool { s.setup_file.dialog is .Some(_) }
+
+// ---- the drawing ----
+
+/// The row of the settings page.
+pub fn row(p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    let r = fax.settings.Row { icon: "file-key", title: "Setup file", help: "A setup file gives the Google client and the Jev key of this Mac to another Mac." }
+    fax.settings.row(mut v, p, r, { mut v =>
+        fax.control.button(mut v, p, "import", fax.control.Button { label: "Import…" }, .SetupFile(.Open))
+        fax.draw.tip(mut v, "Import…", "⌘O")
+        fax.control.button(mut v, p, "export", fax.control.Button { label: "Export…" }, .SetupFile(.Export))
+        fax.draw.tip(mut v, "Export…", "⌘S")
+    }, { mut _v => () })
+}
+
+/// The button of the setup screen, and the hint of the drop.
+pub fn choose(p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    v.row("choose", ui.Box { w: .Fill, h: .Hug, gap: 9.75, align: .Center }) { mut v =>
+        fax.control.button(mut v, p, "file", fax.control.Button { label: "Choose file…", look: .Primary }, .SetupFile(.Open))
+        fax.draw.tip(mut v, "Choose file…", "⌘O")
+        fax.control.paragraph(mut v, "drop", "Or drop it on this window. A .faxsetup file of your organization works too.", p.text_tertiary, 12.0)
+    }
+}
+
+fn line(mut v: ui.View<fax.app.Msg>, p: fax.theme.Palette, label: str, value: str) {
+    v.row(label, ui.Box { w: .Fill, h: .Hug, gap: 9.75 }) { mut v =>
+        v.row("label", ui.Box { w: .Fixed(112.0), h: .Hug }) { mut v => fax.control.paragraph(mut v, "text", label, p.text_tertiary) }
+        fax.control.paragraph(mut v, "value", value, p.text)
+    }
+}
+
+fn choice(mut v: ui.View<fax.app.Msg>, p: fax.theme.Palette, on: bool, label: str, detail: Option<str>, key: str, msg: Msg) {
+    let there = detail is .Some(_)
+    v.row(label, ui.Box { w: .Fill, h: .Fixed(20.0), gap: 6.5, align: .Center }) { mut v =>
+        v.on_click(.SetupFile(msg.clone()))
+        v.describe_click_label(label)
+        fax.control.check_box(mut v, p, on && there)
+        fax.draw.text(mut v, "label", label, fax.draw.Ink { color: if there { p.text } else { p.text_quaternary } })
+        let ink = fax.draw.Ink { color: p.text_tertiary }
+        v.row("detail", ui.Box { w: .Fill, h: .Hug }) { mut v => fax.draw.text(mut v, "text", fax.draw.fit(mut v, detail ?? "None on this Mac", ink, 300.0), ink) }
+        fax.draw.kbd(mut v, p, key)
+    }
+}
+
+fn export(s: fax.app.State, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>, client: bool, jev: bool) {
+    let all = exportable(s)
+    v.col("body", ui.Box { w: .Fill, h: .Hug, gap: 9.75, pad: ui.Insets.all(16.0) }) { mut v =>
+        let id: Option<str> = if all.client is .Some(c) { .Some(c.id.clone()) } else { .None }
+        let key: Option<str> = if all.jev_key is .Some(k) { .Some(fax.setup_file.mask(k)) } else { .None }
+        choice(mut v, p, client, "Google client", id, "C", .Client)
+        choice(mut v, p, jev, "Jev key", key, "J", .Jev)
+        let style = v.style(ui.Style { bg: .Some(p.selected), radius: fax.theme.RADIUS_8 })
+        v.row("warning", ui.Box { w: .Fill, h: .Hug, gap: 6.5, pad: ui.Insets.all(10.0), style }) { mut v =>
+            fax.draw.icon(mut v, "icon", "triangle-alert", fax.draw.ICON, p.destructive_text)
+            fax.control.paragraph(mut v, "text", "The file contains the client secret and the Jev key as plain text. Anyone with the file can use them. Share it in a password manager, not by mail or chat.", p.text_secondary)
+        }
+    }
+}
+
+fn confirm(s: fax.app.State, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>, file: fax.setup_file.SetupFile) {
+    let own = if file.client is .Some(c) { fax.account_ui.takes_own(s, c.id) } else { false }
+    let lines = effects(file, fax.setup.client(s), own, fax.setup.jev_key(s), s.signed_in())
+    v.col("body", ui.Box { w: .Fill, h: .Hug, gap: 6.5, pad: ui.Insets.all(16.0) }) { mut v =>
+        if file.client is .Some(c) {
+            line(mut v, p, "Client ID", c.id)
+            line(mut v, p, "Client secret", fax.setup_file.mask(c.secret))
+        }
+        if file.jev_key is .Some(k) { line(mut v, p, "Jev key", fax.setup_file.mask(k)) }
+        v.col("space", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { top: 6.5 } }) { mut v =>
+            fax.draw.hline(mut v, p)
+            v.col("effects", ui.Box { w: .Fill, h: .Hug, gap: 3.25, pad: ui.Insets { top: 9.75 } }) { mut v =>
+                fax.control.paragraph(mut v, "title", "On this Mac", p.text_tertiary)
+                for i in 0..lines.len() { fax.control.paragraph(mut v, "effect $i", lines[i], p.text_secondary) }
+            }
+        }
+        if s.storage.warning is .Some(text) {
+            let style = v.style(ui.Style { bg: .Some(p.selected), radius: fax.theme.RADIUS_8 })
+            v.row("drop", ui.Box { w: .Fill, h: .Hug, gap: 6.5, pad: ui.Insets.all(10.0), style }) { mut v =>
+                fax.draw.icon(mut v, "icon", "triangle-alert", fax.draw.ICON, p.destructive_text)
+                fax.control.paragraph(mut v, "text", text, p.text_secondary)
+            }
+        }
+        fax.control.paragraph(mut v, "note", "The import sends no request and does not sign in.", p.text_tertiary, 12.0)
+    }
+}
+
+pub fn draw(s: fax.app.State, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    let .Some(dialog) = s.setup_file.dialog else { return }
+    let (title, action): (str, str) = match dialog {
+        .Export { .. } => ("Export setup file", "Save…")
+        .Confirm(file) => (if file.jev_key is .Some(_) { "Import setup file" } else { "Import Google client" }, "Import")
+        .Error(_) => ("File not imported", "OK")
+    }
+    fax.control.dialog(mut v, p, "setup-file", title, fax.control.Frame { w: 480.0, top: 96.0 }, .SetupFile(.Close), { mut v, p =>
+        v.key(.Enter, ui.Mods {}, .SetupFile(.Confirm))
+        if dialog is .Export { .. } {
+            v.key(.Char { ch: 'c' }, ui.Mods {}, .SetupFile(.Client))
+            v.key(.Char { ch: 'j' }, ui.Mods {}, .SetupFile(.Jev))
+        }
+        v.col("header", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+            v.row("line", ui.Box { w: .Fill, h: .Fixed(43.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+                fax.draw.icon(mut v, "icon", "file-key", fax.draw.ICON, p.text_tertiary)
+                fax.draw.text(mut v, "title", title, fax.draw.Ink { color: p.text, face: ui.FACE_SEMIBOLD })
+            }
+            fax.draw.hline(mut v, p)
+        }
+        match dialog {
+            .Export { client, jev } => export(s, p, mut v, client, jev)
+            .Confirm(file) => confirm(s, p, mut v, file)
+            .Error(text) => { v.col("body", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.all(16.0) }) { mut v => fax.control.paragraph(mut v, "text", text, p.destructive_text) } }
+        }
+        fax.control.footer(mut v, p, { mut v =>
+            if !(dialog is .Error(_)) { fax.control.button(mut v, p, "cancel", fax.control.Button { label: "Cancel", look: .Ghost }, .SetupFile(.Close)) }
+            fax.control.button(mut v, p, "confirm", fax.control.Button { label: action.clone(), look: .Primary }, .SetupFile(.Confirm))
+            fax.draw.tip(mut v, action, "↵")
+        })
+    })
+}

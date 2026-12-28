@@ -1,0 +1,476 @@
+/// The Gmail data types, and the parsers of the answers of the Gmail API.
+namespace fax.gmail
+
+pub const DRAFT: str = "DRAFT"
+pub const INBOX: str = "INBOX"
+pub const UNREAD: str = "UNREAD"
+pub const STARRED: str = "STARRED"
+pub const SPAM: str = "SPAM"
+pub const TRASH: str = "TRASH"
+
+@derive(std.Json, Eq, Show)
+pub struct Message {
+    pub id: str = ""
+    pub from_name: str = ""
+    pub from_email: str = ""
+    pub to: str = ""
+    /// The raw `Cc` header, as `to`.
+    pub cc: str = ""
+    /// The raw `Bcc` header. Only the copy of a message that the user sent has it.
+    pub bcc: str = ""
+    pub subject: str = ""
+    /// Milliseconds since the Unix epoch.
+    pub date: i64 = 0
+    pub snippet: str = ""
+    /// Plain text, for Jev and for mail without an HTML part.
+    pub body: str = ""
+    pub html: Option<str> = .None
+    pub unread: bool = false
+    pub label_ids: Vec<str> = []
+    /// `Message-ID` header, used to thread replies.
+    pub rfc_id: str = ""
+    pub references: str = ""
+    pub reply_to: str = ""
+    /// Each MIME part that is not the text or the HTML body, in the order of the payload,
+    /// with the inline `cid:` parts. Empty after a metadata fetch.
+    pub attachments: Vec<Attachment> = []
+    /// The message has an attachment that `attachments.listed` shows. After a metadata
+    /// fetch, the top-level Content-Type `multipart/mixed` tells it.
+    pub has_attachment: bool = false
+}
+
+pub fn Message.has_label(m: Message, id: str) -> bool { contains(m.label_ids, id) }
+
+/// An unsent message that Gmail keeps as a draft.
+pub fn Message.is_draft(m: Message) -> bool { m.has_label(DRAFT) }
+
+/// One part of a message that is not its text: a file or an inline image.
+@derive(std.Json, Eq, Show)
+pub struct Attachment {
+    pub part_id: str
+    /// The decoded file name. It is not a path: `attachments.safe_name` makes a name for a file.
+    pub name: str
+    pub mime_type: str
+    /// Bytes of the decoded data.
+    pub size: u64
+    /// The Content-ID, without `<` and `>`.
+    pub content_id: Option<str> = .None
+    /// Content-Disposition is `inline`, or the part has a Content-ID and no disposition.
+    pub inline: bool = false
+    pub body: AttachmentBody
+}
+
+@derive(Eq, Show)
+pub enum AttachmentBody {
+    /// The id for `messages.attachments.get`.
+    Id(str)
+    /// Gmail sent the decoded bytes in the message.
+    Data(Vec<u8>)
+}
+
+@derive(std.Json)
+priv struct IdForm { @std.Json(rename: "Id") id: str }
+@derive(std.Json)
+priv struct DataForm { @std.Json(rename: "Data") data: Vec<u8> }
+@derive(std.Json)
+priv struct BodyForm {
+    @std.Json(rename: "Id") id: Option<str> = .None
+    @std.Json(rename: "Data") data: Option<Vec<u8>> = .None
+}
+
+/// The form of the Rust app, `{"Id":"x"}`: both apps use the same files. Blood would write
+/// `{"Id":{"0":"x"}}`.
+impl std.Json for AttachmentBody {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Id(id) => std.Json.to_json(IdForm { id: id.clone() }, mut out, mut at)
+            .Data(data) => std.Json.to_json(DataForm { data: data.clone() }, mut out, mut at)
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> AttachmentBody fails { std.json.Bad } {
+        let start = at
+        let form = std.Json.from_json<BodyForm>(bytes, mut at)?
+        if form.id is .Some(id) { return .Id(id.clone()) }
+        if form.data is .Some(data) { return .Data(data.clone()) }
+        let after = start
+        fail std.json.Bad { at: start, field: .None, expected: "an attachment", found: std.json.lex(bytes, mut after) }
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> AttachmentBody fails { std.json.Bad } {
+        std.Json.from_json<AttachmentBody>(bytes, mut at)?
+    }
+    fn absent() -> AttachmentBody fails { std.json.Bad } { fail std.json.Bad { at: 0, field: .None, expected: "an attachment", found: .Missing } }
+}
+
+/// The local mail store keeps a thread as JSON.
+@derive(std.Json, Eq, Show)
+pub struct Thread {
+    pub id: str
+    pub messages: Vec<Message>
+}
+
+pub fn contains(list: Vec<str>, item: str) -> bool {
+    for x in list {
+        if x == item { return true }
+    }
+    false
+}
+
+/// The index of the newest message that is not a draft, as in Gmail: a reply, Jev and the
+/// list row read it. A thread of drafts only gives its newest draft.
+pub fn Thread.last_index(t: Thread) -> u64 {
+    let i = t.messages.len()
+    while i > 0 {
+        i -= 1
+        if !t.messages[i].is_draft() { return i }
+    }
+    t.messages.len() - 1
+}
+
+pub fn Thread.last(t: Thread) -> view Message { t.messages[t.last_index()] }
+
+/// Each message of the thread is a draft. Smart filters do not use such a thread.
+pub fn Thread.only_drafts(t: Thread) -> bool {
+    for m in t.messages {
+        if !m.is_draft() { return false }
+    }
+    true
+}
+
+/// The index of the newest draft of the thread.
+pub fn Thread.draft(t: Thread) -> Option<u64> {
+    let i = t.messages.len()
+    while i > 0 {
+        i -= 1
+        if t.messages[i].is_draft() { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Thread.unread(t: Thread) -> bool {
+    for m in t.messages {
+        if m.unread { return true }
+    }
+    false
+}
+
+pub fn Thread.has_label(t: Thread, id: str) -> bool {
+    for m in t.messages {
+        if m.has_label(id) { return true }
+    }
+    false
+}
+
+/// Each message is in the trash. A reply to a message in the trash puts the thread back in
+/// the inbox, and the message stays in the trash.
+pub fn Thread.in_trash(t: Thread) -> bool {
+    for m in t.messages {
+        if !m.has_label(TRASH) { return false }
+    }
+    true
+}
+
+/// Gmail shows a thread as starred when one of its messages has the star.
+pub fn Thread.starred(t: Thread) -> bool { t.has_label(STARRED) }
+
+/// The list row shows a paperclip.
+pub fn Thread.has_attachment(t: Thread) -> bool {
+    for m in t.messages {
+        if m.has_attachment { return true }
+    }
+    false
+}
+
+/// One request that changes a thread.
+@derive(std.Json, Eq, Show)
+pub enum Op {
+    /// `threads.modify`: the labels of each message of the thread.
+    Labels { add: Vec<str>, remove: Vec<str> }
+    /// `messages.modify`: the labels of one message of the thread.
+    Message { id: str, add: Vec<str>, remove: Vec<str> }
+    /// `threads.trash`. Gmail deletes the thread after 30 days in the trash.
+    Trash
+    /// `threads.untrash`.
+    Untrash
+}
+
+priv fn edit(mut m: Message, add: Vec<str>, remove: Vec<str>) {
+    m.label_ids.retain { label => !contains(remove, label) }
+    for label in add {
+        if !contains(m.label_ids, label) { m.label_ids.push(label.clone()) }
+    }
+    // The list and the reply read `unread`, not the label.
+    if contains(add, UNREAD) {
+        m.unread = true
+    } else if contains(remove, UNREAD) {
+        m.unread = false
+    }
+}
+
+/// Makes the change of `op` in the local data, as Gmail makes it.
+pub fn Thread.apply(mut t: Thread, op: Op) {
+    let none: Vec<str> = []
+    let trash: Vec<str> = [TRASH]
+    for i in 0..t.messages.len() {
+        match op {
+            .Labels { add, remove } => edit(mut t.messages[i], add, remove)
+            .Message { id, add, remove } => {
+                if id == t.messages[i].id { edit(mut t.messages[i], add, remove) }
+            }
+            .Trash => edit(mut t.messages[i], trash, none)
+            .Untrash => edit(mut t.messages[i], none, trash)
+        }
+    }
+}
+
+// Quota units per call, from the Gmail API quota page. Gmail allows 6,000 per minute for one
+// user. The format of a get changes its cost.
+pub const THREADS_LIST: u32 = 10
+pub const THREAD_METADATA: u32 = 40
+pub const THREAD_FULL: u32 = 120
+pub const MESSAGES_LIST: u32 = 5
+pub const THREAD_MODIFY: u32 = 10
+pub const THREAD_TRASH: u32 = 20
+pub const THREAD_UNTRASH: u32 = 10
+pub const MESSAGE_MODIFY: u32 = 5
+pub const BATCH_MODIFY: u32 = 50
+
+pub struct Request {
+    pub units: u32
+    pub path: str
+    pub body: str
+}
+
+@derive(std.Json)
+priv struct LabelChange {
+    @std.Json(rename: "addLabelIds")
+    add: Vec<str>
+    @std.Json(rename: "removeLabelIds")
+    remove: Vec<str>
+}
+
+priv fn change_body(add: Vec<str>, remove: Vec<str>) -> str {
+    std.json.encode(LabelChange { add: add.clone(), remove: remove.clone() })
+}
+
+/// The quota units, the path and the body of the request.
+pub fn Op.request(op: Op, thread_id: str) -> Request {
+    match op {
+        .Labels { add, remove } => Request { units: THREAD_MODIFY, path: "/threads/$thread_id/modify", body: change_body(add, remove) }
+        .Message { id, add, remove } => Request { units: MESSAGE_MODIFY, path: "/messages/$id/modify", body: change_body(add, remove) }
+        .Trash => Request { units: THREAD_TRASH, path: "/threads/$thread_id/trash", body: "{}" }
+        .Untrash => Request { units: THREAD_UNTRASH, path: "/threads/$thread_id/untrash", body: "{}" }
+    }
+}
+
+/// The quota units of the requests `ops` of one thread.
+pub fn Op.cost(ops: Vec<Op>) -> u32 {
+    let total: u32 = 0
+    for op in ops { total += op.request("").units }
+    total
+}
+
+// ---- the payload of a message ----
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct RawThread {
+    pub id: str
+    pub history_id: str = ""
+    pub messages: Vec<RawMessage> = []
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct RawMessage {
+    pub id: str
+    pub label_ids: Vec<str> = []
+    pub snippet: str = ""
+    pub internal_date: str = ""
+    pub payload: Part
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Part {
+    pub part_id: str = ""
+    pub filename: str = ""
+    pub mime_type: str = ""
+    pub headers: Vec<Header> = []
+    pub body: PartBody = PartBody {}
+    pub parts: Vec<Part> = []
+}
+
+@derive(std.Json)
+pub struct Header {
+    pub name: str
+    pub value: str
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct PartBody {
+    pub data: Option<str> = .None
+    pub attachment_id: Option<str> = .None
+    pub size: u64 = 0
+}
+
+/// Gmail uses URL-safe base64. Padding is not guaranteed.
+pub fn decode_data(data: str) -> Option<Vec<u8>> {
+    let bare = fax.text.trim_end_set(data, "=")
+    try { Option<Vec<u8>>.Some(std.enc.base64_decode_vec(bare, .UrlNoPad)?) } catch { std.Malformed { .. } => .None }
+}
+
+pub fn Part.find(p: Part, mime_type: str) -> Option<Vec<u8>> {
+    if p.mime_type == mime_type {
+        if p.body.data is .Some(data) { return decode_data(data) }
+    }
+    for part in p.parts {
+        if part.find(mime_type) is .Some(found) { return .Some(found.clone()) }
+    }
+    .None
+}
+
+pub fn Part.header(p: Part, name: str) -> str {
+    let wanted = fax.text.lower(name)
+    for h in p.headers {
+        if fax.text.lower(h.name) == wanted { return h.value.clone() }
+    }
+    ""
+}
+
+priv fn part_body(p: Part) -> Option<AttachmentBody> {
+    if p.body.attachment_id is .Some(id) { return .Some(.Id(id.clone())) }
+    let .Some(data) = p.body.data.clone() else { return .None }
+    let .Some(bytes) = decode_data(data) else { return .None }
+    .Some(.Data(bytes))
+}
+
+/// Adds the parts that are not the body text to `out`, depth first.
+priv fn collect(p: Part, mut out: Vec<Attachment>) {
+    let body = part_body(p)
+    let mime_type = fax.text.lower(p.mime_type)
+    // An attached message with a body of its own is one file. Without one, its parts are the
+    // attachments.
+    let message = mime_type == "message/rfc822" && body.is_some()
+    if !p.parts.is_empty() && !message {
+        for part in p.parts { collect(part, mut out) }
+        return
+    }
+    let .Some(found) = body else { return }
+    if mime_type.starts_with("multipart/") { return }
+    let disposition = p.header("Content-Disposition")
+    let named = fax.attachments.part_name(p.filename, disposition, p.header("Content-Type"))
+    let kind = fax.text.lower(disposition.trim())
+    // The text and the HTML of the mail.
+    if (mime_type == "text/plain" || mime_type == "text/html") && named.is_none() && !kind.starts_with("attachment") { return }
+    let id = p.header("Content-ID").trim()
+    if id.len() > 1 && id.starts_with("<") && id.ends_with(">") { id = id[1..id.len() - 1].clone() }
+    let content_id: Option<str> = if id.is_empty() { .None } else { .Some(id) }
+    let size = p.body.size
+    if size == 0 {
+        if found is .Data(bytes) { size = bytes.len() }
+    }
+    let inline = if kind.is_empty() { content_id.is_some() } else { kind.starts_with("inline") }
+    let name = named ?? fax.attachments.fallback_name(mime_type)
+    out.push(Attachment { part_id: p.part_id.clone(), name, mime_type, size, content_id, inline, body: found })
+}
+
+priv fn part_text(p: Part) -> str {
+    if p.find("text/plain") is .Some(plain) { return std.text.from_utf8_lossy(plain).trim() }
+    let .Some(html) = p.find("text/html") else { return "" }
+    fax.html_text.of(std.text.from_utf8_lossy(html))
+}
+
+/// Gmail escapes snippets as HTML.
+priv fn unescape(s: str) -> str {
+    s.replace("&#39;", "'").replace("&quot;", "\"").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+}
+
+/// Splits `Ann Lee <ann@example.com>` into name and address.
+pub fn parse_address(value: str) -> (str, str) {
+    let .Some(at) = fax.text.rfind(value, "<") else { return ("", value.trim()) }
+    let name = fax.text.trim_end_set(fax.text.trim_start_set(value[0..at].trim(), "\""), "\"")
+    let email = fax.text.trim_end_set(value[at + 1..].trim(), ">")
+    (name, email)
+}
+
+pub fn parse_message(raw: RawMessage) -> Message {
+    let p: view Part = raw.payload
+    let (from_name, from_email) = parse_address(p.header("From"))
+    let html: Option<str> = match p.find("text/html") {
+        .Some(bytes) => .Some(std.text.from_utf8_lossy(bytes))
+        .None => .None
+    }
+    let found: Vec<Attachment> = []
+    collect(p, mut found)
+    fax.attachments.drop_calendar_copies(mut found)
+    // A payload of a metadata fetch has no parts and no body, so its Content-Type header
+    // tells if the list row shows a paperclip.
+    let has_attachment = if p.parts.is_empty() && p.body.data.is_none() && p.body.attachment_id.is_none() {
+        fax.text.lower(p.header("Content-Type").trim()).starts_with("multipart/mixed")
+    } else {
+        fax.attachments.any_listed(found, html)
+    }
+    Message {
+        id: raw.id.clone()
+        from_name
+        from_email
+        to: p.header("To")
+        cc: p.header("Cc")
+        bcc: p.header("Bcc")
+        subject: p.header("Subject")
+        date: std.num.parse_i64(raw.internal_date) ?? 0
+        snippet: unescape(raw.snippet)
+        body: part_text(p)
+        html
+        unread: contains(raw.label_ids, UNREAD)
+        rfc_id: p.header("Message-ID")
+        references: p.header("References")
+        reply_to: p.header("Reply-To")
+        attachments: found
+        has_attachment
+        label_ids: raw.label_ids.clone()
+    }
+}
+
+/// A thread from a `format=metadata` response has no body and no HTML.
+pub fn parse_thread(raw: RawThread) -> Option<Thread> {
+    if raw.messages.is_empty() { return .None }
+    let messages: Vec<Message> = []
+    for m in raw.messages { messages.push(parse_message(m)) }
+    .Some(Thread { id: raw.id.clone(), messages })
+}
+
+/// Parses a message as Gmail does after a send, with the parts that it gives in
+/// `format=full`. The tests of the MIME builder use it, and demo mode reads its drafts with it.
+pub fn parse_rfc822(raw: str) -> Message {
+    parse_message(RawMessage { id: "m", internal_date: "0", payload: read_part(raw, "") })
+}
+
+priv fn read_part(raw: str, id: str) -> Part {
+    let (head, body) = fax.text.split_once(raw, "\r\n\r\n") ?? (raw.clone(), "")
+    let headers: Vec<Header> = []
+    for line in head.replace("\r\n ", " ").split("\r\n") {
+        if fax.text.split_once(line, ":") is .Some(pair) {
+            headers.push(Header { name: pair.0.trim(), value: pair.1.trim() })
+        }
+    }
+    let out = Part { part_id: id.clone(), headers }
+    let content_type = out.header("Content-Type")
+    out.mime_type = fax.text.lower(content_type.split(";")[0].trim())
+    if out.mime_type.starts_with("multipart/") {
+        let (_, rest) = fax.text.split_once(content_type, "boundary=\"") ?? ("", "")
+        let (boundary, _) = fax.text.split_once(rest, "\"") ?? ("", "")
+        let chunks = "\r\n$body".split("\r\n--$boundary")
+        for i in 1..chunks.len() {
+            if chunks[i].starts_with("--") { break }
+            let chunk = fax.text.strip_prefix(chunks[i], "\r\n") ?? ""
+            let index = i - 1
+            out.parts.push(read_part(chunk, if id.is_empty() { "$index" } else { "$id.$index" }))
+        }
+    } else {
+        let bytes = std.enc.base64_decode_vec(body.replace("\r\n", ""), .Standard) ?? []
+        out.body = PartBody { data: .Some(std.enc.base64_str(bytes, .Url)), size: bytes.len() }
+    }
+    out
+}

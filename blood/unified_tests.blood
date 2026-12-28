@@ -1,0 +1,225 @@
+namespace fax.unified
+
+const ONE: fax.accounts.Account = fax.accounts.Account { number: 1 }
+const TWO: fax.accounts.Account = fax.accounts.Account { number: 2 }
+const NONE: ui.Mods = ui.Mods {}
+const CMD: ui.Mods = ui.Mods { cmd: true }
+
+test "a short name tells the accounts apart" {
+    assert short_name("ann@example.com", ["ann@studio.example.com"]) == "example.com"
+    assert short_name("ann@example.com", ["bob@Example.com"]) == "ann"
+    assert short_name("ann@example.com", ["bob@example.com", "ann@other.example"]) == "ann@example.com"
+    assert short_name("", ["ann@example.com"]) == ""
+}
+
+fn mail(id: str, date: i64) -> fax.gmail.Fetched {
+    let m = fax.gmail.parse_rfc822("From: Mara <mara@example.com>\nSubject: $id\n\nHi")
+    m.id = "$id-1"
+    m.date = date
+    m.label_ids = ["INBOX"]
+    fax.gmail.Fetched { thread: fax.gmail.Thread { id: id.clone(), messages: [m] }, history_id: "2", full: true }
+}
+
+/// Two accounts in "All inboxes": the first has "t10", and the second has "t20", which is newer than
+/// "t10", and "t21", which is older.
+fn unified() -> fax.app.State needs { fax.app.World, std.sys.Env.TestControl } {
+    let s = fax.account_ui.several(2)
+    fax.account_ui.list(mut s, [mail("t10", 2000)])
+    fax.account_ui.within(mut s, 0, { mut s => fax.account_ui.list(mut s, [mail("t20", 3000), mail("t21", 1000)]) })
+    fax.account_ui.press(mut s, .Char { ch: '0' }, CMD)
+    s
+}
+
+/// The threads of the list, without their accounts.
+fn shown(s: fax.app.State) -> str {
+    let out: Vec<str> = []
+    for r in s.rows { if r is .Thread { id, .. } { out.push(if fax.accounts.of_notification(id) is .Some((_, own)) { own.clone() } else { id.clone() }) } }
+    std.text.join(out, " ")
+}
+
+test "the list has the mail of all accounts by date" {
+    provide { fax.app.Fake } {
+        let s = unified()
+        assert s.view is .Unified && shown(s) == "t20 t10 t21" && count(s) == 3
+        assert s.rows[1] is .Thread { line: .Some(l), .. } && l.account == "user2"
+        // A thread of the other account opens in its state, and the list stays.
+        fax.app.play(mut s, [.Open("2/t20")])
+        assert s.session.account == TWO && s.mail.selected == .Some("t20") && shown(s) == "t20 t10 t21"
+    }
+}
+
+test "the keys go from one account to the next" {
+    provide { fax.app.Fake } {
+        let s = unified()
+        let steps: Vec<(u32, fax.accounts.Account, str)> = [('j', TWO, "t20"), ('j', ONE, "t10"), ('j', TWO, "t21"), ('j', TWO, "t21"), ('k', ONE, "t10")]
+        for (ch, account, id) in steps {
+            fax.account_ui.press(mut s, .Char { ch }, NONE)
+            assert s.session.account == account && s.mail.selected == .Some(id.clone())
+            assert s.accounts.hub.others[0].mail.selected is .None
+        }
+    }
+}
+
+test "an archive goes to the next thread and z undoes it" {
+    provide { fax.app.Fake } {
+        let s = unified()
+        fax.app.play(mut s, [.Open("2/t20")])
+        fax.account_ui.press(mut s, .Char { ch: 'e' }, NONE)
+        // The next thread is of the first account. The notice is of the second one.
+        assert s.session.account == ONE && s.mail.selected == .Some("t10") && shown(s) == "t10 t21"
+        assert s.notice is .None && notice(s) is .Some(n) && n.undo is .Some(_)
+        fax.account_ui.press(mut s, .Char { ch: 'z' }, NONE)
+        assert shown(s) == "t20 t10 t21" && s.session.account == TWO && s.mail.selected == .Some("t20")
+    }
+}
+
+test "an action on a row of another account leaves the account that shows" {
+    provide { fax.app.Fake } {
+        let s = unified()
+        fax.app.play(mut s, [.Act { kind: .Archive, id: .Some("2/t21") }])
+        assert s.session.account == ONE && shown(s) == "t20 t10"
+        assert s.accounts.hub.others[0].work.len() > 0
+        // The notice of the other account ends too.
+        let .Some(n) = notice(s) else { return }
+        fax.app.play(mut s, [.NoticeEnds(n.number)])
+        assert notice(s) is .None
+    }
+}
+
+test "an account or a folder ends the unified list" {
+    provide { fax.app.Fake } {
+        let s = unified()
+        fax.account_ui.press(mut s, .Char { ch: '2' }, CMD)
+        assert s.session.account == TWO && s.view is .Inbox && s.accounts.hub.others[0].view is .Inbox && shown(s) == "t20 t21"
+        fax.account_ui.press(mut s, .Char { ch: '0' }, CMD)
+        assert s.view is .Unified && s.accounts.hub.others[0].view is .Unified
+        // The number of the account that shows gives its own inbox.
+        fax.account_ui.press(mut s, .Char { ch: '2' }, CMD)
+        assert s.session.account == TWO && s.view is .Inbox
+        fax.app.play(mut s, [.Show(.Unified), .Show(.All)])
+        assert s.view is .All && s.accounts.hub.others[0].view is .Inbox
+    }
+}
+
+test "one account has no unified list" {
+    provide { fax.app.Fake } {
+        let s = fax.account_ui.several(1)
+        fax.account_ui.press(mut s, .Char { ch: '0' }, CMD)
+        assert s.view is .Inbox && !has(s)
+    }
+}
+
+test "the last account shows its own inbox" {
+    provide { fax.app.Fake } {
+        let s = unified()
+        fax.app.play(mut s, [.Question(.Ask(.SignOut)), .Question(.Confirm)])
+        assert s.session.account == TWO && s.view is .Inbox && shown(s) == "t20 t21"
+    }
+}
+
+test "new mail of another account shows in the list" {
+    provide { fax.app.Fake } {
+        let s = unified()
+        let o = s.accounts.hub.others[0].session.number
+        fax.app.play(mut s, [.Sync])
+        let run = if s.accounts.hub.others[0].mail.run is .Some(r) { r.id } else { 0 }
+        assert run > 0 && syncs(s)
+        fax.app.play(mut s, [.Accounts(.Elsewhere { session: o, event: .Listed { run, listed: [fax.gmail.ThreadRef { id: "t22", history_id: "2" }], next: .None } })])
+        fax.app.play(mut s, [.Accounts(.Elsewhere { session: o, event: .Piece { run, asked: 1, fetched: [mail("t22", 9000)], error: .None } })])
+        assert shown(s) == "t22 t10"
+    }
+}
+
+test "the menu of a row acts on its account" {
+    provide { fax.app.Fake } {
+        let s = unified()
+        let x = fax.app.Screen.open(s)
+        x.play(mut s, [.Context(.Row { id: "2/t20", x: 364.0, y: 150.0 })])
+        assert s.session.account == TWO && s.mail.selected == .Some("t20") && s.context.open
+        // Up goes to the last item, "Labels…". Its labels are those of the account.
+        s.labels = [fax.gmail.Label { id: "L2", name: "Studio" }]
+        x.press(mut s, "k enter")
+        assert s.labels_of.open && !s.context.open
+        x.press(mut s, "enter")
+        assert thread(s, "t20") is .Some(t) && t.has_label("L2")
+        assert s.work.any({ w => w is .Change { id, .. } && id == "t20" })
+        assert !s.accounts.hub.others[0].work.any({ w => w is .Change { .. } })
+        x.press(mut s, "escape")
+        // Archive is the fourth item.
+        x.play(mut s, [.Context(.Row { id: "1/t10", x: 364.0, y: 150.0 })])
+        x.press(mut s, "j j j j enter")
+        assert shown(s) == "t20 t21" && s.session.account == TWO && s.mail.selected == .Some("t21")
+    }
+}
+
+test "the list of all inboxes has no selection" {
+    provide { fax.app.Fake } {
+        let s = unified()
+        let x = fax.app.Screen.open(s)
+        x.press(mut s, "j x J ⌘a")
+        assert s.select.is_empty() && s.mail.selected == .Some("t20")
+        x.click(mut s, "1/t10", 200.0)
+        assert s.select.is_empty() && s.session.account == ONE && s.mail.selected == .Some("t10")
+    }
+}
+
+test "inbox zero needs all inboxes to be empty" {
+    provide { fax.app.Fake } {
+        let s = unified()
+        fax.account_ui.list(mut s, [])
+        assert !s.shows_inbox_zero() && shown(s) == "t20 t21"
+        fax.account_ui.within(mut s, 0, { mut s => fax.account_ui.list(mut s, []) })
+        s.refresh(.None)
+        assert s.shows_inbox_zero() && s.rows.is_empty()
+        fax.app.play(mut s, [.Show(.All)])
+        assert !s.shows_inbox_zero()
+    }
+}
+
+test "an undo in the list reverses the bulk action of another account" {
+    provide { fax.app.Fake } {
+        let s = unified()
+        let x = fax.app.Screen.open(s)
+        x.press(mut s, "⌘2 ⌘a e")
+        assert s.session.account == TWO && s.mail.listed.is_empty()
+        x.press(mut s, "⌘0")
+        x.play(mut s, [.Open("1/t10")])
+        assert s.session.account == ONE && shown(s) == "t10" && notice(s) is .Some(_)
+        x.press(mut s, "z")
+        assert shown(s) == "t20 t10 t21" && s.session.account == ONE
+    }
+}
+
+test "a search is of the account that shows, and goes back to the list" {
+    provide { fax.app.Fake } {
+        let s = unified()
+        fax.app.play(mut s, [.Open("2/t20"), .Close, .Search(.Open), .Search(.Text("maya")), .Search(.Run)])
+        assert s.view == .Search("maya") && s.session.account == TWO && s.accounts.hub.others[0].view is .Inbox
+        fax.app.play(mut s, [.Escape, .Escape])
+        assert s.view is .Unified && s.accounts.hub.others[0].view is .Unified
+    }
+}
+
+test "a scene shows the mail of its own fixture" {
+    provide { fax.app.Fake } {
+        let s = fax.app.State.demo()
+        fax.app.play(mut s, [.Accounts(.Stage(.Unified)), .Open("2/studio-standup")])
+        assert s.session.account == TWO && s.thread() is .Some(t) && t.id == "studio-standup" && s.mail.listed.len() == 3
+        let off = fax.app.State.demo()
+        fax.app.play(mut off, [.Accounts(.Stage(.Setup(.GmailOff)))])
+        assert off.rows.is_empty()
+    }
+}
+
+test "a reply goes out with the account of its thread" {
+    provide { fax.app.Fake } {
+        let s = unified()
+        fax.app.play(mut s, [.Open("2/t20"), .Reply(.Open), .Editor { kind: .Reply, text: r#"{"t":"changed","empty":false}"# }, .Reply(.Send)])
+        let cmds = ui.Cmds.new<fax.app.Msg>()
+        fax.composer_ui.answer(mut s, .Reply, "Yes", mut cmds)
+        let sent: Vec<str> = []
+        for w in s.work { if w is .Draft(.Send(o)) { if o.letter.answer is .Some(a) { sent.push(a.message.id.clone()) } } }
+        assert s.session.account == TWO && sent == ["t20-1"]
+        for w in s.accounts.hub.others[0].work { assert !(w is .Draft(.Send(_))) }
+    }
+}

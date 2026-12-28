@@ -1,0 +1,680 @@
+/// The threads of a session: the list of the open view, the data of its threads, and the syncs
+/// that load them. It does no input or output. A method puts the work for the background into
+/// `jobs`, and an answer comes back through a `take_…` method. The caller drops the answers of a
+/// session that ended.
+namespace fax.mailbox
+
+/// A sync fetches the threads of a view in pieces of this size, from the top of the list down.
+pub const PIECE: u64 = 12
+/// The store keeps the data of at most this many threads. Above it, the views that the user saw
+/// longest ago go first.
+pub const STORED_THREADS: u64 = 500
+/// The open view keeps the data of at most this many threads. The threads farthest from the place
+/// of the user lose their data, and load again when they come near.
+pub const LOADED_THREADS: u64 = 300
+/// The rows this near the top row in view, above and below it, load their data.
+pub const NEAR: u64 = 30
+/// The next page loads when the end of the list is this many rows below the top row in view.
+const NEAR_END: u64 = 30
+
+/// A thread and what the app has of it.
+pub struct Stored {
+    pub thread: fax.gmail.Thread
+    /// The history id that Gmail listed with the data. A new one means the thread changed. It is
+    /// empty after a label change, so that the next sync loads the thread again.
+    pub history_id: str
+    /// The bodies are loaded. A sync loads the headers only, which costs a third of the quota.
+    pub bodies: bool
+}
+
+@derive(Eq, Show)
+pub struct Wanted {
+    pub id: str
+    /// With the bodies.
+    pub full: bool = false
+}
+
+/// The sync of the open view. A newer sync, or a sign-out, ends it.
+pub struct Run {
+    pub id: u64
+    pub source: fax.gmail.Source
+    /// The token of the page that this run lists, or `.None` for a sync from the top.
+    pub page: Option<str> = .None
+    /// The threads that the list asks for.
+    pub size: u64
+    /// The run lists nothing. It fetches the rows near the place of the user that have no data.
+    pub fill: bool = false
+    /// The threads to fetch, top of the list first. `.None` until the list arrives.
+    pub wanted: Option<Vec<Wanted>> = .None
+    pub listed: u64 = 0
+    pub fetched: u64 = 0
+    /// Rate limits in a row. Each one makes the next wait longer.
+    limits: u32 = 0
+    /// The ticket of the piece that loads. See `fax.local_mail`.
+    pub ticket: u64 = 0
+    /// The history id at which the sync starts. `.None` for a full sync.
+    pub start: Option<str> = .None
+    /// The history id at which the list of this sync is correct. Empty when it is not known.
+    pub known: str = ""
+    /// The changes of a history sync, until their threads are there.
+    pub plan: Option<fax.history_sync.Plan> = .None
+}
+
+/// Work for the background.
+@derive(Eq, Show)
+pub enum Job {
+    /// Answer with `take_list`.
+    List { run: u64, source: fax.gmail.Source, size: u64, page: Option<str> },
+    /// The changes since the history id `start`. Answer with `take_changes`.
+    Changes { run: u64, start: str },
+    /// Answer with `take_piece`, or with `take_wait` when the quota has no room.
+    Threads { run: u64, wanted: Vec<Wanted> },
+    /// The bodies of a thread. Answer with `take_thread`.
+    Body { id: str, epoch: u64 },
+    /// Call `resume` after `wait`.
+    Resume { run: u64, wait: std.time.Duration },
+}
+
+/// What a sync did, for the parts of the app that go on after it.
+@derive(Eq, Show)
+pub enum Note {
+    /// `first` is false for an older page.
+    Synced { first: bool },
+    Failed(fax.net.Error),
+}
+
+pub struct Mailbox {
+    /// The source that `listed` came from.
+    pub loaded: fax.gmail.Source = .Label("INBOX")
+    /// The list of the open view, in the order of Gmail.
+    pub listed: Vec<fax.gmail.ThreadRef> = []
+    /// The listed threads that have data.
+    pub data: std.Map<str, Stored> = []
+    /// Threads of the session that are not in `data`, so that a view change fetches only the
+    /// threads that are new or changed.
+    pub store: std.Map<str, Stored> = []
+    /// The last list of each view that the user saw, except the open one. The view seen last is at
+    /// the end.
+    pub lists: Vec<(fax.gmail.Source, Vec<fax.gmail.ThreadRef>)> = []
+    /// The token of the page after `listed`. `.None` at the end of the list, and until the first
+    /// list of the view arrives.
+    pub next_page: Option<str> = .None
+    /// The view loads older pages. The inbox views of Jev show the first page only.
+    pub pages: bool = true
+    /// Counts each time that a new list replaces the list. A fetch that began in an earlier epoch
+    /// can hold older data, so its result is dropped.
+    pub epoch: u64 = 0
+    /// Threads whose bodies a fetch is loading, with the ticket of the fetch. Each thread has one
+    /// fetch at a time.
+    pub loading: std.Map<str, u64> = []
+    /// The open thread.
+    pub selected: Option<str> = .None
+    /// The threads that keep their data, because the user selected them for a bulk action.
+    pub kept: std.Set<str> = []
+    pub run: Option<Run> = .None
+    next_run: u64 = 0
+    /// The place of the user: the index into `listed` of the top row in view.
+    pub seen: u64 = 0
+    pub status: str = ""
+    pub jobs: Vec<Job> = []
+    pub notes: Vec<Note> = []
+    /// The history id of the mailbox at which `listed` is correct. `.None` when it is not known.
+    pub base: Option<str> = .None
+    /// The newest history id of the mailbox that the app knows.
+    pub known: str = ""
+    /// The threads that got a message in the inbox since the last sync, for the notifications.
+    pub new_inbox: Vec<fax.gmail.Thread> = []
+    /// The session did not open the view before, so its stored list can show.
+    pub fresh: bool = false
+    pub tickets: fax.local_mail.Tickets = fax.local_mail.Tickets {}
+    /// Threads that Gmail no longer has. The local mail store must forget them.
+    pub gone: Vec<str> = []
+}
+
+/// True when the view of `source` shows the thread, as far as the app can tell from its labels.
+pub fn in_view(t: fax.gmail.Thread, source: fax.gmail.Source) -> bool {
+    let junk = t.has_label(fax.gmail.SPAM) || t.in_trash()
+    match source {
+        .Label(id) => t.has_label(id) && (id == fax.gmail.SPAM || id == fax.gmail.TRASH || !junk),
+        .All => !junk,
+        .Search(query) => {
+            let places = fax.gmail.query_places(query)
+            let shows = if fax.gmail.contains(places, "anywhere") {
+                true
+            } else if fax.gmail.contains(places, "spam") || fax.gmail.contains(places, "trash") {
+                (fax.gmail.contains(places, "spam") && t.has_label(fax.gmail.SPAM))
+                    || (fax.gmail.contains(places, "trash") && t.has_label(fax.gmail.TRASH))
+            } else {
+                !junk
+            }
+            // With OR or a group, `in:inbox` can be one choice of several.
+            let simple = !query.contains(" OR ") && !query.contains("(") && !query.contains("{")
+            shows && !(simple && fax.gmail.contains(places, "inbox") && !t.has_label(fax.gmail.INBOX))
+        }
+    }
+}
+
+/// Whole seconds for the status line, at least 1.
+fn seconds(wait: std.time.Duration) -> i64 { std.num.max((wait.ns + 999_999_999) / 1_000_000_000, 1) }
+
+pub fn stored(f: fax.gmail.Fetched) -> Stored { Stored { thread: f.thread.clone(), history_id: f.history_id.clone(), bodies: f.full } }
+
+fn ids_of(list: Vec<fax.gmail.ThreadRef>) -> std.Set<str> {
+    let ids: std.Set<str> = []
+    for r in list { ids.insert(r.id.clone()) }
+    ids
+}
+
+// ---- what the list shows ----
+
+/// The threads with data, in the order of the list.
+pub fn Mailbox.ids(b: Mailbox) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in b.listed { if b.data.contains(r.id) { out.push(r.id.clone()) } }
+    out
+}
+
+/// The thread has the headers only.
+pub fn Mailbox.partial(b: Mailbox, id: str) -> bool { if b.data.get_view(id) is .Some(s) { !s.bodies } else { false } }
+
+/// The rows near the place of the user, as a range of `listed`.
+fn Mailbox.near(b: Mailbox) -> (u64, u64) {
+    let end = std.num.min(b.seen + NEAR, b.listed.len())
+    let start = if b.seen > NEAR { b.seen - NEAR } else { 0 }
+    (std.num.min(start, end), end)
+}
+
+/// The rows near the place of the user that have no data: from the place down first, then up.
+fn Mailbox.near_missing(b: Mailbox) -> Vec<Wanted> {
+    let (start, end) = b.near()
+    let at = std.num.max(start, std.num.min(b.seen, end))
+    let out: Vec<Wanted> = []
+    for i in at..end { if !b.data.contains(b.listed[i].id) { out.push(Wanted { id: b.listed[i].id.clone() }) } }
+    for n in 0..(at - start) {
+        let i = at - 1 - n
+        if !b.data.contains(b.listed[i].id) { out.push(Wanted { id: b.listed[i].id.clone() }) }
+    }
+    out
+}
+
+// ---- syncs ----
+
+/// Sync the open view. A sync that runs ends, and this one starts at once. It lists as many
+/// threads as the view has, at least a page and at most `MAX_RESULTS`, so that the user keeps the
+/// place and the list has no gap. See `merge_top` for a longer list.
+pub fn Mailbox.sync(mut b: Mailbox) {
+    let size = std.num.min(std.num.max(b.listed.len(), fax.gmail.PAGE_SIZE), fax.gmail.MAX_RESULTS)
+    b.start_run(.None, size)
+    b.status = "Syncing…"
+    let (base, known) = (fax.history_sync.start(b), b.known.clone())
+    let .Some(run) = b.run.take() else { return }
+    b.run = .Some(Run { start: base, known, ..run })
+    b.request_list()
+}
+
+fn Mailbox.start_run(mut b: Mailbox, page: Option<str>, size: u64) {
+    b.next_run += 1
+    // A sync that did not begin its request does not begin it now.
+    b.jobs.retain({ j => j is .Body { .. } })
+    b.run = .Some(Run { id: b.next_run, source: b.loaded.clone(), page: page.clone(), size, ticket: b.tickets.tick })
+}
+
+fn Mailbox.request_list(mut b: Mailbox) {
+    let .Some(run) = b.run else { return }
+    if run.start is .Some(start) { b.jobs.push(.Changes { run: run.id, start: start.clone() }); return }
+    b.jobs.push(.List { run: run.id, source: run.source.clone(), size: run.size, page: run.page.clone() })
+}
+
+/// The row `at` of the list is the top row in view now.
+pub fn Mailbox.scrolled(mut b: Mailbox, at: u64) {
+    b.seen = at
+    b.load_near()
+}
+
+/// Load what the place of the user needs: the data of the rows near it, else the next page when
+/// the end of the list is near. While a run runs, the run does it when it ends.
+pub fn Mailbox.load_near(mut b: Mailbox) {
+    if b.run is .Some(_) { return }
+    let missing = b.near_missing()
+    if missing.is_empty() { b.load_more(); return }
+    b.start_run(.None, 0)
+    let listed = b.listed.len()
+    let .Some(run) = b.run.take() else { return }
+    b.run = .Some(Run { fill: true, listed, wanted: .Some(missing), ..run })
+    b.fetch_next()
+}
+
+fn Mailbox.load_more(mut b: Mailbox) {
+    if b.run is .Some(_) || !b.pages || b.seen + NEAR_END < b.listed.len() { return }
+    let .Some(page) = b.next_page.clone() else { return }
+    b.start_run(.Some(page), fax.gmail.PAGE_SIZE)
+    b.status = "Loading older threads…"
+    b.request_list()
+}
+
+/// The sync `run` runs.
+pub fn Mailbox.current(b: Mailbox, run: u64) -> bool { if b.run is .Some(r) { r.id == run } else { false } }
+
+/// Take the list of the view and the token of the page after it. The threads that the app has show
+/// at once. The sync then fetches the new and the changed ones, from the top down.
+pub fn Mailbox.take_list(mut b: Mailbox, run: u64, listed: Vec<fax.gmail.ThreadRef>, next: Option<str>) {
+    if !b.current(run) { return }
+    let .Some(active) = b.run else { return }
+    let page = active.page is .Some(_)
+    let size = active.size
+    let before = b.listed.len()
+    if page {
+        b.next_page = next.clone()
+        b.append(listed)
+    } else {
+        let merged = b.merge_top(listed, size, next)
+        b.set_listed(merged)
+    }
+    let wanted = b.changes(if page { std.num.min(before, b.listed.len()) } else { b.listed.len() })
+    let count = b.listed.len()
+    let .Some(r) = b.run.take() else { return }
+    b.run = .Some(Run { listed: count, wanted: .Some(wanted), ..r })
+    b.fetch_next()
+}
+
+/// Take the changes since the start of a history sync. The threads that got or lost messages load.
+/// `.None` when Gmail has no history from there on.
+pub fn Mailbox.take_changes(mut b: Mailbox, run: u64, changes: Option<fax.gmail.Changes>) -> Vec<fax.gmail.Fetched> {
+    if !b.current(run) { return [] }
+    let .Some(c) = changes else { b.full_instead(.None); return [] }
+    b.known = c.history_id.clone()
+    match fax.history_sync.take_changes(mut b, c) {
+        .List(known) => { b.full_instead(known); [] }
+        .Fetch(plan) => {
+            let relabeled = plan.relabeled()
+            let wanted = plan.fetch.map({ id => Wanted { id: id.clone(), full: b.selected == .Some(id.clone()) } })
+            let count = b.listed.len()
+            let .Some(r) = b.run.take() else { return [] }
+            b.run = .Some(Run { listed: count, wanted: .Some(wanted), plan: .Some(plan), ..r })
+            b.settle()
+            b.fetch_next()
+            relabeled
+        }
+    }
+}
+
+/// The sync asks for the list as a full sync does. `known` is a newer history id at which the
+/// result is correct.
+fn Mailbox.full_instead(mut b: Mailbox, known: Option<str>) {
+    let .Some(r) = b.run.take() else { return }
+    let id = if known is .Some(newer) { newer.clone() } else { r.known.clone() }
+    b.run = .Some(Run { start: .None, plan: .None, wanted: .None, known: id, ..r })
+    b.request_list()
+}
+
+/// The threads of a history sync arrived. Put the list in order, or ask for the list when the
+/// order is not certain. True when the sync goes on with the list.
+fn Mailbox.settle_history(mut b: Mailbox) -> bool {
+    let .Some(r) = b.run.take() else { return false }
+    let .Some(plan) = r.plan.clone() else { b.run = .Some(r); return false }
+    b.run = .Some(Run { plan: .None, known: plan.history_id.clone(), ..r })
+    let settled = fax.history_sync.settle_view(b, plan)
+    b.new_inbox = settled.new_inbox
+    match settled.listed {
+        .Some(listed) => { b.set_listed(listed); false }
+        .None => { b.full_instead(.None); true }
+    }
+}
+
+/// The threads that a sync fetches. A thread that Gmail lists with the same history id keeps its
+/// data. The open thread loads again with its bodies when it has none. The run fetches the first
+/// page, the rows near the place of the user, the rows that have data and the new page, which
+/// starts at `new`. The other rows load when they come near.
+fn Mailbox.changes(b: Mailbox, new: u64) -> Vec<Wanted> {
+    let have: std.Map<str, str> = []
+    b.data.for_each { id, s => if s.bodies || b.selected != .Some(id.clone()) { have.insert(id.clone(), s.history_id.clone()) } }
+    let (start, end) = b.near()
+    let fetch: std.Set<str> = []
+    for i in 0..b.listed.len() {
+        let id = b.listed[i].id
+        if i < fax.gmail.PAGE_SIZE || (i >= start && i < end) || i >= new || b.data.contains(id) { fetch.insert(id.clone()) }
+    }
+    let out: Vec<Wanted> = []
+    for r in fax.gmail.changed(b.listed, have) {
+        if fetch.contains(r.id) { out.push(Wanted { id: r.id.clone(), full: b.selected == .Some(r.id.clone()) }) }
+    }
+    out
+}
+
+/// A sync lists at most `MAX_RESULTS` threads from the top. When the view has more, the threads
+/// after them keep the places of the last list, and the token of the page after the last list
+/// stays. So the list has no gap and no thread twice.
+fn Mailbox.merge_top(mut b: Mailbox, top: Vec<fax.gmail.ThreadRef>, size: u64, next: Option<str>) -> Vec<fax.gmail.ThreadRef> {
+    if next is .None || b.listed.len() <= size { b.next_page = next.clone(); return top.clone() }
+    let old: std.Map<str, u64> = []
+    for i in 0..b.listed.len() { old.insert(b.listed[i].id.clone(), i) }
+    // A thread moves up only, when it gets a message. So the last thread of the new list that the
+    // old list has marks where the old list goes on. A thread above that place that the new list
+    // does not have left the view.
+    let start: Option<u64> = .None
+    for r in top { if old.get_cloned(r.id) is .Some(at) { start = .Some(at + 1) } }
+    // The new list has no thread of the old list, so threads can lie between them. The list goes
+    // on from the new list and its token.
+    let .Some(from) = start else { b.next_page = next.clone(); return top.clone() }
+    let ids = ids_of(top)
+    let merged = top.clone()
+    for i in from..b.listed.len() { if !ids.contains(b.listed[i].id) { merged.push(b.listed[i].clone()) } }
+    merged
+}
+
+/// Put the threads of a next page after the list. A thread that the list has keeps its place. The
+/// store gives the data that it has.
+fn Mailbox.append(mut b: Mailbox, page: Vec<fax.gmail.ThreadRef>) {
+    let have = ids_of(b.listed)
+    for r in page {
+        if have.contains(r.id) { continue }
+        if b.store.remove(r.id) is .Some(s) { b.data.insert(r.id.clone(), s) }
+        b.listed.push(r.clone())
+    }
+    b.settle()
+}
+
+/// The next threads that the sync fetches.
+pub fn Mailbox.piece(b: Mailbox) -> Vec<Wanted> {
+    let .Some(run) = b.run else { return [] }
+    let .Some(wanted) = run.wanted else { return [] }
+    wanted.slice(0, std.num.min(PIECE, wanted.len()))
+}
+
+/// Fetch the next piece, or end the sync when nothing is left.
+fn Mailbox.fetch_next(mut b: Mailbox) {
+    // A fill follows the place of the user.
+    let missing = b.near_missing()
+    let .Some(run) = b.run.take() else { return }
+    let id = run.id
+    b.run = .Some(if run.fill { Run { wanted: .Some(missing), ..run } } else { run })
+    let piece = b.piece()
+    if piece.is_empty() { if !b.settle_history() { b.finish() }; return }
+    let .Some(active) = b.run.take() else { return }
+    b.run = .Some(Run { ticket: b.tickets.tick, ..active })
+    b.jobs.push(.Threads { run: id, wanted: piece })
+}
+
+/// The next piece would take the quota of the last minute above the limit.
+pub fn Mailbox.take_wait(mut b: Mailbox, run: u64, wait: std.time.Duration) {
+    if !b.current(run) { return }
+    b.status = "Waiting for the Gmail quota. Next try in ${seconds(wait)} s"
+    b.jobs.push(.Resume { run, wait })
+}
+
+/// Continue the sync `run` after a wait, if it still runs.
+pub fn Mailbox.resume(mut b: Mailbox, run: u64) {
+    if !b.current(run) { return }
+    let .Some(active) = b.run else { return }
+    if active.wanted is .Some(_) { b.fetch_next() } else { b.request_list() }
+}
+
+/// Take a piece of `asked` threads, and the error that ended it, if any. A piece of an older sync
+/// can only fill gaps of the store, so that it never replaces newer data.
+pub fn Mailbox.take_piece(mut b: Mailbox, run: u64, asked: u64, fetched: Vec<fax.gmail.Fetched>, error: Option<fax.net.Error>, jitter: f64) {
+    if !b.current(run) {
+        for f in fetched {
+            if !b.store.contains(f.thread.id) && !b.data.contains(f.thread.id) { b.store.insert(f.thread.id.clone(), stored(f)) }
+        }
+        return
+    }
+    let arrived: std.Set<str> = []
+    for f in fetched { arrived.insert(f.thread.id.clone()) }
+    let gone: Vec<str> = []
+    if b.run.take() is .Some(active) {
+        let wanted: Vec<Wanted> = active.wanted.clone() ?? []
+        let left: Vec<Wanted> = []
+        for i in 0..wanted.len() {
+            let w = wanted[i]
+            if arrived.contains(w.id) && (error is .Some(_) || i < asked) { continue }
+            // Gmail gives no data for a thread that is gone since the list.
+            if error is .None && i < asked { gone.push(w.id.clone()) } else { left.push(w.clone()) }
+        }
+        let limits = if error is .None { 0 } else { active.limits }
+        let count = active.fetched + fetched.len()
+        let plan = active.plan.clone().map({ move p => p.without(gone) })
+        b.run = .Some(Run { wanted: .Some(left), limits, fetched: count, plan, ..active })
+    }
+    b.drop_gone(gone)
+    // A body fetch that runs can hold older data than the piece.
+    let late = false
+    for f in fetched { if b.loading.contains(f.thread.id) { late = true } }
+    if late { b.epoch += 1 }
+    b.place(fetched)
+    b.settle()
+    if error is .Some(e) { b.failed(run, e, jitter) } else { b.fetch_next() }
+}
+
+/// A request of the sync failed. After a rate limit, the list keeps what it has, the status says
+/// how long the wait is, and the sync goes on after it. `jitter` is in `0..1`.
+pub fn Mailbox.failed(mut b: Mailbox, run: u64, error: fax.net.Error, jitter: f64) {
+    if !b.current(run) { return }
+    if error is .Limited(after) {
+        let limits: u32 = 0
+        if b.run.take() is .Some(active) {
+            limits = active.limits
+            b.run = .Some(Run { limits: limits + 1, ..active })
+        }
+        let wait = fax.net.backoff(std.num.min(limits, 5), after, jitter)
+        b.status = "Gmail limits the requests. Next try in ${seconds(wait)} s"
+        b.jobs.push(.Resume { run, wait })
+        return
+    }
+    b.run = .None
+    b.status = error.text()
+    b.notes.push(.Failed(error.clone()))
+}
+
+fn Mailbox.finish(mut b: Mailbox) {
+    let .Some(run) = b.run.take() else { return }
+    // A full sync and a history sync of the first page make the list correct at the history id that
+    // the sync knew.
+    if !run.fill && run.page is .None { b.base = if run.known.is_empty() { .None } else { .Some(run.known.clone()) } }
+    if !run.fill { b.notes.push(.Synced { first: run.page is .None }) }
+    b.load_near()
+}
+
+// ---- the data ----
+
+/// Take a new list of the open view. A listed thread keeps the data that the view or the store
+/// has, until its own data arrives. A thread that leaves the list goes into the store.
+pub fn Mailbox.set_listed(mut b: Mailbox, listed: Vec<fax.gmail.ThreadRef>) {
+    let ids = ids_of(listed)
+    for (id, s) in move std.mem.take(mut b.data).into_entries() {
+        if ids.contains(id) { b.data.insert(id, s) } else { b.store.insert(id, s) }
+    }
+    for r in listed {
+        if b.data.contains(r.id) { continue }
+        if b.store.remove(r.id) is .Some(s) { b.data.insert(r.id.clone(), s) }
+    }
+    b.listed = listed.clone()
+    b.epoch += 1
+    b.settle()
+}
+
+/// Put fetched threads into the open view when it lists them, else into the store.
+pub fn Mailbox.place(mut b: Mailbox, fetched: Vec<fax.gmail.Fetched>) {
+    let ids = ids_of(b.listed)
+    for f in fetched {
+        if ids.contains(f.thread.id) { b.data.insert(f.thread.id.clone(), stored(f)) } else { b.store.insert(f.thread.id.clone(), stored(f)) }
+    }
+}
+
+/// After each change of the data: keep its limit, close a thread that left, and load the bodies of
+/// the open thread, because a sync can replace it with one that has none.
+pub fn Mailbox.settle(mut b: Mailbox) {
+    b.trim()
+    let .Some(id) = b.selected.clone() else { return }
+    if !b.data.contains(id) { b.selected = .None; return }
+    if b.partial(id) { let _ = b.load_thread(id) }
+}
+
+/// Above `LOADED_THREADS`, the threads farthest from the place of the user lose their data. The
+/// first page, the open thread and the selected threads keep it.
+fn Mailbox.trim(mut b: Mailbox) {
+    if b.data.len() <= LOADED_THREADS { return }
+    let order: Vec<(u64, u64)> = []
+    for i in 0..b.listed.len() {
+        let id = b.listed[i].id
+        if !b.data.contains(id) { continue }
+        let near = i < fax.gmail.PAGE_SIZE || b.selected == .Some(id.clone()) || b.kept.contains(id)
+        let distance = if near { 0 } else if i > b.seen { i - b.seen } else { b.seen - i }
+        order.push((distance, i))
+    }
+    order.sort()
+    for n in LOADED_THREADS..order.len() { let _ = b.data.remove(b.listed[order[n].1].id) }
+}
+
+/// Take a thread out of the open view, into the store. Another view can list it.
+pub fn Mailbox.take_out(mut b: Mailbox, id: str) {
+    b.listed.retain { r => r.id != id }
+    if b.data.remove(id) is .Some(s) { b.store.insert(id.clone(), s) }
+}
+
+/// Gmail no longer has these threads.
+fn Mailbox.drop_gone(mut b: Mailbox, ids: Vec<str>) {
+    if ids.is_empty() { return }
+    b.listed.retain { r => !fax.gmail.contains(ids, r.id) }
+    // A fetch that began before cannot put one back on the disk.
+    b.tickets.throw(ids)
+    b.gone.append_cloned(ids)
+    for id in ids { let _ = b.data.remove(id); let _ = b.store.remove(id) }
+}
+
+/// Gmail changed the labels of a thread. Show the change at once. A message can have arrived
+/// before it, so the next sync loads the thread again.
+pub fn Mailbox.changed(mut b: Mailbox, id: str, op: fax.gmail.Op) {
+    let shown = b.data.modify(id) { mut s => s.thread.apply(op); s.history_id = "" }
+    if shown { return }
+    let _ = b.store.modify(id) { mut s => s.thread.apply(op); s.history_id = "" }
+}
+
+// ---- views ----
+
+/// Leave the open view: its list and its threads go into the store. The list keeps what one sync
+/// can list again.
+fn Mailbox.stash(mut b: Mailbox) {
+    let listed = std.mem.take(mut b.listed)
+    listed.truncate(fax.gmail.MAX_RESULTS)
+    let loaded = b.loaded.clone()
+    b.lists.retain { l => l.0 != loaded }
+    b.lists.push((loaded.clone(), listed))
+    for (id, s) in move std.mem.take(mut b.data).into_entries() { b.store.insert(id, s) }
+    // Above the limit, forget the views seen longest ago, and their threads.
+    while b.store.len() > STORED_THREADS {
+        let kept: std.Set<str> = []
+        for l in b.lists { for r in l.1 { kept.insert(r.id.clone()) } }
+        b.store.retain { id, _s => kept.contains(id) }
+        if b.store.len() <= STORED_THREADS || b.lists.is_empty() { break }
+        let _ = b.lists.try_remove(0)
+    }
+}
+
+/// Open the view of `source`: its last list shows at once, and a sync corrects it. A thread that
+/// an action took out of the view since then does not show.
+pub fn Mailbox.open(mut b: Mailbox, source: fax.gmail.Source) {
+    if b.loaded == source { return }
+    b.tickets.run += 1
+    b.base = .None
+    b.stash()
+    b.seen = 0
+    b.selected = .None
+    b.next_page = .None
+    b.loaded = source.clone()
+    let at: Option<u64> = .None
+    for i in 0..b.lists.len() { if b.lists[i].0 == source { at = .Some(i) } }
+    if at is .Some(i) {
+        if b.lists.try_remove(i) is .Some((_, listed)) {
+            for r in listed {
+                let shows = if b.store.get_view(r.id) is .Some(s) { in_view(s.thread, source) } else { false }
+                if !shows { continue }
+                if b.store.remove(r.id) is .Some(s) { b.data.insert(r.id.clone(), s) }
+                b.listed.push(r.clone())
+            }
+        }
+    }
+    b.fresh = at is .None
+    b.epoch += 1
+    b.settle()
+    b.sync()
+}
+
+/// Forget the session. The numbers of its syncs and epochs are not used again.
+pub fn Mailbox.sign_out(mut b: Mailbox) {
+    let tickets = b.tickets.clone()
+    tickets.clear()
+    b = Mailbox { next_run: b.next_run, epoch: b.epoch + 1, tickets }
+}
+
+// ---- one thread ----
+
+/// Fetch the bodies of a thread. The header shows meanwhile. A thread has one fetch at a time, so
+/// an older answer cannot arrive after a newer one. The result says if this call began a fetch.
+pub fn Mailbox.load_thread(mut b: Mailbox, id: str) -> bool {
+    if b.loading.contains(id) { return false }
+    b.loading.insert(id.clone(), b.tickets.tick)
+    b.jobs.push(.Body { id: id.clone(), epoch: b.epoch })
+    true
+}
+
+/// The thread has its bodies now. A fetch that did not begin its request does not begin it.
+pub fn Mailbox.has_bodies(mut b: Mailbox, id: str) {
+    let _ = b.data.modify(id) { mut s => s.bodies = true }
+    let count = b.jobs.len()
+    b.jobs.retain({ j => if j is .Body { id: own, .. } { own != id } else { true } })
+    if b.jobs.len() < count { let _ = b.loading.remove(id) }
+}
+
+/// Take the answer of a `Job.Body`. `.None` means that Gmail no longer has the thread. The result
+/// says if the bodies are new, so that the open mail must draw again.
+pub fn Mailbox.take_thread(mut b: Mailbox, id: str, epoch: u64, answer: Option<fax.gmail.Fetched>) -> bool {
+    let _ = b.loading.remove(id)
+    let .Some(f) = answer else { b.drop_gone([id.clone()]); b.settle(); return false }
+    // A sync that finished since the fetch began can have newer messages and labels.
+    if epoch != b.epoch && !b.not_older(f) {
+        if b.selected == .Some(id.clone()) && b.partial(id) { b.load_thread(id) }
+        return false
+    }
+    // The thread can leave the list while Gmail answers.
+    let .Some(old) = b.data.get_view(id) else { return false }
+    let unread = old.thread.unread()
+    let s = stored(f)
+    // Opening marked the thread as read, and Gmail may not know it yet.
+    if !unread { for i in 0..s.thread.messages.len() { s.thread.messages[i].unread = false } }
+    b.data.insert(id.clone(), s)
+    true
+}
+
+/// The answer of a bodies load is not older than the list and the data of the view. Then a sync
+/// that ran meanwhile does not make it load again.
+pub fn Mailbox.not_older(b: Mailbox, f: fax.gmail.Fetched) -> bool {
+    let .Some(new) = history(f.history_id) else { return false }
+    let listed = false
+    for r in b.listed { if r.id == f.thread.id && history(r.history_id) is .Some(old) { listed = new >= old } }
+    let data = true
+    if b.data.get_view(f.thread.id) is .Some(s) { if history(s.history_id) is .Some(old) { data = new >= old } }
+    listed && data
+}
+
+/// Gmail history ids are decimal numbers. A newer change has a larger id.
+pub fn history(id: str) -> Option<u64> { let n: Option<u64> = try std.num.parse_u64(id); n }
+
+/// The bodies of a thread did not load.
+pub fn Mailbox.not_loaded(mut b: Mailbox, id: str, error: fax.net.Error) {
+    let _ = b.loading.remove(id)
+    b.status = "Not loaded: ${error.text()}"
+}
+
+/// The unread threads of the inbox, also while another view is open.
+pub fn Mailbox.inbox_unread(b: Mailbox) -> u64 {
+    let inbox: fax.gmail.Source = .Label(fax.gmail.INBOX)
+    if b.loaded == inbox { return unread(b.listed, b.data) }
+    for l in b.lists { if l.0 == inbox { return unread(l.1, b.store) } }
+    0
+}
+
+fn unread(list: Vec<fax.gmail.ThreadRef>, data: std.Map<str, Stored>) -> u64 {
+    let n: u64 = 0
+    for r in list { if data.get_view(r.id) is .Some(x) { if x.thread.unread() && x.thread.has_label(fax.gmail.INBOX) { n += 1 } } }
+    n
+}

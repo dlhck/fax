@@ -1,0 +1,189 @@
+/// The settings page (`⌘,`). It takes the place of the list and the thread, and the sidebar stays.
+/// Each setting is a row that a function of its feature draws. To add one, write that function with
+/// `row`, and add a line to a `section` in `draw`.
+namespace fax.settings
+
+pub struct Page {
+    pub jev: str = ""
+    /// The page shows its end. Only scenes use it.
+    pub end: bool = false
+    /// The page is scrolled so far. Only scenes use it.
+    pub offset: f32 = 0.0
+}
+
+pub enum Msg {
+    /// Open or close the page.
+    Toggle,
+    Theme(fax.theme.Scheme),
+    /// Turn the setting with this name of `config.json` on or off.
+    Flag { name: str, on: bool },
+    /// The text in the field of the Jev key.
+    Jev(str),
+    SaveJev,
+    End,
+    Offset(f32),
+}
+
+pub fn update(mut s: fax.app.State, m: Msg, mut cmds: ui.Cmds<fax.app.Msg>) needs { fax.app.World } {
+    match m {
+        .Toggle => {
+            if !s.signed_in() && s.session.config is .None { return }
+            s.settings = if s.settings is .Some(_) { .None } else { .Some(Page {}) }
+            if s.settings is .Some(_) { fax.notify_ui.ask_blocked(mut s) }
+        }
+        .Theme(scheme) => {
+            if !save(mut s, "theme", .Str { value: scheme.id() }) { return }
+            s.config.theme = scheme.id()
+            s.page += 1
+            fax.editor_view.restyle(mut s)
+        }
+        .Flag { name, on } => {
+            if !save(mut s, name, .Bool { value: on }) { return }
+            match name {
+                "show_images" => { s.config.show_images = on; s.images.shown = .None; s.page += 1 }
+                "check_for_updates" => s.config.check_for_updates = on
+                "notify_new_mail" => s.config.notify_new_mail = on
+                "dock_badge" => s.config.dock_badge = on
+                "sound_new_mail" => { s.config.sound_new_mail = on; fax.notify_ui.sound_set(mut s, .NewMail, on) }
+                "sound_sent" => { s.config.sound_sent = on; fax.notify_ui.sound_set(mut s, .Sent, on) }
+                "notify_action_only" => s.config.notify_action_only = on
+                _ => ()
+            }
+        }
+        .Jev(text) => if s.settings is .Some(_) { s.settings = .Some(Page { jev: text.clone() }) }
+        .End => if s.settings is .Some(_) { s.settings = .Some(Page { end: true }) }
+        .Offset(y) => if s.settings is .Some(_) { s.settings = .Some(Page { offset: y }) }
+        .SaveJev => fax.setup.save_jev(mut s)
+    }
+    let _ = cmds
+}
+
+/// Save one setting. Demo mode writes no file.
+pub fn save(mut s: fax.app.State, name: str, value: std.json.Value) -> bool needs { fax.app.World } {
+    if s.is_demo() { return true }
+    let saved = try fax.config.save(fax.config.path(), name, value)
+    if saved is .Err(e) { s.mail.status = "Setting not saved: ${e.text()}"; return false }
+    true
+}
+
+// ---- the rows ----
+
+/// The icon, the title and the help text of a row. `more` tells that something is below them.
+pub struct Row { pub icon: str, pub title: str, pub help: str = "", pub more: bool = false }
+
+/// The width of a help text.
+const HELP: f32 = 549.25
+
+/// One setting: `control` is at the right of the title, `below` shows under the help text.
+pub fn row(mut v: ui.View<fax.app.Msg>, p: fax.theme.Palette, r: Row, control: (mut ui.View<fax.app.Msg>) -> (), below: (mut ui.View<fax.app.Msg>) -> ()) {
+    v.col(r.title, ui.Box { w: .Fill, h: .Hug, gap: 6.5, pad: ui.Insets.xy(13.0, 9.75) }) { mut v =>
+        v.row("line", ui.Box { w: .Fill, h: .Hug, min_h: 22.75, gap: 9.75, align: .Center }) { mut v =>
+            fax.draw.icon(mut v, "icon", r.icon, fax.draw.ICON, p.text_tertiary)
+            v.row("title", ui.Box { w: .Fill, h: .Hug }) { mut v => fax.draw.text(mut v, "text", r.title, fax.draw.Ink { color: p.text, face: ui.FACE_MEDIUM }) }
+            v.row("control", ui.Box { w: .Hug, h: .Hug, gap: 6.5, align: .Center }) { mut v => control(mut v) }
+        }
+        let left = ui.Insets { left: 22.75 }
+        if !r.help.is_empty() { v.row("help", ui.Box { w: .Fill, h: .Hug, pad: left }) { mut v => fax.control.paragraph(mut v, "text", r.help, p.text_tertiary, 12.0, ui.FACE_REGULAR, HELP) } }
+        if r.more { v.col("more", ui.Box { w: .Fill, h: .Hug, gap: 6.5, pad: left }) { mut v => below(mut v) } }
+    }
+}
+
+/// A setting that is on or off: a click on the row changes it.
+pub fn flag(mut v: ui.View<fax.app.Msg>, p: fax.theme.Palette, r: Row, name: str, on: bool) {
+    v.col("flag $name", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+        v.on_click(.Settings(.Flag { name: name.clone(), on: !on }))
+        v.describe_click_label(r.title)
+        row(mut v, p, r, { mut v => fax.control.check_box(mut v, p, on) }, { mut _v => () })
+    }
+}
+
+/// A section with a title. Put `fax.draw.hline` between two rows.
+fn section(mut v: ui.View<fax.app.Msg>, p: fax.theme.Palette, title: str, rows: (mut ui.View<fax.app.Msg>) -> ()) {
+    fax.draw.title(mut v, p, title) { mut _v => () }
+    let style = v.style(ui.Style { border: .Some(p.border), border_w: 1.0, radius: fax.theme.RADIUS_8, clip_children: true })
+    v.col("$title rows", ui.Box { w: .Fill, h: .Hug, style }) { mut v => rows(mut v) }
+}
+
+/// A line between two rows. `key` is not used twice in a section.
+fn line(mut v: ui.View<fax.app.Msg>, p: fax.theme.Palette, key: str) {
+    let style = v.style(ui.Style { bg: .Some(p.border) })
+    v.col(key, ui.Box { w: .Fill, h: .Fixed(1.0), style }) { mut _v => () }
+}
+
+pub fn draw(s: fax.app.State, page: Page, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    v.col("settings", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.row("header", ui.Box { w: .Fill, h: .Fixed(fax.app.HEADER - 1.0), gap: 3.25, align: .Center, pad: ui.Insets { left: 5.0, right: 6.5 } }) { mut v =>
+            fax.draw.icon_button(mut v, p, "arrow-left", "Back", "Esc", p.text_tertiary, .Settings(.Toggle))
+            fax.draw.text(mut v, "title", "Settings", fax.draw.Ink { color: p.text, face: ui.FACE_SEMIBOLD })
+        }
+        fax.draw.hline(mut v, p)
+        let all = s.w - 2.0 * fax.app.INSET - 2.0 - (if s.signed_in() { fax.app.SIDEBAR - fax.app.INSET } else { 0.0 })
+        let side = std.num.max((all - 640.0) / 2.0, 0.0) + 19.5
+        let pad = ui.Insets { left: side, right: side, bottom: 26.0 }
+        if page.offset > 0.0 {
+            let clip = v.style(ui.Style { clip_children: true })
+            v.col("offset", ui.Box { w: .Fill, h: .Fill, justify: .End, style: clip }) { mut v =>
+                v.col("page", ui.Box { w: .Fill, h: .Fixed(s.panel_h() - fax.app.HEADER + page.offset) }) { mut v => sections(s, page, p, mut v, pad) }
+            }
+        } else if page.end {
+            let clip = v.style(ui.Style { clip_children: true })
+            v.col("end", ui.Box { w: .Fill, h: .Fill, justify: .End, style: clip }) { mut v => sections(s, page, p, mut v, pad) }
+        } else {
+            v.scroll("scroll", ui.Box { w: .Fill, h: .Fill }) { mut v => sections(s, page, p, mut v, pad) }
+        }
+    }
+}
+
+fn sections(s: fax.app.State, page: Page, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>, pad: ui.Insets) {
+    v.col("column", ui.Box { w: .Fill, h: .Hug, pad }) { mut v =>
+        section(mut v, p, "General", { mut v =>
+            theme(s, p, mut v)
+            line(mut v, p, "l1")
+            flag(mut v, p, Row { icon: "image", title: "Show images in mails" }, "show_images", s.config.show_images)
+            line(mut v, p, "l2")
+            fax.draft_ui.settings(s, p, mut v)
+            line(mut v, p, "l6")
+            fax.notify_ui.notifications(s, p, mut v)
+            line(mut v, p, "l3")
+            fax.notify_ui.sounds(s, p, mut v)
+            line(mut v, p, "l4")
+            fax.notify_ui.instant(s, p, mut v)
+            line(mut v, p, "l5")
+            fax.invite_ui.setting(s, p, mut v)
+        })
+        let room = s.w - pad.left - pad.right - 2.0 * fax.app.INSET - 2.0 - (if s.signed_in() { fax.app.SIDEBAR - fax.app.INSET } else { 0.0 }) - 2.0 - 26.0 - 22.75
+        section(mut v, p, "Signatures", { mut v => fax.signature_ui.rows(s, p, room, mut v) })
+        section(mut v, p, "Account", { mut v => fax.setup.client_row(s, p, mut v) })
+        section(mut v, p, "Jev", { mut v => fax.setup.jev_row(s, page, p, mut v) })
+        section(mut v, p, "Data", { mut v =>
+            fax.storage.settings(s, p, mut v)
+            line(mut v, p, "l6")
+            fax.setup_file_ui.row(p, mut v)
+        })
+        section(mut v, p, "Updates", { mut v =>
+            fax.update_ui.version_row(s, p, mut v)
+            line(mut v, p, "l1")
+            fax.update_ui.channel_row(s, p, mut v)
+            line(mut v, p, "l2")
+            fax.update_ui.auto_row(s, p, mut v)
+        })
+    }
+}
+
+fn theme(s: fax.app.State, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    let r = Row { icon: "palette", title: "Theme", help: "Each theme has light and dark colors. Fax follows the appearance of macOS." }
+    row(mut v, p, r, { mut v =>
+        fax.control.segments(mut v, p, "themes", { mut v =>
+            for scheme in fax.theme.SCHEMES {
+                let own = fax.theme.palette(scheme, s.dark)
+                fax.control.segment(mut v, p, scheme.label(), scheme == p.scheme(), .Settings(.Theme(scheme)), { mut v =>
+                    let ring = v.style(ui.Style { bg: .Some(own.panel), border: .Some(p.control_border), border_w: 1.0, radius: 7.0 })
+                    let center = v.style(ui.Style { bg: .Some(own.brand), radius: 3.0 })
+                    v.row("dot", ui.Box { style: ring, ..fax.draw.slot(14.0, 14.0) }) { mut v =>
+                        v.col("center", ui.Box { w: .Fixed(6.0), h: .Fixed(6.0), style: center }) { mut _v => () }
+                    }
+                })
+            }
+        })
+    }, { mut _v => () })
+}

@@ -1,0 +1,67 @@
+/* The page of the editor. `editor.rs` sets the custom properties from the
+   colors in `theme.rs`. The spacing of the blocks is the spacing
+   of the HTML part that `markdown.rs` and the serializer write. */
+html, body { margin: 0; background: var(--bg); -webkit-font-smoothing: antialiased; }
+::-webkit-scrollbar { width: 10px; background: transparent; }
+::-webkit-scrollbar-thumb { border: 2px solid transparent; border-radius: 5px;
+  background: var(--scrollbar) padding-box; }
+::selection { background: var(--selection); }
+#doc { min-height: 100vh; box-sizing: border-box; padding: var(--padding); outline: none;
+  color: var(--text); font: var(--size)/var(--line) -apple-system, sans-serif;
+  overflow-wrap: anywhere; caret-color: var(--text); }
+#doc p, #doc ul, #doc ol, #doc blockquote, #doc pre { margin: 0 0 12px; }
+#doc h1, #doc h2, #doc h3 { margin: 16px 0 8px; font-weight: 600; }
+#doc h1 { font-size: 22px; line-height: 30px; }
+#doc h2 { font-size: 18px; line-height: 26px; }
+#doc h3 { font-size: 16px; line-height: 24px; }
+#doc > :first-child { margin-top: 0; }
+#doc ul, #doc ol { padding-left: 24px; }
+#doc blockquote { padding-left: 12px; border-left: 3px solid var(--border);
+  color: var(--secondary); }
+#doc code, #doc pre { font-family: 'Geist Mono', Menlo, monospace; font-size: 90%;
+  font-feature-settings: "liga" 0, "calt" 0; background: var(--code); border-radius: 4px; }
+#doc code { padding: 1px 4px; box-shadow: inset 0 0 0 1px var(--code-border); }
+#doc pre { padding: 8px 12px; white-space: pre-wrap; }
+#doc pre code { padding: 0; background: none; box-shadow: none; }
+#doc hr { border: none; border-top: 1px solid var(--border); margin: 16px 0; }
+#doc a { color: var(--link); }
+#doc.empty > p:first-child::before { content: var(--placeholder); position: absolute;
+  color: var(--faint); pointer-events: none; }
+/* The gap of the `<br>` that the sent mail has before the signature. A
+   signature expects the font of a mail client. */
+[data-fax-signature] { margin-top: 24px; width: fit-content; max-width: 100%;
+  box-sizing: border-box; font: 13px/1.4 -apple-system, Helvetica, sans-serif; }
+/* Most signatures expect a white page. On a dark page, a layer over the
+   signature applies `DARK_FILTER` of `theme.rs` to what is below it: the
+   light background goes away, dark text becomes light, and colors keep
+   their hue. The filter makes `--signature-bg` the editor background. An
+   image is above the layer and shows its own colors. Only the display
+   changes: the document and the sent HTML stay the same. */
+.dark [data-fax-signature] { position: relative; isolation: isolate;
+  background: var(--signature-bg); color: var(--signature-text);
+  caret-color: var(--signature-text); }
+.dark [data-fax-signature]::after { content: ""; position: absolute; inset: 0;
+  pointer-events: none; -webkit-backdrop-filter: invert(var(--invert)) hue-rotate(180deg);
+  backdrop-filter: invert(var(--invert)) hue-rotate(180deg); }
+.dark #doc [data-fax-signature] a { color: var(--signature-link); }
+.dark [data-fax-signature] img { position: relative; z-index: 1; }
+/* The quote of a reply or a forward. Closed, it shows only the "…"
+   control, as in Gmail. */
+[data-fax-quote] { margin-top: 16px; }
+[data-fax-quote-bar] { display: flex; gap: 8px; align-items: center; user-select: none; }
+[data-fax-quote-toggle] { padding: 0 6px; border-radius: 4px; background: var(--code);
+  color: var(--tertiary); font-size: 11px; line-height: 16px; letter-spacing: 1px;
+  cursor: pointer; }
+[data-fax-quote-toggle]:hover { background: var(--accent); color: var(--secondary); }
+[data-fax-quote-remove] { color: var(--tertiary); font-size: 12px; cursor: pointer; }
+[data-fax-quote-remove]:hover { color: var(--secondary); }
+[data-fax-quote]:not([data-open]) [data-fax-quote-remove],
+[data-fax-quote]:not([data-open]) [data-fax-quote-head],
+[data-fax-quote]:not([data-open]) [data-fax-quote-content] { display: none; }
+[data-fax-quote-head] { margin: 12px 0 8px; color: var(--tertiary); font-size: 14px;
+  line-height: 20px; white-space: pre-line; user-select: text; }
+[data-fax-quote][data-reply] [data-fax-quote-content] { padding-left: 12px;
+  border-left: 3px solid var(--border); color: var(--secondary); }
+/* A remote image of a quote does not load in the editor. */
+[data-fax-quote-content] img[data-fax-src] { display: inline-block; min-width: 16px;
+  height: 16px; border-radius: 3px; background: var(--code); }

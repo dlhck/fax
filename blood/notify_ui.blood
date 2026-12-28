@@ -1,0 +1,319 @@
+/// New mail: a notification for each inbox thread with a new unread message, the sounds, and the
+/// count of unread inbox threads on the Dock icon. `notify_mac.m` makes the calls to macOS. This
+/// file decides what to show.
+namespace fax.notify_ui
+
+const SENT: str = "SENT"
+/// The id of the notification that counts the threads above `SHOWN`.
+const MORE: str = "more"
+/// A sync shows at most this many notifications for threads, then one with the count of the others.
+const SHOWN: u64 = 3
+
+@derive(Copy, Eq, Show)
+pub enum Sound {
+    /// A sync found new mail.
+    NewMail,
+    /// Gmail accepted a message, after the hold of Undo Send.
+    Sent,
+}
+
+/// The name of a system sound in `/System/Library/Sounds`.
+pub fn Sound.name(x: Sound) -> str { match x { .NewMail => "Tink", .Sent => "Pop" } }
+
+/// One notification: the id has the account and the thread.
+@derive(Eq, Show)
+pub struct Note { pub id: str, pub title: str, pub address: str = "", pub body: str, pub sound: bool }
+
+/// What the window loop must ask of macOS.
+@derive(Eq, Show)
+pub enum Ask { Post(Note), Play(Sound), Blocked, OpenSettings }
+
+/// What belongs to the window and not to one account.
+pub struct Desk {
+    /// The window is the active window.
+    pub active: bool = false
+    /// macOS blocks the notifications of Fax. The settings page asks macOS.
+    pub blocked: bool = false
+    pub asks: Vec<Ask> = []
+    /// The state that changes now does not show.
+    pub behind: bool = false
+}
+
+/// What the app knows of the inbox.
+struct Known {
+    /// The ids of the messages of the inbox threads that the app had data for.
+    messages: std.Set<str> = []
+    /// The listed inbox threads that had no data, with their history ids.
+    listed: std.Map<str, str> = []
+}
+
+pub struct Part {
+    pub poll: fax.poll.Poll = fax.poll.Poll {}
+    pub instant: fax.poll.Instant = fax.poll.Instant {}
+    /// `.None` until the first inbox sync of the session ends, so that the mail of the start shows
+    /// no notification.
+    known: Option<Known> = .None
+    /// The new mail that waits for the answer of Jev: the thread and its newest message.
+    waiting: std.Map<str, str> = []
+}
+
+pub enum Msg {
+    Open, Close,
+    /// A minute passed for this session.
+    Tick(u64),
+    /// The wait after a change in the inbox of this session ended.
+    Due(u64),
+    Active(bool),
+    Blocked(bool),
+    /// A click on the notification with this id.
+    Clicked(str),
+    /// Open the page "Notifications" of the System Settings.
+    OpenSettings,
+    /// Only scenes use it.
+    Shows(fax.imap_idle.State),
+}
+
+pub fn update(mut s: fax.app.State, m: Msg, mut cmds: ui.Cmds<fax.app.Msg>) needs { fax.app.World } {
+    match m {
+        .Open => ()
+        .Close => { let _ = close(mut s) }
+        .Tick(session) => if fax.account_ui.of_session(mut s, session, { mut s => fax.poll.tick(mut s) }) { cmds.after(fax.poll.TICK, .Notify(.Tick(session))) }
+        .Due(session) => { let _ = fax.account_ui.of_session(mut s, session, { mut s => fax.poll.due(mut s) }) }
+        .Active(active) => {
+            s.accounts.hub.desk.active = active
+            if !active { return }
+            fax.poll.activated(mut s)
+            for i in 0..s.accounts.hub.others.len() { fax.account_ui.within(mut s, i, { mut s => fax.poll.activated(mut s) }) }
+        }
+        .Blocked(blocked) => s.accounts.hub.desk.blocked = blocked
+        .Clicked(id) => clicked(mut s, id)
+        .OpenSettings => s.accounts.hub.desk.asks.push(.OpenSettings)
+        .Shows(state) => s.notify.instant.state = .Some(state)
+    }
+}
+
+/// Escape. This feature has nothing to close.
+pub fn close(mut s: fax.app.State) -> bool { let _ = s.w; false }
+
+/// The keys while no dialog is open and a list shows.
+pub fn keys(s: fax.app.State, mut v: ui.View<fax.app.Msg>) { let _ = (s.w, v.node_count()) }
+
+// ---- new mail ----
+
+/// The newest message of the thread is new mail: it is not in `known`, is unread, is in the inbox
+/// and is not from the user. The `open` thread and a thread in Spam or Trash have no new mail.
+fn fresh(t: fax.gmail.Thread, known: std.Set<str>, open: Option<str>) -> bool {
+    if open == .Some(t.id.clone()) || t.has_label(fax.gmail.SPAM) || t.in_trash() { return false }
+    let last = t.last()
+    !known.contains(last.id) && last.unread && last.has_label(fax.gmail.INBOX) && !last.has_label(SENT)
+}
+
+/// One note for each of the first `SHOWN` threads: the sender and the subject. One more note counts
+/// the others.
+fn notes(threads: Vec<fax.gmail.Thread>) -> Vec<Note> {
+    let out: Vec<Note> = []
+    for i in 0..std.num.min(threads.len(), SHOWN) {
+        let last = threads[i].last()
+        out.push(Note {
+            id: threads[i].id.clone()
+            title: if last.from_name.is_empty() { last.from_email.clone() } else { last.from_name.clone() }
+            body: if last.subject.is_empty() { "(no subject)" } else { last.subject.clone() }
+            sound: true
+        })
+    }
+    if threads.len() > SHOWN {
+        let more = threads.len() - SHOWN
+        out.push(Note { id: MORE.clone(), title: "Fax", body: "$more more ${if more == 1 { "thread" } else { "threads" }} with new mail", sound: true })
+    }
+    out
+}
+
+/// The thread that the user sees now: new mail in it needs no notification.
+fn read_thread(s: fax.app.State) -> Option<str> { if s.accounts.hub.desk.behind { .None } else { s.mail.selected.clone() } }
+
+fn jev_is_off(s: fax.app.State) -> bool { fax.setup.jev_key(s) is .None }
+
+/// Alert for the new mail in `threads`. With "Only for Action required" and Jev on, only the mail
+/// that Jev puts in "Action required" alerts. Mail that Jev did not sort yet waits for its answer.
+/// Jev sorts the inbox only, so new mail that the sync of another view finds alerts at once.
+fn new_mail(mut s: fax.app.State, threads: Vec<fax.gmail.Thread>, known: std.Set<str>) {
+    let open = read_thread(s)
+    let wanted: Vec<fax.gmail.Thread> = []
+    for t in threads {
+        if !fresh(t, known, open) { continue }
+        if s.config.notify_action_only && !jev_is_off(s) {
+            let last = t.last().id.clone()
+            if s.session.cache.get(t.id, last) is .Some(triage) { if !triage.needs_action() { continue } }
+            else if s.mail.loaded == .Label("INBOX") { s.notify.waiting.insert(t.id.clone(), last); continue }
+        }
+        wanted.push(t.clone())
+    }
+    alert(mut s, wanted)
+}
+
+/// Play the sound for new mail and show the notifications. There is no notification while the
+/// setting is off, or while the window is active and shows the inbox. The sound plays also then.
+fn alert(mut s: fax.app.State, threads: Vec<fax.gmail.Thread>) {
+    if threads.is_empty() { return }
+    play(mut s, .NewMail)
+    let seen = s.accounts.hub.desk.active && !s.accounts.hub.desk.behind && s.mail.loaded == .Label("INBOX")
+    if !s.config.notify_new_mail || seen || s.is_demo() { return }
+    for n in move notes(threads) {
+        n.id = s.session.account.notification(n.id)
+        // With more than one account, the notification names the account.
+        if fax.account_ui.has_others(s) { n.address = s.me.clone() }
+        // One sound for each alert.
+        n.sound = !s.config.sound_new_mail
+        s.accounts.hub.desk.asks.push(.Post(n))
+    }
+}
+
+/// Play the sound when its setting is on.
+pub fn play(mut s: fax.app.State, x: Sound) {
+    let on = match x { .NewMail => s.config.sound_new_mail, .Sent => s.config.sound_sent }
+    if on { s.accounts.hub.desk.asks.push(.Play(x)) }
+}
+
+fn learn(mut known: Known, t: fax.gmail.Thread) { for m in t.messages { known.messages.insert(m.id.clone()) } }
+
+/// A sync of the inbox ended. `top`: it listed from the top, so a message that the app did not know
+/// is new. A next page only adds known mail.
+pub fn inbox_synced(mut s: fax.app.State, top: bool) {
+    if s.mail.loaded != .Label("INBOX") { return }
+    let threads: Vec<fax.gmail.Thread> = []
+    let bare: std.Map<str, str> = []
+    let first = s.notify.known is .None
+    let known = s.notify.known.take() ?? Known {}
+    for r in s.mail.listed {
+        let .Some(x) = s.mail.data.get_view(r.id) else { bare.insert(r.id.clone(), r.history_id.clone()); continue }
+        // A thread that the list had without data, and that did not change since then, has no new
+        // message.
+        if known.listed.get_cloned(r.id) == .Some(r.history_id.clone()) { learn(mut known, x.thread) }
+        threads.push(x.thread.clone())
+    }
+    if top && !first { new_mail(mut s, threads, known.messages) }
+    for t in threads { learn(mut known, t) }
+    known.listed = bare
+    s.notify.known = .Some(known)
+}
+
+/// New inbox mail that the history sync of another view found. After it, the messages of `threads`
+/// are known. Before the first inbox sync of the session, nothing shows.
+pub fn elsewhere(mut s: fax.app.State, threads: Vec<fax.gmail.Thread>) {
+    if s.mail.loaded == .Label("INBOX") || threads.is_empty() { return }
+    let .Some(known) = s.notify.known.take() else { return }
+    new_mail(mut s, threads, known.messages)
+    for t in threads { learn(mut known, t) }
+    s.notify.known = .Some(known)
+}
+
+/// Jev answered for the newest message `last` of a thread: its triage, or `.None` after an error.
+/// New mail that waits for this answer alerts when Jev puts it in "Action required", or when Jev
+/// failed. It must still be new mail.
+pub fn jev_answered(mut s: fax.app.State, id: str, last: str, triage: Option<fax.jev.Triage>) {
+    if s.notify.waiting.get_cloned(id) != .Some(last.clone()) { return }
+    s.notify.waiting.remove(id)
+    if triage is .Some(t) { if !t.needs_action() { return } }
+    let .Some(x) = s.mail.data.get_cloned(id) else { return }
+    let none: std.Set<str> = []
+    if x.thread.last().id == last && fresh(x.thread, none, read_thread(s)) { alert(mut s, [x.thread]) }
+}
+
+/// The count of unread inbox threads of all accounts, for the Dock icon.
+pub fn badge(s: fax.app.State) -> u64 {
+    if !s.config.dock_badge { return 0 }
+    let list = s.accounts.hub.directory.entries
+    if list.is_empty() { return if s.session.on { s.mail.inbox_unread() } else { 0 } }
+    let n: u64 = 0
+    for e in list { n += e.live.unread }
+    n
+}
+
+/// A click on a notification: show its account and the inbox, and the thread when the inbox has it.
+fn clicked(mut s: fax.app.State, identifier: str) needs { fax.app.World } {
+    let .Some((account, id)) = fax.accounts.of_notification(identifier) else { return }
+    fax.account_ui.end_demo(mut s)
+    if account != s.session.account { fax.account_ui.show(mut s, account) }
+    if account != s.session.account { return }
+    s.settings = .None
+    if !(s.view is .Inbox) { s.show(.Inbox) }
+    if id != MORE && s.mail.data.contains(id) && s.row_of(id) is .Some(_) { s.open(id) }
+}
+
+// ---- the settings ----
+
+/// The page with the settings opens.
+pub fn ask_blocked(mut s: fax.app.State) { if !s.is_demo() { s.accounts.hub.desk.asks.push(.Blocked) } }
+
+/// A sound came on: it plays once, so that the user hears it.
+pub fn sound_set(mut s: fax.app.State, x: Sound, on: bool) { if on { s.accounts.hub.desk.asks.push(.Play(x)) } }
+
+/// A checkbox with a label for the setting `name`.
+fn check(mut v: ui.View<fax.app.Msg>, p: fax.theme.Palette, name: str, label: str, on: bool) {
+    v.row(name, ui.Box { w: .Hug, h: .Fixed(20.0), gap: 6.0, align: .Center }) { mut v =>
+        v.on_click(.Settings(.Flag { name: name.clone(), on: !on }))
+        v.describe_click_label(label)
+        fax.control.check_box(mut v, p, on)
+        fax.draw.text(mut v, "label", label, fax.draw.Ink { color: p.text_secondary })
+    }
+}
+
+/// The rows "Notifications", "Sounds" and "Instant new mail".
+pub fn notifications(s: fax.app.State, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    let c = s.config
+    let blocked = s.accounts.hub.desk.blocked && c.notify_new_mail
+    let r = fax.settings.Row { icon: if blocked { "bell-off" } else { "bell" }, title: "Notifications", help: if blocked { "Off in macOS. Fax cannot turn them on." } else { "" }, more: true }
+    fax.settings.row(mut v, p, r, { mut v =>
+        v.row("checks", ui.Box { w: .Hug, h: .Hug, gap: 9.75 }) { mut v =>
+            check(mut v, p, "notify_new_mail", "New mail", c.notify_new_mail)
+            check(mut v, p, "dock_badge", "Dock badge", c.dock_badge)
+        }
+    }, { mut v =>
+        if blocked { fax.control.button(mut v, p, "open settings", fax.control.Button { label: "Open System Settings" }, .Notify(.OpenSettings)) }
+        v.col("only", ui.Box { w: .Fill, h: .Hug, gap: 3.25 }) { mut v =>
+            check(mut v, p, "notify_action_only", "Only for Action required", c.notify_action_only)
+            if c.notify_action_only && jev_is_off(s) {
+                v.row("jev off", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 20.0 } }) { mut v =>
+                    fax.control.paragraph(mut v, "text", "Jev is off, so all new mail notifies", p.text_tertiary, 12.0)
+                }
+            }
+        }
+    })
+}
+
+pub fn sounds(s: fax.app.State, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    let c = s.config
+    let r = fax.settings.Row { icon: "volume-2", title: "Sounds", help: "Short macOS sounds. Sent plays when the message goes out, after Undo send." }
+    fax.settings.row(mut v, p, r, { mut v =>
+        v.row("checks", ui.Box { w: .Hug, h: .Hug, gap: 9.75 }) { mut v =>
+            check(mut v, p, "sound_new_mail", "New mail", c.sound_new_mail)
+            check(mut v, p, "sound_sent", "Sent", c.sound_sent)
+        }
+    }, { mut _v => () })
+}
+
+pub fn instant(s: fax.app.State, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    let help = match s.notify.instant.state {
+        .Some(.On) => "On. Gmail tells Fax about new inbox mail at once. Fax also checks each 10 minutes."
+        .Some(.Connecting) => "Fax connects to Gmail. Until then, it checks for new mail each minute."
+        .Some(.SignInAgain) => "Off. Sign in again to turn it on. Until then, Fax checks for new mail each minute."
+        .Some(.Refused) => "Off. Gmail refused the connection. An administrator can turn IMAP off. Fax checks for new mail each minute."
+        .None => "Off. Fax checks for new mail each minute."
+    }
+    let icon = if s.notify.instant.state == .Some(.On) { "zap" } else { "zap-off" }
+    fax.settings.row(mut v, p, fax.settings.Row { icon, title: "Instant new mail", help }, { mut _v => () }, { mut _v => () })
+}
+
+// ---- the demo mail ----
+
+/// The way back to the setup screen, in the sidebar of the demo mail.
+pub fn demo_mail(s: fax.app.State, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    if !fax.account_ui.is_demo_mail(s) { return }
+    v.row("demo mail", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 6.5, right: 6.5, top: 6.5 } }) { mut v =>
+        let style = v.style(ui.Style { border: .Some(p.border), border_w: 1.0, radius: fax.theme.RADIUS_8 })
+        v.col("box", ui.Box { w: .Fill, h: .Hug, gap: 6.5, pad: ui.Insets.all(10.75), style }) { mut v =>
+            fax.control.paragraph(mut v, "text", "This is demo mail. Fax sends and saves nothing.", p.text_secondary, 12.0)
+            fax.control.button(mut v, p, "end", fax.control.Button { label: "Connect Gmail", look: .Primary, w: .Some(fax.app.SIDEBAR - 34.5) }, .Accounts(.EndDemo))
+        }
+    }
+}

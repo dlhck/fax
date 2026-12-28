@@ -1,0 +1,163 @@
+namespace fax.config
+
+const FILE: str = "/data/config.json"
+const OWN: str = "/data/accounts/2/client.json"
+const SECOND: fax.accounts.Account = fax.accounts.Account { number: 2 }
+const OLD: str = "{ \"google_client_id\": \"file-id\", \"google_client_secret\": \"file-secret\", \"typesafe_api_key\": \"file-key\", \"check_for_updates\": false, \"undo_send_seconds\": 20 }"
+
+bundle Fake = { std.sys.MemFs, std.sys.Env.Test, fax.os.Keychain.Memory }
+
+fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+/// The id and the secret, or the problem.
+fn client() -> (str, str) needs { std.sys.Fs, std.sys.Env, fax.os.Keychain } {
+    match try load(FILE, OWN, SECOND) {
+        .Ok(c) => (c.google_client_id.clone(), c.google_client_secret.clone()),
+        .Err(p) => ("", p.text.clone()),
+    }
+}
+
+test "without a client the app needs setup" {
+    provide { Fake } { assert client() == ("", NO_CLIENT) }
+}
+
+test "the environment comes before the account and the account before the app" {
+    provide { Fake } {
+        put(FILE, OLD)?
+        assert client() == ("file-id", "file-secret")
+        assert !(load(FILE, OWN, SECOND)?).own
+
+        save_own_client(OWN, SECOND, "own-id", "own-secret")?
+        let config = load(FILE, OWN, SECOND)?
+        assert config.google_client_id == "own-id" && config.google_client_secret == "own-secret"
+        assert config.own && config.client_from == .Keychain
+        // The Jev key is of the app.
+        assert config.typesafe_api_key == .Some("file-key")
+
+        std.sys.Env.Test.set("FAX_GOOGLE_CLIENT_ID", "env-id")
+        std.sys.Env.Test.set("FAX_GOOGLE_CLIENT_SECRET", "env-secret")
+        assert client() == ("env-id", "env-secret")
+        assert !(load(FILE, OWN, SECOND)?).own
+    }
+}
+
+test "the client of the build is the last choice" {
+    provide { Fake } {
+        std.sys.Env.Test.set("FAX_BUILD_CLIENT_ID", "build-id")
+        assert client().1.contains("no client secret")
+        std.sys.Env.Test.set("FAX_BUILD_CLIENT_SECRET", "build-secret")
+        assert client() == ("build-id", "build-secret")
+        put(FILE, OLD)?
+        assert client().0 == "file-id"
+    }
+}
+
+test "a client without its secret never takes the secret of another client" {
+    provide { Fake } {
+        put(FILE, OLD)?
+        put(OWN, "{ \"google_client_id\": \"own-id\" }")?
+        assert client().1.contains("This account has a client ID")
+        std.sys.Env.Test.set("FAX_GOOGLE_CLIENT_ID", "env-id")
+        assert client().1.contains("FAX_GOOGLE_CLIENT_SECRET is not")
+    }
+}
+
+test "an empty value counts as no value" {
+    provide { Fake } {
+        put(FILE, OLD.replace("file-key", " "))?
+        std.sys.Env.Test.set("FAX_GOOGLE_CLIENT_ID", "")
+        std.sys.Env.Test.set("TYPESAFE_API_KEY", " ")
+        let config = load(FILE, OWN, SECOND)?
+        assert config.google_client_id == "file-id"
+        assert config.typesafe_api_key == .None && config.jev_key_from == .None
+    }
+}
+
+test "the jev key comes from the environment then the file then the keychain" {
+    provide { Fake } {
+        put(FILE, OLD)?
+        store_jev_key(" stored-key ")?
+        std.sys.Env.Test.set("TYPESAFE_API_KEY", "env-key")
+        let first = load(FILE, OWN, SECOND)?
+        assert first.typesafe_api_key == .Some("env-key") && first.jev_key_from == .Some(.Env)
+        std.sys.Env.Test.unset("TYPESAFE_API_KEY")
+        let second = load(FILE, OWN, SECOND)?
+        assert second.typesafe_api_key == .Some("file-key") && second.jev_key_from == .Some(.File)
+        put(FILE, OLD.replace("file-key", ""))?
+        let third = load(FILE, OWN, SECOND)?
+        assert third.typesafe_api_key == .Some("stored-key") && third.jev_key_from == .Some(.Keychain)
+    }
+}
+
+test "the client is saved without its secret and keeps the other fields" {
+    provide { Fake } {
+        put(FILE, OLD)?
+        save_client(FILE, " new-id ", " new-secret ")?
+        let text = fax.os.read(FILE) ?? ""
+        assert !text.contains("secret")
+        let config = load(FILE, OWN, SECOND)?
+        assert config.google_client_id == "new-id" && config.google_client_secret == "new-secret"
+        assert config.client_from == .Keychain && config.typesafe_api_key == .Some("file-key")
+        assert !settings(FILE).check_for_updates
+        assert settings(FILE).undo_send_seconds == .Some(20)
+    }
+}
+
+test "a save that the keychain refuses keeps the old client" {
+    provide { Fake } {
+        save_client(FILE, "old-id", "old-secret")?
+        fax.os.KeychainControl.refuse(true)
+        assert (try save_client(FILE, "new-id", "new-secret")) == .Err(.NotSaved)
+        assert client() == ("old-id", "old-secret")
+    }
+}
+
+test "the migration moves the secret into the keychain" {
+    provide { Fake } {
+        put(FILE, OLD)?
+        // The keychain refuses the secret: the file keeps it.
+        fax.os.KeychainControl.refuse(true)
+        assert (try migrate(FILE)) == .Err(.NotSaved)
+        assert fax.os.read(FILE) == .Some(OLD)
+        assert (load(FILE, OWN, SECOND)?).client_from == .File
+
+        fax.os.KeychainControl.refuse(false)
+        migrate(FILE)?
+        let text = fax.os.read(FILE) ?? ""
+        assert !text.contains("file-secret")
+        assert client() == ("file-id", "file-secret")
+        assert (load(FILE, OWN, SECOND)?).client_from == .Keychain
+        assert settings(FILE).undo_send_seconds == .Some(20)
+        // A second start changes nothing.
+        migrate(FILE)?
+        assert fax.os.read(FILE) == .Some(text)
+        // A file that is not JSON stays as it is.
+        put(FILE, "not json")?
+        migrate(FILE)?
+        assert fax.os.read(FILE) == .Some("not json")
+    }
+}
+
+test "the remove deletes the secret and the id and keeps the other fields" {
+    provide { Fake } {
+        put(FILE, OLD)?
+        migrate(FILE)?
+        remove_client(FILE)?
+        assert client() == ("", NO_CLIENT)
+        assert fax.os.Keychain.get("google-client-secret") == .None
+        assert settings(FILE).undo_send_seconds == .Some(20)
+    }
+}
+
+test "the settings have defaults and survive a restart" {
+    provide { Fake } {
+        let before = settings(FILE)
+        assert before == Settings {}
+        save(FILE, "dock_badge", .Bool(false))?
+        save(FILE, "theme", .Str("ink"))?
+        assert settings(FILE) == Settings { dock_badge: false, theme: "ink" }
+    }
+}

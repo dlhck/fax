@@ -1,0 +1,690 @@
+/// The jobs of the drafts: the autosave of the composer and of the reply box, the send through the
+/// draft, the Undo Send hold and the discard.
+///
+/// Each message that the user writes has a job. The job asks its editor for the content (a
+/// snapshot) when `Autosave` says that a save is due, and saves it when it changed since the last
+/// save. The send of the message and the discard go through the job too, so that they come after a
+/// save that runs.
+namespace fax.draft_ui
+
+/// The editor of the message of a job.
+@derive(Copy, Eq, Show)
+enum Owner {
+    /// The composer with this number.
+    Composer(u64),
+    /// The reply box, while its thread is open.
+    Reply,
+    /// The editor closed. A last save runs or waits.
+    Closed,
+}
+
+/// What comes after the save that runs.
+@derive(Eq)
+enum Then {
+    Nothing,
+    /// Close the editor after the save.
+    Close,
+    Send(fax.compose.Outgoing),
+    Discard,
+    /// Schedule the draft for this time, in Unix seconds.
+    Schedule(i64),
+}
+
+/// A message that Fax holds before it sends it. See `fax.hold`.
+struct Held { state: fax.hold.State, message: fax.compose.Outgoing }
+
+pub struct Job {
+    autosave: fax.autosave.Autosave = fax.autosave.Autosave {}
+    marker: fax.drafts.Marker
+    owner: Owner
+    /// The message that this one answers, and its thread.
+    answer: Option<fax.send.Answer> = .None
+    /// The content of the last save, or of the draft that the composer opened.
+    saved: Option<fax.compose.Outgoing> = .None
+    /// The next snapshot is the draft that the composer opened. It saves nothing.
+    baseline: bool = false
+    /// A request of a save or a send runs.
+    saving: bool = false
+    /// A snapshot that came while a save ran, and whether it was empty.
+    pending: Option<(fax.compose.Outgoing, bool)> = .None
+    then: Then = .Nothing
+    /// The message in the hold, or whose send after the hold failed.
+    held: Option<Held> = .None
+    /// The reply box sent the message. Undo opens it again in the reply box.
+    reply: bool = false
+}
+
+// ---- the jobs ----
+
+pub fn has_store(s: fax.app.State) -> bool { s.is_demo() || s.session.on }
+
+fn new_marker(kind: Option<fax.reply.Respond>) -> fax.drafts.Marker needs { fax.app.World } {
+    match try fax.drafts.Marker.new(kind) {
+        .Ok(m) => m.clone()
+        .Err(_) => fax.drafts.Marker { token: "${std.sys.Clock.now()}", kind }
+    }
+}
+
+fn new_job(mut s: fax.app.State, owner: Owner, answer: Option<fax.send.Answer>) -> u64 needs { fax.app.World } {
+    s.drafts.next += 1
+    let kind: Option<fax.reply.Respond> = if answer is .Some(a) { .Some(a.kind) } else { .None }
+    s.drafts.jobs.insert(s.drafts.next, Job { marker: new_marker(kind), owner, answer: answer.clone() })
+    s.drafts.next
+}
+
+fn job_of(s: fax.app.State, owner: Owner) -> Option<u64> {
+    for id in s.drafts.jobs.keys() { if s.drafts.jobs.get_view(id) is .Some(j) { if j.owner == owner { return .Some(id) } } }
+    .None
+}
+
+/// The job of the open composer. It starts when the composer first needs it.
+fn composer_job(mut s: fax.app.State) -> Option<u64> needs { fax.app.World } {
+    if s.composer.composer is .None { return .None }
+    let owner = Owner.Composer(s.composer.number)
+    if job_of(s, owner) is .Some(id) { return .Some(id) }
+    let answer = s.composer.answer.clone()
+    .Some(new_job(mut s, owner, answer))
+}
+
+fn owner_job(mut s: fax.app.State, owner: fax.send.Owner) -> Option<u64> needs { fax.app.World } {
+    if owner == .Composer { return composer_job(mut s) }
+    .Some(match job_of(s, .Reply) { .Some(id) => id, .None => { let answer = s.reply.answer.clone(); new_job(mut s, .Reply, answer) } })
+}
+
+/// The composer of the job is the open one.
+fn is_open(s: fax.app.State, owner: Owner) -> bool { s.composer.composer is .Some(_) && owner == .Composer(s.composer.number) }
+
+fn change(mut s: fax.app.State, id: u64, f: (mut Job) -> ()) { let _ = s.drafts.jobs.modify(id, f) }
+
+/// The job `id` is there: its editor is open, or its last save or send runs.
+pub fn has_job(s: fax.app.State, id: u64) -> bool { s.drafts.jobs.contains(id) }
+
+/// A message waits in the Undo Send hold, or its send after the hold runs.
+pub fn send_held(s: fax.app.State) -> bool {
+    s.drafts.jobs.values_view().any({ j => if j.held is .Some(h) { h.state is .Holding(_) || h.state is .Sending } else { false } })
+}
+
+/// Give work to the background. Demo mode does it in `after`, on its drafts in memory.
+pub fn ask(mut s: fax.app.State, work: fax.draft_work.Work) {
+    if s.is_demo() { s.drafts.queue.push(work.clone()) } else if s.session.on { s.work.push(.Draft(work.clone())) }
+}
+
+/// Load the number of drafts for the sidebar (1 unit).
+pub fn load_count(mut s: fax.app.State) {
+    if s.is_demo() { s.drafts.count = s.drafts.demo.drafts.len() } else { ask(mut s, .Count) }
+}
+
+fn order(id: u64, j: Job, message: fax.compose.Outgoing) -> fax.draft_work.Order {
+    let owner: fax.send.Owner = if j.owner is .Composer(_) { .Composer } else { .Reply }
+    fax.draft_work.Order { job: id, letter: fax.send.Letter { owner, message: message.clone(), answer: j.answer.clone() }, known: j.autosave.known.clone(), marker: j.marker.clone() }
+}
+
+fn ask_composer(mut s: fax.app.State, ask: fax.compose.Ask) { fax.composer_ui.with(mut s) { mut c => c.ask_soon(ask) } }
+
+// ---- the save ----
+
+/// The user changed the message.
+pub fn edited(mut s: fax.app.State, owner: fax.send.Owner) needs { fax.app.World } {
+    if !has_store(s) { return }
+    let .Some(id) = owner_job(mut s, owner) else { return }
+    let now = std.sys.Clock.now()
+    change(mut s, id) { mut j => j.autosave.edit(now) }
+}
+
+/// Start the saves that are due.
+fn tick(mut s: fax.app.State) needs { fax.app.World } {
+    let now = std.sys.Clock.now()
+    let due: Vec<u64> = []
+    s.drafts.jobs.for_each { id, j => if !j.saving && j.autosave.due(now) { due.push(id) } }
+    for id in due { ask_snapshot(mut s, id) }
+}
+
+/// Ask the editor of a job for its content. It comes to `snapshot`.
+fn ask_snapshot(mut s: fax.app.State, id: u64) needs { fax.app.World } {
+    let owner: Owner = .Closed
+    let pending: Option<(fax.compose.Outgoing, bool)> = .None
+    change(mut s, id) { mut j =>
+        j.autosave.start()
+        owner = j.owner
+        if j.owner == .Closed { pending = j.pending.take() }
+    }
+    match owner {
+        .Composer(_) => if is_open(s, owner) { fax.composer_ui.snapshot(mut s) }
+        .Reply => ask_reply(mut s, id)
+        .Closed => if pending is .Some(p) { snapshot(mut s, id, p.0, p.1) }
+    }
+}
+
+fn ask_reply(mut s: fax.app.State, id: u64) {
+    if fax.reply_ui.snapshot(mut s) { s.drafts.reply_asks.push(id) }
+}
+
+/// An editor gave its content.
+pub fn take_snapshot(mut s: fax.app.State, l: fax.send.Letter, empty: bool) needs { fax.app.World } {
+    // The reply box answers the job that asked first.
+    let id = if l.owner == .Composer { composer_job(mut s) } else { s.drafts.reply_asks.try_remove(0) }
+    let .Some(own) = id else { return }
+    change(mut s, own) { mut j => answers(mut j, l.answer) }
+    snapshot(mut s, own, l.message, empty)
+}
+
+fn answers(mut j: Job, answer: Option<fax.send.Answer>) {
+    let .Some(a) = answer else { return }
+    j.answer = .Some(a.clone())
+    j.marker.kind = .Some(a.kind)
+}
+
+/// A local file or bytes that are there. A file that loads or did not load stops the save, so that
+/// no save drops it.
+fn files_ready(files: Vec<fax.attach.Attached>) -> bool { !files.any({ f => f.source is .Loading { .. } || f.source is .Failed(_) }) }
+
+/// The content of a job is here. Save it when it changed.
+fn snapshot(mut s: fax.app.State, id: u64, message: fax.compose.Outgoing, empty: bool) needs { fax.app.World } {
+    let now = std.sys.Clock.now()
+    let (saves, settles, asks) = (false, false, false)
+    change(mut s, id) { mut j =>
+        if j.saving { j.pending = .Some((message.clone(), empty)); return }
+        if j.baseline {
+            j.baseline = false
+            j.saved = .Some(message.clone())
+            j.autosave.unchanged()
+            return
+        }
+        let nothing = empty && j.autosave.known == fax.autosave.Known {}
+        if nothing || j.saved == .Some(message.clone()) { j.autosave.unchanged(); settles = true; return }
+        if !files_ready(message.files) {
+            j.autosave.later(now)
+            if j.then is .Close { j.then = .Nothing; asks = true }
+            return
+        }
+        saves = true
+    }
+    if asks { ask_composer(mut s, .NotSaved("a file did not load")) }
+    if settles { settled(mut s, id, .None) }
+    if saves { save(mut s, id, message) }
+}
+
+fn save(mut s: fax.app.State, id: u64, message: fax.compose.Outgoing) {
+    if !has_store(s) { return }
+    let work: Option<fax.draft_work.Work> = .None
+    change(mut s, id) { mut j =>
+        j.saving = true
+        j.autosave.shown = .Saving
+        j.marker.quote = message.quote
+        // A save on close goes now. An autosave waits for the quota and for a view load.
+        work = .Some(.Save { order: order(id, j, message), background: j.then is .Nothing && j.held is .None })
+    }
+    if work is .Some(w) { ask(mut s, w) }
+}
+
+fn saved(mut s: fax.app.State, id: u64, message: fax.compose.Outgoing, result: Result<fax.autosave.Outcome, fax.net.Error>) needs { fax.app.World } {
+    // A token without the scopes of Fax, or a revoked token, ends the session. Then no autosave
+    // tries again. A held message and a message to schedule are only in their job, so they keep the
+    // job and its usual error path.
+    if result is .Err(e) && fax.offline.session_ended(e) {
+        let keeps = if s.drafts.jobs.get_view(id) is .Some(j) { j.held is .Some(_) || j.then is .Schedule(_) } else { false }
+        if !keeps { fax.session.ended(mut s, e); return }
+    }
+    if !has_job(s, id) { return }
+    let now = std.sys.Clock.now()
+    let done = result is .Ok(.Done(_))
+    let created = false
+    let held: Option<str> = .None
+    let next: Option<(fax.compose.Outgoing, bool)> = .None
+    change(mut s, id) { mut j =>
+        created = j.autosave.known.draft is .None
+        j.saving = false
+        j.autosave.finish(result, now)
+        // A closed editor gives no new snapshot: the next try saves this content.
+        if result is .Err(_) && j.owner == .Closed && j.pending is .None { j.pending = .Some((message.clone(), false)) }
+        if !done { return }
+        j.saved = .Some(message.clone())
+        if j.held is .Some(h) && h.state is .Holding(_) && j.autosave.known.draft is .Some(d) { held = .Some(d.id.clone()) }
+        // The content that came while the save ran saves next.
+        let pending = j.pending.take()
+        if j.then is .Close || j.then is .Nothing || j.then is .Schedule(_) { next = pending }
+    }
+    if held is .Some(draft) { s.drafts.held.add(draft, fax.dates.now().to_u64()) }
+    if done {
+        if created { load_count(mut s) }
+        // A message of the outbox is safe in Drafts now.
+        fax.outbox_ui.edit_done(mut s, id)
+    }
+    if next is .Some(p) { snapshot(mut s, id, p.0, p.1) } else { settled(mut s, id, .Some(result.clone())) }
+}
+
+/// No save runs for the job now. Do what waits for it.
+fn settled(mut s: fax.app.State, id: u64, result: Option<Result<fax.autosave.Outcome, fax.net.Error>>) needs { fax.app.World } {
+    let then: Then = .Nothing
+    let owner: Owner = .Closed
+    change(mut s, id) { mut j => then = std.mem.replace(mut j.then, .Nothing); owner = j.owner }
+    let open = is_open(s, owner)
+    let error: Option<str> = if result is .Some(.Err(e)) { .Some(e.text()) } else { .None }
+    let conflict: Option<fax.compose.Ask> = if result is .Some(.Ok(.Changed)) { .Some(.Changed) } else if result is .Some(.Ok(.Gone)) { .Some(.Gone) } else { .None }
+    match then {
+        .Send(message) => { deliver(mut s, id, message); return }
+        .Discard => { discard_job(mut s, id); return }
+        .Schedule(at) => { schedule_saved(mut s, id, at, error, conflict is .Some(_)); return }
+        .Close => {
+            if error is .Some(e) {
+                if owner is .Composer(_) { if open { ask_composer(mut s, .NotSaved(e)) } }
+                // A reply box that closed tries again later.
+                else { change(mut s, id) { mut j => j.then = .Close } }
+            } else if conflict is .None {
+                let _ = s.drafts.jobs.remove(id)
+                if open { fax.composer_ui.finish(mut s) }
+            } else if !(owner is .Composer(_)) {
+                let _ = s.drafts.jobs.remove(id)
+                s.mail.status = "A reply draft changed in another app. Fax did not save over it."
+            }
+        }
+        .Nothing => ()
+    }
+    if conflict is .Some(q) && open { ask_composer(mut s, q) }
+}
+
+// ---- the close ----
+
+/// The user closes an editor: save its message, then close it.
+pub fn closes(mut s: fax.app.State, owner: fax.send.Owner) needs { fax.app.World } {
+    if owner == .Reply { close_reply(mut s); return }
+    if !has_store(s) { fax.composer_ui.finish(mut s); return }
+    let .Some(id) = composer_job(mut s) else { return }
+    let now = std.sys.Clock.now()
+    let stopped: Option<fax.compose.Ask> = .None
+    change(mut s, id) { mut j =>
+        // A conflict waits for the user.
+        if j.autosave.shown is .Stopped(text) { stopped = .Some(if text == "Changed in another app" { .Changed } else { .Gone }); return }
+        j.then = .Close
+        j.autosave.now(now)
+    }
+    // While a save runs, the snapshot waits for it.
+    if stopped is .Some(q) { ask_composer(mut s, q) } else { ask_snapshot(mut s, id) }
+}
+
+/// The thread of the reply box closes: save its text as a draft first.
+fn close_reply(mut s: fax.app.State) {
+    let .Some(id) = job_of(s, .Reply) else { return }
+    let clean = false
+    change(mut s, id) { mut j =>
+        clean = !j.autosave.dirty() && j.autosave.known == (fax.autosave.Known {}) && !j.saving
+        if clean { return }
+        j.then = .Close
+        j.owner = .Closed
+        j.autosave.start()
+    }
+    if clean { let _ = s.drafts.jobs.remove(id); return }
+    ask_reply(mut s, id)
+}
+
+// ---- the send ----
+
+/// The message is finished: send it now, or at the time `at`.
+pub fn finished(mut s: fax.app.State, l: fax.send.Letter, at: Option<i64>) needs { fax.app.World } {
+    if !has_store(s) { return }
+    let .Some(id) = owner_job(mut s, l.owner) else { return }
+    change(mut s, id) { mut j =>
+        answers(mut j, l.answer)
+        // The job of the reply box ends, and the next text starts a new one.
+        if l.owner == .Reply { j.owner = .Closed; j.reply = true }
+    }
+    if at is .Some(time) { schedule_job(mut s, id, l.message, time); return }
+    if s.drafts.undo_send > 0 { hold(mut s, id, l.message); return }
+    let waits = false
+    change(mut s, id) { mut j =>
+        // The send comes after the save that runs.
+        waits = j.saving
+        if waits { j.then = .Send(l.message.clone()); j.pending = .None }
+    }
+    if waits { s.mail.status = "Sending…" } else { deliver(mut s, id, l.message) }
+}
+
+/// Send a message: through its draft when Fax saved one, else as a new message. It is the one send
+/// of the app.
+fn deliver(mut s: fax.app.State, id: u64, message: fax.compose.Outgoing) needs { fax.app.World } {
+    if !has_store(s) { return }
+    let sends: Option<fax.draft_work.Order> = .None
+    change(mut s, id) { mut j =>
+        j.saving = true
+        // The outbox finds the draft of the message again with this header.
+        j.marker.quote = message.quote
+        // The reply box is closed, so the job keeps the message for a send that fails.
+        if j.reply && j.held is .None { j.held = .Some(Held { state: .Sending, message: message.clone() }) }
+        sends = .Some(order(id, j, message))
+    }
+    let .Some(o) = sends else { return }
+    if s.is_demo() { s.composer.outbox.push(fax.send.readable(o.letter)) }
+    s.mail.status = "Sending…"
+    ask(mut s, .Send(o))
+}
+
+/// Gmail answered a send.
+fn sent(mut s: fax.app.State, id: u64, result: Result<fax.autosave.Outcome, fax.net.Error>, unsent: Option<(str, bool)>) needs { fax.app.World } {
+    let owner: Owner = .Closed
+    let held = false
+    change(mut s, id) { mut j => j.saving = false; owner = j.owner; held = j.held is .Some(_) }
+    let open = is_open(s, owner)
+    if unsent is .Some(u) { if queue_send(mut s, id, u.0, u.1) { return } }
+    if held { held_result(mut s, id, result); return }
+    match result {
+        .Ok(.Done(_)) => {
+            let _ = s.drafts.jobs.remove(id)
+            fax.outbox_ui.edit_done(mut s, id)
+            if open { fax.composer_ui.finish(mut s) }
+            went(mut s)
+        }
+        .Ok(outcome) => {
+            let now = std.sys.Clock.now()
+            change(mut s, id) { mut j => j.autosave.finish(.Ok(outcome.clone()), now) }
+            if open { ask_composer(mut s, if outcome == .Changed { .Changed } else { .Gone }); s.composer.sending = false }
+            s.mail.status = "Not sent: the draft changed in another app"
+        }
+        .Err(e) => {
+            if open { s.composer.sending = false }
+            s.mail.status = not_sent(e)
+        }
+    }
+}
+
+/// Gmail has this number of messages.
+pub fn went(mut s: fax.app.State, count: u64 = 1) needs { fax.app.World } {
+    if count == 1 { s.mail.status = "Sent" }
+    s.tell(if count == 1 { "Sent" } else { "${fax.outbox_ui.messages(count)} sent" }, .None)
+    fax.notify_ui.play(mut s, .Sent)
+    load_count(mut s)
+    s.sync()
+}
+
+/// The status after a send that failed.
+pub fn not_sent(e: fax.net.Error) -> str { if e is .Unsure { text, .. } { text.clone() } else { "Not sent: ${e.text()}" } }
+
+/// A send did not reach Gmail: the message `raw` goes into the outbox, and its editor closes.
+/// `sending` says that Gmail may have sent it. False when the outbox did not take it: then the send
+/// fails as before.
+fn queue_send(mut s: fax.app.State, id: u64, raw: str, sending: bool) -> bool needs { fax.app.World } {
+    let known: Option<fax.autosave.Known> = .None
+    let thread: Option<str> = .None
+    let open = false
+    if s.drafts.jobs.get_view(id) is .Some(j) {
+        known = .Some(j.autosave.known.clone())
+        open = is_open(s, j.owner)
+        if j.answer is .Some(a) { thread = .Some(a.thread_id.clone()) }
+    }
+    let .Some(k) = known else { return false }
+    let draft: Option<str> = if k.draft is .Some(d) { .Some(d.id.clone()) } else { .None }
+    if !fax.outbox_ui.add_unsent(mut s, draft, k.expect, thread, raw, sending) { return false }
+    let _ = s.drafts.jobs.remove(id)
+    fax.outbox_ui.edit_done(mut s, id)
+    if draft is .Some(d) { s.drafts.held.remove(d) }
+    if open { fax.composer_ui.finish(mut s) }
+    s.mail.status = ""
+    s.tell("No connection. The message waits in the Outbox", .None)
+    true
+}
+
+// ---- Undo Send ----
+
+/// Close the editor, save the message as a draft now, and send it at the end of the hold.
+fn hold(mut s: fax.app.State, id: u64, message: fax.compose.Outgoing) needs { fax.app.World } {
+    let seconds = s.drafts.undo_send
+    let state = fax.hold.State.start(std.sys.Clock.now(), seconds)
+    let owner: Owner = .Closed
+    let draft: Option<str> = .None
+    change(mut s, id) { mut j =>
+        owner = j.owner
+        j.owner = .Closed
+        j.then = .Nothing
+        j.baseline = false
+        j.held = .Some(Held { state, message: message.clone() })
+        if j.autosave.known.draft is .Some(d) { draft = .Some(d.id.clone()) }
+    }
+    if is_open(s, owner) { fax.composer_ui.finish(mut s) }
+    if draft is .Some(d) { s.drafts.held.add(d, fax.dates.now().to_u64()) }
+    // The content goes to Gmail now, so that it is safe while the hold runs.
+    snapshot(mut s, id, message, false)
+    s.tell_for("Sending…", .Some(.Undo(id)), seconds.to_i64() + 1)
+    s.drafts.holds.push((id, state, seconds.to_i64()))
+}
+
+/// The end of the hold `state` of a job: send the message, unless the user undid it or sent it again
+/// with a new hold.
+fn release(mut s: fax.app.State, id: u64, state: fax.hold.State) needs { fax.app.World } {
+    let sends: Option<fax.compose.Outgoing> = .None
+    change(mut s, id) { mut j =>
+        let .Some(h) = j.held.clone() else { return }
+        if h.state != state || !h.state.release() { return }
+        // The send comes after the save that runs, with the newest content.
+        j.pending = .None
+        if j.saving { j.then = .Send(h.message.clone()) } else { sends = .Some(h.message.clone()) }
+        j.held = .Some(h)
+    }
+    if sends is .Some(m) { deliver(mut s, id, m) }
+}
+
+/// The result of the send after a hold. A failed send keeps the draft, and the notice can open the
+/// message again.
+fn held_result(mut s: fax.app.State, id: u64, result: Result<fax.autosave.Outcome, fax.net.Error>) needs { fax.app.World } {
+    let now = std.sys.Clock.now()
+    let draft: Option<str> = .None
+    let unsaved: Option<fax.compose.Outgoing> = .None
+    change(mut s, id) { mut j =>
+        if j.autosave.known.draft is .Some(d) { draft = .Some(d.id.clone()) }
+        if result is .Ok(.Done(_)) { return }
+        if result is .Ok(_) { j.autosave.finish(result, now) }
+        let .Some(h) = j.held.clone() else { return }
+        h.state.fail_send()
+        if draft is .None { unsaved = .Some(h.message.clone()) }
+        j.held = .Some(h)
+    }
+    if draft is .Some(d) { s.drafts.held.remove(d) }
+    match result {
+        .Ok(.Done(_)) => { let _ = s.drafts.jobs.remove(id); fax.outbox_ui.edit_done(mut s, id); went(mut s) }
+        .Ok(_) => {
+            s.mail.status = "Not sent: the draft changed in another app"
+            s.tell_for("Not sent: the draft changed in another app", .Some(.Open(id)), OPEN_TIME)
+        }
+        .Err(e) => {
+            s.mail.status = not_sent(e)
+            s.tell_for(if draft is .Some(_) { "Not sent. The message is in Drafts" } else { "Not sent" }, .Some(.Open(id)), OPEN_TIME)
+            if unsaved is .Some(m) { snapshot(mut s, id, m, false) }
+        }
+    }
+}
+
+/// Undo of a hold, or Open after a failed send: the message comes back into the composer, with its
+/// job and its draft.
+fn undo_send(mut s: fax.app.State, id: u64, mut cmds: ui.Cmds<fax.app.Msg>) needs { fax.app.World } {
+    let taken: Option<Held> = .None
+    let back: Option<Job> = .None
+    let busy = false
+    let open = s.composer.composer is .Some(_)
+    change(mut s, id) { mut j =>
+        let .Some(h) = j.held.clone() else { return }
+        if open && h.state is .Failed { busy = true; return }
+        if !h.state.undo() { return }
+        taken = j.held.take()
+        j.pending = .None
+        back = .Some(j.clone())
+    }
+    if busy { s.mail.status = "Close the open message first"; return }
+    let (.Some(h), .Some(j)) = (taken, back) else { return }
+    if j.autosave.known.draft is .Some(d) { s.drafts.held.remove(d.id) }
+    if j.reply && j.answer is .Some(a) && s.mail.selected == .Some(a.thread_id.clone()) { undo_into_reply(mut s, id, h.message, j.marker, a, mut cmds); return }
+    if open {
+        // The message stays a draft. The save that runs ends the job.
+        if j.saving { change(mut s, id) { mut j => j.then = .Close } } else { let _ = s.drafts.jobs.remove(id) }
+        s.tell("Sending undone. The message is in Drafts", .None)
+        load_count(mut s)
+        return
+    }
+    let content = fax.drafts.of_outgoing(h.message, j.marker)
+    fax.composer_ui.update(mut s, .Draft(fax.composer_ui.Draft { content, files: h.message.files.clone(), answer: j.answer.clone() }), mut cmds)
+    baseline(mut s, id)
+    s.tell("Sending undone", .None)
+}
+
+/// The job belongs to the open composer now. The content as opened comes as the next snapshot, so
+/// that a close without a change saves nothing.
+fn baseline(mut s: fax.app.State, id: u64) {
+    let owner = Owner.Composer(s.composer.number)
+    change(mut s, id) { mut j =>
+        j.owner = owner
+        j.baseline = true
+        if !j.saving { j.autosave.start() }
+    }
+    fax.composer_ui.snapshot(mut s)
+}
+
+// ---- the reply box ----
+
+/// `thread` without the draft of the open reply box. A thread keeps at least one message.
+pub fn without_open_draft(s: fax.app.State, thread: fax.gmail.Thread) -> fax.gmail.Thread {
+    let shown = thread.clone()
+    if !s.reply.open { return shown }
+    let .Some(id) = job_of(s, .Reply) else { return shown }
+    let .Some(j) = s.drafts.jobs.get_view(id) else { return shown }
+    let .Some(draft) = j.autosave.known.draft.clone() else { return shown }
+    shown.messages.retain({ m => m.id != draft.message_id })
+    if shown.messages.is_empty() { thread.clone() } else { shown }
+}
+
+/// The draft is a reply to the newest message of the open thread, with the recipients and the
+/// subject of the reply box, and without parts that the box cannot show: Cc, Bcc, files or lost
+/// formats.
+fn fits_reply_box(s: fax.app.State, opened: fax.gmail.Opened) -> bool needs { fax.app.World } {
+    let .Some(t) = s.thread() else { return false }
+    let .Ok(content) = try fax.drafts.content(opened) else { return false }
+    let original = t.last()
+    let (to, _) = fax.reply.recipients(original, fax.respond.my_addresses(s), .Reply)
+    let answers = content.marker.kind == .Some(.Reply) || content.marker.kind is .None && !opened.in_reply_to.is_empty()
+    answers && opened.reference.thread_id == t.id && opened.in_reply_to == original.rfc_id
+        && content.to.map({ r => r.email.lower() }) == to.map({ r => r.email.lower() })
+        && content.cc.is_empty() && content.bcc.is_empty() && content.subject == fax.reply.subject(.Reply, original.subject)
+        && content.files.is_empty() && content.lossy.is_empty() && !content.images_lost
+}
+
+/// Open a reply draft in the reply box, with its job.
+fn show_reply_draft(mut s: fax.app.State, opened: fax.gmail.Opened, mut cmds: ui.Cmds<fax.app.Msg>) needs { fax.app.World } {
+    let .Some(t) = s.thread() else { return }
+    let answer = fax.send.Answer { thread_id: t.id.clone(), message: t.last().to_owned(), kind: .Reply }
+    let .Ok(content) = try fax.drafts.content(opened) else { return }
+    close_reply(mut s)
+    let id = new_job(mut s, .Reply, .Some(answer.clone()))
+    change(mut s, id) { mut j =>
+        j.autosave = fax.autosave.Autosave.of(fax.autosave.Known.of(opened.reference))
+        j.autosave.shown = .Saved
+        j.marker = fax.drafts.Marker { kind: .Some(.Reply), ..content.marker.clone() }
+        j.baseline = true
+        j.autosave.start()
+    }
+    fax.reply_ui.open_saved(mut s, content, [], answer, mut cmds)
+    // The content as opened, so that a close without a change saves nothing.
+    ask_reply(mut s, id)
+    s.mail.status = ""
+}
+
+/// Undo of a reply that the reply box sent: the message comes back into the box of its open thread,
+/// with its job and its draft.
+fn undo_into_reply(mut s: fax.app.State, id: u64, message: fax.compose.Outgoing, marker: fax.drafts.Marker, answer: fax.send.Answer, mut cmds: ui.Cmds<fax.app.Msg>)
+    needs { fax.app.World } {
+    close_reply(mut s)
+    change(mut s, id) { mut j =>
+        j.owner = .Reply
+        j.baseline = true
+        j.reply = false
+        if !j.saving { j.autosave.start() }
+    }
+    fax.reply_ui.open_saved(mut s, fax.drafts.of_outgoing(message, marker), message.files, answer, mut cmds)
+    ask_reply(mut s, id)
+    s.tell("Sending undone", .None)
+}
+
+/// The reply moved into the composer: its job goes with it, so that the reply keeps its one draft.
+pub fn move_reply_job(mut s: fax.app.State) { if job_of(s, .Reply) is .Some(id) { baseline(mut s, id) } }
+
+// ---- Send later ----
+
+/// Close the editor, save the message as a draft now, and schedule that draft after the save.
+fn schedule_job(mut s: fax.app.State, id: u64, message: fax.compose.Outgoing, at: i64) needs { fax.app.World } {
+    let owner: Owner = .Closed
+    change(mut s, id) { mut j =>
+        owner = j.owner
+        j.owner = .Closed
+        j.baseline = false
+        j.then = .Schedule(at)
+    }
+    if is_open(s, owner) { fax.composer_ui.finish(mut s) }
+    s.mail.status = "Scheduling…"
+    // While a save runs, the content waits for it.
+    snapshot(mut s, id, message, false)
+}
+
+/// The save before a schedule ended. A failed save tries again later.
+fn schedule_saved(mut s: fax.app.State, id: u64, at: i64, error: Option<str>, conflict: bool) needs { fax.app.World } {
+    if error is .Some(e) {
+        change(mut s, id) { mut j => j.then = .Schedule(at) }
+        s.mail.status = "Not scheduled yet: $e. Fax tries again"
+        return
+    }
+    let job = s.drafts.jobs.get_cloned(id)
+    let _ = s.drafts.jobs.remove(id)
+    if conflict { s.mail.status = "Not scheduled: the draft changed in another app"; return }
+    let .Some(j) = job else { return }
+    let (.Some(draft), .Some(message)) = (j.autosave.known.draft.clone(), j.saved.clone()) else {
+        s.mail.status = "Not scheduled: the message is empty"
+        return
+    }
+    load_count(mut s)
+    fax.later_ui.add_scheduled(mut s, draft, at, message)
+}
+
+// ---- the discard ----
+
+/// The user discards the message of the composer, and its draft in Gmail.
+pub fn discarded(mut s: fax.app.State) needs { fax.app.World } {
+    let job = composer_job(mut s)
+    fax.composer_ui.finish(mut s)
+    let .Some(id) = job else { return }
+    // The user discards a message of the outbox too.
+    fax.outbox_ui.edit_done(mut s, id)
+    let waits = false
+    change(mut s, id) { mut j =>
+        j.owner = .Closed
+        j.pending = .None
+        waits = j.saving
+        if waits { j.then = .Discard }
+    }
+    if !waits { discard_job(mut s, id) }
+}
+
+fn discard_job(mut s: fax.app.State, id: u64) {
+    let job = s.drafts.jobs.get_cloned(id)
+    let _ = s.drafts.jobs.remove(id)
+    let .Some(j) = job else { return }
+    if j.autosave.known == (fax.autosave.Known {}) { return }
+    ask(mut s, .Discard { known: j.autosave.known.clone(), token: j.marker.token.clone() })
+}
+
+/// The user answered a question about a draft that changed or went away.
+pub fn resolved(mut s: fax.app.State, how: fax.compose.Resolution) needs { fax.app.World } {
+    let .Some(id) = composer_job(mut s) else { return }
+    let now = std.sys.Clock.now()
+    match how {
+        .Mine => change(mut s, id) { mut j => j.autosave.resume(fax.autosave.Known { draft: j.autosave.known.draft.clone() }, now) }
+        .New => {
+            let marker = new_marker(.None)
+            change(mut s, id) { mut j =>
+                j.marker = fax.drafts.Marker { kind: j.marker.kind, ..marker.clone() }
+                j.saved = .None
+                j.autosave.resume(fax.autosave.Known {}, now)
+            }
+        }
+        .Theirs => {
+            let draft: Option<str> = .None
+            if s.drafts.jobs.get_view(id) is .Some(j) { if j.autosave.known.draft is .Some(d) { draft = .Some(d.id.clone()) } }
+            let _ = s.drafts.jobs.remove(id)
+            fax.composer_ui.finish(mut s)
+            if draft is .Some(_) { open_draft(mut s, draft, .None, false) }
+        }
+    }
+}

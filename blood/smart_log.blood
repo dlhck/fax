@@ -1,0 +1,48 @@
+/// The action log of smart filters: each change that a filter made in Gmail, so that the user can
+/// see it and undo it. A change that hides mail is always in the log. Only ids go to disk, no
+/// mail text.
+namespace fax.smart_log
+
+/// The log keeps the newest entries only.
+const MAX_ENTRIES: u64 = 200
+
+@derive(Eq, Show, std.Json)
+pub struct Entry {
+    /// Unix seconds.
+    pub time: i64
+    pub filter: u32
+    pub thread: str
+    /// The acts that changed the thread. Never `Show`.
+    pub acts: Vec<fax.smart.Act>
+    pub undone: bool = false
+}
+
+/// The entries, newest first. Without a path, as in demo mode and in tests, nothing goes to disk.
+pub struct Log {
+    pub entries: Vec<Entry> = []
+    path: Option<str> = .None
+}
+
+pub fn load(account: fax.accounts.Account) -> Log needs { std.sys.Fs, std.sys.Env } {
+    load_from(std.path.join(account.dir(), "smart_log.json"))
+}
+
+/// A broken file gives an empty log. The next save replaces it.
+fn load_from(path: str) -> Log needs { std.sys.Fs } {
+    let entries: Option<Vec<Entry>> = try std.json.decode<Vec<Entry>>(fax.os.read(path) ?? "")
+    Log { entries: entries ?? [], path: .Some(path.clone()) }
+}
+
+pub fn Log.add(mut l: Log, entry: Entry) {
+    l.entries.insert(0, entry.clone()) ?? ()
+    l.entries.truncate(MAX_ENTRIES)
+}
+
+pub fn Log.save(l: Log) needs { std.sys.Fs } {
+    if l.path is .Some(path) { fax.os.write_private(path, std.bytes.of_str(std.json.encode(l.entries))) ?? () }
+}
+
+/// Deletes the file at sign-out. The log belongs to the account.
+pub fn Log.delete(l: Log) needs { std.sys.Fs } {
+    if l.path is .Some(path) { std.sys.Fs.remove(path) ?? () }
+}

@@ -1,0 +1,126 @@
+namespace fax.composer_ui
+
+/// The page answers the last `fax.send()` with this body and the signature as the app gave it.
+pub fn answer(mut s: fax.app.State, kind: fax.editor.Kind, text: str, mut cmds: ui.Cmds<fax.app.Msg>) needs { fax.app.World } {
+    let o = std.json.object()
+    o.push("t", .Str("output"))
+    o.push("text", .Str(text.clone()))
+    o.push("html", .Str(fax.markdown.to_html(text)))
+    o.push("markdown", .Str(text.clone()))
+    o.push("empty", .Bool(text.is_empty()))
+    o.push("signature", .Str("original"))
+    o.push("quote", .Null)
+    fax.app.update(mut s, .Editor { kind, text: o.finish().encode() }, mut cmds)
+}
+
+fn typed(mut s: fax.app.State, to: str) needs { fax.app.World } {
+    fax.app.play(mut s, [
+        .Composer(.Open), .Composer(.Address { field: .To, text: "$to," }), .Composer(.Subject("Hello"))
+        .Editor { kind: .Compose, text: r#"{"t":"changed","empty":false}"# }, .Editor { kind: .Compose, text: r#"{"t":"edit"}"# }
+    ])
+}
+
+test "demo mode records the message that it would send, and the composer stays open without a network" {
+    provide { fax.app.Fake } {
+        let s = fax.app.State.demo()
+        typed(mut s, "Ann <ann@example.com>")
+        assert s.composer.composer is .Some(c) && c.fields[0].chips.len() == 1 && !c.editor.empty
+        let cmds = ui.Cmds.new<fax.app.Msg>()
+        fax.app.update(mut s, .Composer(.Send), mut cmds)
+        answer(mut s, .Compose, "A **text**", mut cmds)
+        assert s.composer.composer is .Some(_) && !s.composer.sending && s.composer.outbox.len() == 1
+        let sent = s.composer.outbox[0]
+        assert sent.starts_with("threadId: \r\n") && sent.contains("To: Ann <ann@example.com>") && sent.contains("Subject: Hello")
+        assert sent.contains("<strong>text</strong>") && sent.contains("Book a call")
+        assert s.mail.status == "Not sent: Demo mode has no network" && s.notice is .None
+    }
+}
+
+test "a send goes to a worker, and the composer stays open until Gmail has the message" {
+    provide { fax.app.Fake } {
+        let s = fax.app.State.new()
+        s.session.on = true
+        typed(mut s, "ann@example.com")
+        let cmds = ui.Cmds.new<fax.app.Msg>()
+        for _ in 0..2 {
+            fax.app.update(mut s, .Composer(.Send), mut cmds)
+            answer(mut s, .Compose, "Text", mut cmds)
+        }
+        // The second press sends no second message.
+        assert s.work.len() == 1 && s.work[0] is .Draft(.Send(o)) && o.letter.message.subject == "Hello"
+        fax.app.play(mut s, [.Answer(.Draft(.Sent { job: 1, result: .Err(.Other("no network")), unsent: .None }))])
+        assert s.composer.composer is .Some(_) && !s.composer.sending && s.mail.status == "Not sent: no network"
+        fax.app.play(mut s, [.Answer(.Draft(.Sent { job: 1, result: .Ok(.Done(.None)), unsent: .None }))])
+        assert s.composer.composer is .None && s.notice is .Some(n) && n.text == "Sent"
+    }
+}
+
+test "a saved draft opens with its answer, and a second composer does not open" {
+    provide { fax.app.Fake } {
+        let s = fax.app.State.demo()
+        let message = fax.gmail.Message { rfc_id: "<2@example.com>", references: "<1@example.com>" }
+        let answer = fax.send.Answer { thread_id: "roadmap", message: message.clone(), kind: .Reply }
+        let content = fax.drafts.Content { subject: "Re: Plan", body: "<p>Text</p>", marker: fax.drafts.Marker { token: "1" } }
+        assert open_draft(mut s, Draft { content, answer: .Some(answer) }) && !open_new(mut s)
+        assert s.composer.composer is .Some(c) && c.subject == "Re: Plan" && c.answer && c.has_draft
+        assert s.composer.number == 1
+        let l = letter(s, fax.compose.Outgoing { subject: "Re: Plan" })
+        let d = fax.send.draft(l, [])
+        assert d.reply_id == message.rfc_id && d.references == message.references
+    }
+}
+
+test "the page of the body and the fields share the focus" {
+    provide { fax.app.Fake } {
+        let s = fax.app.State.demo()
+        fax.app.play(mut s, [.Composer(.Open)])
+        assert s.editors.keys is .None
+        fax.app.play(mut s, [.Composer(.Focus(.Subject)), .Composer(.Tab { back: false })])
+        assert s.editors.keys == .Some(.Compose)
+        fax.app.play(mut s, [.Editor { kind: .Compose, text: r#"{"t":"tab","delta":-1}"# }])
+        assert s.composer.composer is .Some(c) && c.focus == .Subject
+        assert s.editors.keys is .None
+    }
+}
+
+test "a link fills the composer, and a close without an edit asks nothing" {
+    provide { fax.app.Fake } {
+        let s = fax.app.State.demo()
+        fax.app.play(mut s, [.Link("app:open/fax://compose?subject=Hi&to=ann@example.com")])
+        assert s.composer.unmodified_link
+        fax.app.play(mut s, [.Composer(.Subject("Hello"))])
+        assert !s.composer.unmodified_link
+        // The link is a message of the user now, so the close saves it.
+        let cmds = ui.Cmds.new<fax.app.Msg>()
+        fax.app.update(mut s, .Composer(.Close), mut cmds)
+        answer(mut s, .Compose, "", mut cmds)
+        assert s.composer.composer is .None && s.drafts.count == 1
+    }
+}
+
+test "the default address gives the signature, and the primary address gives the name" {
+    provide { fax.app.Fake } {
+        let s = fax.app.State.new()
+        fax.app.play(mut s, [.Composer(.Open)])
+        take_aliases(mut s, fax.demo.aliases())
+        assert s.name == "Alex Morgan" && s.composer.aliases.len() == 3
+        assert s.composer.composer is .Some(c) && c.from == .Some(0) && c.editor.key == .Some("gmail:alex.morgan@example.com")
+    }
+}
+
+test "the composer attaches, removes and sends files" {
+    provide { fax.app.Fake } {
+        let s = fax.app.State.demo()
+        typed(mut s, "zed@example.com")
+        // Demo mode attaches the fixture files in place of the open panel.
+        fax.app.play(mut s, [.Composer(.Attach)])
+        assert s.composer.composer is .Some(c) && c.files.len() == 2
+        fax.app.play(mut s, [.Composer(.RemoveFile(1))])
+        assert s.composer.composer is .Some(c) && c.files.len() == 1 && c.files[0].name == "Halden proposal.pdf"
+        fax.app.play(mut s, [.Composer(.Attach), .Composer(.Send)])
+        let cmds = ui.Cmds.new<fax.app.Msg>()
+        answer(mut s, .Compose, "Here they are", mut cmds)
+        assert s.composer.outbox.len() == 1
+        assert s.composer.outbox[0].split("\r\nAttachment: Halden proposal.pdf <> application/pdf 184000 bytes").len() == 3
+    }
+}

@@ -1,0 +1,97 @@
+/// Triage results on disk, so that Fax asks Jev about each message once. They are data of the
+/// account, not a cache, so they live next to the configuration.
+namespace fax.store
+
+@derive(std.Json)
+struct Entry {
+    /// The newest message of the thread at triage time. A newer message voids the entry.
+    message_id: str
+    triage: fax.jev.Triage
+    /// The answers of the smart filters, by filter id. A JSON object has text keys only.
+    @std.Json(omit_empty, default)
+    smart: std.Map<str, fax.smart.Answer>
+}
+
+/// The triage results. Without a path, as in demo mode and in tests, nothing goes to disk.
+pub struct TriageStore {
+    entries: std.Map<str, Entry>
+    path: Option<str> = .None
+}
+
+/// Results in memory only.
+pub fn empty() -> TriageStore { TriageStore { entries: std.Map.new() } }
+
+/// Moves a file. A rename fails across file systems, so then copy it and delete it.
+fn move_file(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(to) ?? "/")?
+    let moved = try std.sys.Fs.rename(from, to)
+    if moved is .Err(_) {
+        fax.os.write_private(to, std.sys.Fs.read(from)?)?
+        std.sys.Fs.remove(from)?
+    }
+}
+
+/// The results of `account`. Older versions kept them in the cache folder, which macOS can delete.
+pub fn load(account: fax.accounts.Account) -> TriageStore needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    load_from(std.path.join(account.dir(), "triage.json"), std.path.join(account.cache_dir(), "triage.json"))
+}
+
+/// Loads the results from `path`. When it does not exist and `old` does, the file moves to `path`
+/// first, once. A failed move or a broken file gives no results.
+fn load_from(path: str, old: str) -> TriageStore needs { std.sys.Fs, std.sys.Stdio } {
+    if !(std.sys.Fs.exists(path) ?? false) && (std.sys.Fs.exists(old) ?? false) {
+        let moved = try move_file(old, path)
+        if moved is .Err(e) { std.sys.Stdio.eprintln("fax: triage results not moved: $e") }
+    }
+    let entries: Option<std.Map<str, Entry>> = try std.json.decode<std.Map<str, Entry>>(fax.os.read(path) ?? "")
+    TriageStore { entries: entries ?? std.Map.new(), path: .Some(path.clone()) }
+}
+
+/// The entry of the thread, when `message_id` is still its newest message.
+fn TriageStore.entry(s: TriageStore, thread_id: str, message_id: str) -> Option<Entry> {
+    let found: Option<Entry> = try s.entries.get(thread_id)
+    let entry = found?
+    if entry.message_id == message_id { .Some(entry) } else { .None }
+}
+
+pub fn TriageStore.get(s: TriageStore, thread_id: str, message_id: str) -> Option<fax.jev.Triage> {
+    .Some((s.entry(thread_id, message_id)?).triage)
+}
+
+/// A new message drops the answers of the smart filters.
+pub fn TriageStore.insert(mut s: TriageStore, thread_id: str, message_id: str, triage: fax.jev.Triage) {
+    let smart: std.Map<str, fax.smart.Answer> = if s.entry(thread_id, message_id) is .Some(entry) { entry.smart.clone() } else { std.Map.new() }
+    s.entries.insert(thread_id.clone(), Entry { message_id: message_id.clone(), triage, smart })
+}
+
+/// The answer of the smart filter `filter` for the newest message `message_id`.
+pub fn TriageStore.answer(s: TriageStore, thread_id: str, message_id: str, filter: u32) -> Option<fax.smart.Answer> {
+    let entry = s.entry(thread_id, message_id)?
+    let found: Option<fax.smart.Answer> = try entry.smart.get("$filter")
+    found
+}
+
+/// Keeps the answer of a smart filter. A thread needs its triage entry first.
+pub fn TriageStore.set_answer(mut s: TriageStore, thread_id: str, message_id: str, filter: u32, answer: fax.smart.Answer) {
+    let .Some(entry) = s.entry(thread_id, message_id) else { return }
+    let changed = entry.clone()
+    changed.smart.insert("$filter", answer)
+    s.entries.insert(thread_id.clone(), changed)
+}
+
+/// Forgets the answers of a deleted filter.
+pub fn TriageStore.forget(mut s: TriageStore, filter: u32) {
+    s.entries.for_each_mut(|_id: str, mut e: Entry| -> () { let _ = e.smart.remove("$filter") })
+}
+
+/// Drops the threads that left the inbox.
+pub fn TriageStore.prune(mut s: TriageStore, inbox: Vec<str>) { s.entries.retain(|id: str, _e: Entry| -> bool { inbox.contains(id) }) }
+
+pub fn TriageStore.save(s: TriageStore) needs { std.sys.Fs } {
+    if s.path is .Some(path) { fax.os.write_private(path, std.bytes.of_str(std.json.encode(s.entries))) ?? () }
+}
+
+/// Deletes the file. The results belong to the account that signs out.
+pub fn TriageStore.delete(s: TriageStore) needs { std.sys.Fs } {
+    if s.path is .Some(path) { std.sys.Fs.remove(path) ?? () }
+}

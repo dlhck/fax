@@ -1,0 +1,66 @@
+/// The HTML of the invented mail in `demo.blood`, as in `src/demo.rs`.
+namespace fax.demo
+
+const NEWSLETTER: str = r#"<table width="100%" cellpadding="0" cellspacing="0" style="font-family:Georgia,serif;color:#1d1d1f">
+<tr><td style="padding:24px 0;border-bottom:3px solid #1d1d1f">
+<div style="font-size:12px;letter-spacing:2px;text-transform:uppercase;color:#6e6e73">The Weekly Byte · Issue 142</div>
+<h1 style="margin:8px 0 0;font-size:30px">Rust on the desktop</h1>
+</td></tr>
+<tr><td style="padding:20px 0;font-size:16px;line-height:1.6">
+<p>Hello reader,</p>
+<p>This week we look at three native apps that moved from Electron to Rust, and what the teams learned about memory, start time and font rendering.</p>
+<h2 style="font-size:20px;margin:24px 0 8px">In this issue</h2>
+<ul>
+<li><b>Cold start in 80 ms</b>: how a notes app cut its launch time.</li>
+<li><b>GPU text</b>: why glyph atlases still matter.</li>
+<li><b>Packaging</b>: signing and notarizing without tears.</li>
+</ul>
+<p style="margin:28px 0"><a href="https://example.com/issue-142" style="background:#0071e3;color:#ffffff;padding:12px 20px;border-radius:6px;text-decoration:none;font-family:Helvetica,Arial,sans-serif">Read the full issue</a></p>
+<blockquote style="margin:0;padding:12px 16px;border-left:4px solid #d2d2d7;color:#424245">"The fastest code is the code that never loads a browser engine." — a reader</blockquote>
+</td></tr>
+<tr><td style="padding:16px 0;border-top:1px solid #d2d2d7;font-size:12px;color:#86868b">You get this mail because you subscribed at example.com. <a href="https://example.com/unsubscribe" style="color:#86868b">Unsubscribe</a></td></tr>
+</table>"#
+
+const SALE: str = r#"<div style="font-family:Helvetica,Arial,sans-serif;text-align:center;background:#f4efe6;padding:32px">
+<div style="font-size:13px;color:#7a5c3e;letter-spacing:1px">NORTHWIND OUTFITTERS</div>
+<h1 style="font-size:36px;color:#2f2418;margin:12px 0">Winter sale: 30% off</h1>
+<p style="color:#5a4632">Jackets, boots and wool layers. Until Sunday.</p>
+<a href="https://example.com/sale" style="display:inline-block;margin-top:12px;background:#2f2418;color:#fff;padding:10px 24px;border-radius:999px;text-decoration:none">Shop the sale</a>
+</div>"#
+
+const RECEIPT: str = r#"<div style="font-family:Helvetica,Arial,sans-serif;color:#1f2933;padding:8px">
+<img src="cid:logo@cobalt.example.com" width="240" height="64" alt="Cobalt Coffee" style="display:block;border-radius:6px">
+<p style="margin:20px 0 8px">Thanks for your visit.</p>
+<table cellpadding="4" style="border-collapse:collapse;font-size:14px">
+<tr><td>Flat white, oat milk</td><td align="right">4.20</td></tr>
+<tr><td>Almond croissant</td><td align="right">3.10</td></tr>
+<tr><td style="border-top:1px solid #cbd2d9"><b>Total</b></td><td align="right" style="border-top:1px solid #cbd2d9"><b>7.30</b></td></tr>
+</table>
+</div>"#
+
+const VENUE_ASK: str = r##"<div dir="ltr">Hi Alex,<br><br>For the spring workshop we have two venues: the boathouse and the old library. Which one do you prefer?<br><br>Theo</div>"##
+
+const VENUE_REPLY: str = r##"<div dir="ltr">The library. It has a projector and quiet rooms for the breakout groups.<br><br>Alex</div><br><div class="gmail_quote gmail_quote_container"><div dir="ltr" class="gmail_attr">On Mon, 3 Nov 2026 at 10:12, Theo Brandt &lt;theo.brandt@example.com&gt; wrote:<br></div><blockquote class="gmail_quote" style="margin:0px 0px 0px 0.8ex;border-left:1px solid rgb(204,204,204);padding-left:1ex"><div dir="ltr">Hi Alex,<br><br>For the spring workshop we have two venues: the boathouse and the old library. Which one do you prefer?<br><br>Theo</div></blockquote></div>"##
+
+const VENUE_DONE: str = r##"<div dir="ltr">Good choice. I booked the library for 12 March, from 9:00 to 17:00. The catering comes at noon.<br><br>Theo</div><br><div class="gmail_quote gmail_quote_container"><div dir="ltr" class="gmail_attr">On Mon, 3 Nov 2026 at 11:40, Alex Morgan &lt;alex.morgan@example.com&gt; wrote:<br></div><blockquote class="gmail_quote" style="margin:0px 0px 0px 0.8ex;border-left:1px solid rgb(204,204,204);padding-left:1ex"><div dir="ltr">The library. It has a projector and quiet rooms for the breakout groups.<br><br>Alex</div><br><div class="gmail_quote"><div dir="ltr" class="gmail_attr">On Mon, 3 Nov 2026 at 10:12, Theo Brandt &lt;theo.brandt@example.com&gt; wrote:<br></div><blockquote class="gmail_quote" style="margin:0px 0px 0px 0.8ex;border-left:1px solid rgb(204,204,204);padding-left:1ex"><div dir="ltr">Hi Alex,<br><br>For the spring workshop we have two venues: the boathouse and the old library. Which one do you prefer?<br><br>Theo</div></blockquote></div></blockquote></div>"##
+
+const PHOTOS_REPLY: str = r##"<body style="overflow-wrap: break-word; -webkit-nbsp-mode: space; line-break: after-white-space;">Thanks, they look great. I will use two of them in the report.<div><br></div><div>Lena<br><div><br><blockquote type="cite"><div>On 4 Nov 2026, at 14:05, Alex Morgan &lt;alex.morgan@example.com&gt; wrote:</div><br class="Apple-interchange-newline"><div><div>Hi Lena,</div><div><br></div><div>Here are the photos from the kickoff. Use what you like.</div><div><br></div><div>Alex</div></div></blockquote></div><br></div></body>"##
+
+const BUDGET_REPLY: str = r##"<div class="elementToProof" style="font-family:Aptos,Calibri,Helvetica,sans-serif;font-size:12pt;color:rgb(0,0,0)">Approved. Please book the hours on project 4471.</div><div class="elementToProof" style="font-family:Aptos,Calibri,Helvetica,sans-serif;font-size:12pt;color:rgb(0,0,0)"><br>Marco</div><div id="appendonsend"></div><hr style="display:inline-block;width:98%" tabindex="-1"><div id="divRplyFwdMsg" dir="ltr"><font face="Calibri, sans-serif" style="font-size:11pt" color="#000000"><b>From:</b> Alex Morgan &lt;alex.morgan@example.com&gt;<br><b>Sent:</b> Wednesday, 5 November 2026 09:30<br><b>To:</b> Marco Anand &lt;marco.anand@example.com&gt;<br><b>Subject:</b> Budget for Q1</font><div>&nbsp;</div></div><div><div>Hi Marco,</div><div><br></div><div>Can you approve 40 hours for the design work in Q1?</div><div><br></div><div>Alex</div></div>"##
+
+const CHAIRS_FORWARD: str = r##"<div dir="ltr">Alex, this is the offer that I mentioned. What do you think?<br><br>Theo<br><br><div class="gmail_quote gmail_quote_container"><div dir="ltr" class="gmail_attr">---------- Forwarded message ---------<br>From: <strong class="gmail_sendername" dir="auto">Seatwell Sales</strong> <span dir="auto">&lt;sales@example.com&gt;</span><br>Date: Mon, 10 Nov 2026 at 08:15<br>Subject: Offer for the new office chairs<br>To: &lt;theo.brandt@example.com&gt;<br></div><br><br><div>Dear Theo,<br><br>Twelve chairs of the model Arc cost 3,480 EUR, with delivery in two weeks.<br><br>Seatwell Sales</div></div></div>"##
+
+/// A mail with a colored design. Its images are `data:` URLs, so it needs no network.
+const FESTIVAL: str = r##"<table width="100%" cellpadding="0" cellspacing="0" style="font-family:Helvetica,Arial,sans-serif;background:#ffffff;max-width:600px">
+<tr><td style="background:#1e1b4b;color:#ffffff;padding:18px 24px;font-size:20px;font-weight:bold">Harbor Lights Festival <span style="color:#fbbf24">&#9733;</span></td></tr>
+<tr><td><img id="photo" src="data:image/svg+xml;base64,PHN2ZyB4bWxucz0naHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmcnIHdpZHRoPSc2MDAnIGhlaWdodD0nMTYwJyB2aWV3Qm94PScwIDAgNjAwIDE2MCc+PGRlZnM+PGxpbmVhckdyYWRpZW50IGlkPSdzJyB4MT0nMCcgeTE9JzAnIHgyPScwJyB5Mj0nMSc+PHN0b3Agb2Zmc2V0PScwJyBzdG9wLWNvbG9yPScjZmY3YTU5Jy8+PHN0b3Agb2Zmc2V0PScxJyBzdG9wLWNvbG9yPScjZmZkMTY2Jy8+PC9saW5lYXJHcmFkaWVudD48L2RlZnM+PHJlY3Qgd2lkdGg9JzYwMCcgaGVpZ2h0PScxNjAnIGZpbGw9J3VybCgjcyknLz48Y2lyY2xlIGN4PSc0NzAnIGN5PSc3MCcgcj0nMzQnIGZpbGw9JyNmZmY0YzInLz48cmVjdCB5PScxMTInIHdpZHRoPSc2MDAnIGhlaWdodD0nNDgnIGZpbGw9JyMxZDRlZDgnLz48cmVjdCB4PSc0MCcgeT0nNjAnIHdpZHRoPSc0MCcgaGVpZ2h0PSc1MicgZmlsbD0nI2ZmMDAwMCcvPjxyZWN0IHg9JzkwJyB5PSc3MCcgd2lkdGg9JzQwJyBoZWlnaHQ9JzQyJyBmaWxsPScjMDBjMDAwJy8+PHJlY3QgeD0nMTQwJyB5PSc1MCcgd2lkdGg9JzQwJyBoZWlnaHQ9JzYyJyBmaWxsPScjMDAwMGZmJy8+PHJlY3QgeD0nMTkwJyB5PSc4MCcgd2lkdGg9JzQwJyBoZWlnaHQ9JzMyJyBmaWxsPScjZmZkMDAwJy8+PC9zdmc+" width="600" height="160" alt="The harbor at sunset" style="display:block;width:100%;height:auto"></td></tr>
+<tr><td style="padding:24px;color:#374151;font-size:15px;line-height:1.5">
+<h1 style="margin:0 0 8px;font-size:24px;color:#111827">Three nights of music by the water &#127926;</h1>
+<p style="margin:0 0 12px">Tickets for the summer festival are on sale now. Forty bands play on two stages at the old harbor.</p>
+<div style="background:#fef3c7;border-left:4px solid #f59e0b;padding:12px 16px;color:#92400e;margin:16px 0">The early bird price ends on Friday.</div>
+<a href="https://example.com/tickets" style="display:inline-block;background:#e11d48;color:#ffffff;padding:12px 28px;border-radius:6px;text-decoration:none;font-weight:bold">Get tickets</a>
+<p style="margin:16px 0 0">See the <a href="https://example.com/lineup" style="color:#2563eb">full line-up</a> and the <span style="color:#059669;font-weight:bold">green travel</span> options.</p>
+</td></tr>
+<tr><td id="night" style="background-image:url(data:image/svg+xml;base64,PHN2ZyB4bWxucz0naHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmcnIHdpZHRoPSc2MDAnIGhlaWdodD0nMTIwJyB2aWV3Qm94PScwIDAgNjAwIDEyMCc+PGRlZnM+PGxpbmVhckdyYWRpZW50IGlkPSduJyB4MT0nMCcgeTE9JzAnIHgyPScxJyB5Mj0nMSc+PHN0b3Agb2Zmc2V0PScwJyBzdG9wLWNvbG9yPScjMGYxNzJhJy8+PHN0b3Agb2Zmc2V0PScxJyBzdG9wLWNvbG9yPScjNmQyOGQ5Jy8+PC9saW5lYXJHcmFkaWVudD48L2RlZnM+PHJlY3Qgd2lkdGg9JzYwMCcgaGVpZ2h0PScxMjAnIGZpbGw9J3VybCgjbiknLz48Y2lyY2xlIGN4PSc1MjAnIGN5PSczMCcgcj0nMycgZmlsbD0nI2ZmZicvPjxjaXJjbGUgY3g9JzQ3MCcgY3k9JzYwJyByPScyJyBmaWxsPScjZmZmJy8+PGNpcmNsZSBjeD0nNTYwJyBjeT0nODAnIHI9JzInIGZpbGw9JyNmZmYnLz48L3N2Zz4=);background-size:cover;padding:28px 24px;color:#ffffff;font-size:18px;font-weight:bold">The camp site opens at noon on day one.</td></tr>
+<tr><td style="background:#f3f4f6;padding:16px 24px;color:#6b7280;font-size:12px">You get this mail because you signed up at example.com. <a href="https://example.com/unsubscribe" style="color:#6b7280">Unsubscribe</a></td></tr>
+</table>"##

@@ -1,0 +1,219 @@
+namespace fax.update
+
+const PLIST: str = "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict>\n<key>CFBundleIdentifier</key><string>io.github.dlhck.fax</string>\n<key>CFBundleShortVersionString</key><string>0.2.0</string>\n</dict></plist>"
+
+fn place(mut block: Vec<u8>, at: u64, bytes: [u8]) { for i in 0..bytes.len { block[at + i] = bytes[i] } }
+
+/// `n` as octal digits.
+fn digits(n: u64, width: u64) -> str {
+    let out: str = ""
+    let left = n
+    while out.len < width {
+        out = "${left % 8}$out"
+        left = left / 8
+    }
+    out
+}
+
+fn seal(mut block: Vec<u8>) {
+    place(mut block, 148, b"        ")
+    let sum: u64 = 0
+    for b in block { sum += b.to_u64() }
+    place(mut block, 148, std.bytes.of_str("${digits(sum, 6)}\0 "))
+}
+
+/// A ustar header block. `kind` is the type flag.
+fn tar_header(path: str, size: u64, mode: u64, kind: u8) -> Vec<u8> {
+    let block: Vec<u8> = Vec.filled(BLOCK, 0)
+    // A long path goes into the prefix field and the name field, split at its last slash.
+    let name = path.clone()
+    if path.len > 100 && fax.text.rfind(path, "/") is .Some(i) {
+        place(mut block, 345, std.bytes.of_str(path[0..i]))
+        name = path[i + 1..].clone()
+    }
+    place(mut block, 0, std.bytes.of_str(name))
+    place(mut block, 100, std.bytes.of_str("${digits(mode, 7)}\0"))
+    place(mut block, 108, std.bytes.of_str("${digits(0, 7)}\0"))
+    place(mut block, 116, std.bytes.of_str("${digits(0, 7)}\0"))
+    place(mut block, 124, std.bytes.of_str("${digits(size, 11)}\0"))
+    place(mut block, 136, std.bytes.of_str("${digits(0, 11)}\0"))
+    block[156] = kind
+    place(mut block, 257, b"ustar\0")
+    place(mut block, 263, b"00")
+    seal(mut block)
+    block
+}
+
+fn add(mut tar: Vec<u8>, bytes: [u8]) { for b in bytes { tar.push(b) } }
+
+fn directory(mut tar: Vec<u8>, path: str) { add(mut tar, tar_header(path, 0, 0o755, '5')) }
+
+fn file(mut tar: Vec<u8>, path: str, data: [u8], mode: u64) {
+    add(mut tar, tar_header(path, data.len, mode, '0'))
+    add(mut tar, data)
+    while tar.len() % BLOCK != 0 { tar.push(0) }
+}
+
+/// The two empty blocks at the end, and gzip.
+fn close_tar(tar: [u8]) -> Vec<u8> {
+    let all = tar.to_vec()
+    add(mut all, Vec.filled(1024, 0u8))
+    std.compress.gzip.compress(all)
+}
+
+/// A small app as `scripts/build-app` makes it.
+fn small_app() -> Vec<u8> {
+    let tar: Vec<u8> = []
+    directory(mut tar, "Fax.app/")
+    directory(mut tar, "Fax.app/Contents/")
+    file(mut tar, "Fax.app/Contents/Info.plist", std.bytes.of_str(PLIST), 0o644)
+    directory(mut tar, "Fax.app/Contents/MacOS/")
+    file(mut tar, "Fax.app/Contents/MacOS/Fax", b"binary", 0o755)
+    close_tar(tar)
+}
+
+/// The top directory and one file.
+fn with_file(path: str) -> Vec<u8> {
+    let tar: Vec<u8> = []
+    directory(mut tar, "Fax.app/")
+    file(mut tar, path, b"x", 0o644)
+    close_tar(tar)
+}
+
+/// The reason why the archive is refused.
+fn refusal(archive: [u8]) -> str needs { std.sys.Host } fails { std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("fax-archive")?
+    defer dir.close_quiet()
+    let into = std.path.join(dir.path(), "into")
+    std.sys.Fs.make_dir_all(into)?
+    let text = match try extract(archive, into) { .Ok(_) => "accepted", .Err(e) => e.text.clone() }
+    // Nothing went outside the directory.
+    if std.sys.Fs.exists(std.path.join(dir.path(), "evil"))? { return "wrote outside" }
+    text
+}
+
+test "a good archive unpacks with its modes" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("fax-archive")?
+        defer dir.close_quiet()
+        let app = extract(small_app(), dir.path())?
+        assert app == std.path.join(dir.path(), "Fax.app")
+        assert std.sys.Fs.read_text("$app/Contents/MacOS/Fax")? == "binary"
+        assert std.sys.Fs.stat("$app/Contents/MacOS/Fax")?.mode & 0o777 == 0o755
+        assert std.sys.Fs.stat("$app/Contents/Info.plist")?.mode & 0o777 == 0o644
+        assert std.sys.Fs.stat("$app/Contents")?.mode & 0o777 == 0o755
+        assert bundle_info(app)? == ("0.2.0", "io.github.dlhck.fax")
+    }
+}
+
+test "a file larger than one step unpacks completely" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("fax-archive")?
+        defer dir.close_quiet()
+        let data: Vec<u8> = []
+        let x: u32 = 7
+        for i in 0..200_001 {
+            x = (x * 1103 + 12345) % 65_536
+            data.push((x / 256).to_u8())
+        }
+        let tar: Vec<u8> = []
+        directory(mut tar, "Fax.app/")
+        file(mut tar, "Fax.app/x", data, 0o644)
+        file(mut tar, "Fax.app/y", b"after", 0o644)
+        let app = extract(close_tar(tar), dir.path())?
+        assert std.sys.Fs.read("$app/x")? == data
+        assert std.sys.Fs.read_text("$app/y")? == "after"
+    }
+}
+
+test "hostile paths are refused" {
+    provide { std.sys.Host } {
+        let bad: Vec<str> = ["/tmp/evil", "Fax.app/../evil", "Fax.app/./x", "Fax.app//x", "Other.app/x", "evil", "Fax.appx/x"]
+        for path in bad { assert refusal(with_file(path))?.contains("outside") }
+        // The longest path that ustar holds: 155 + 1 + 100 bytes.
+        assert refusal(with_file("Fax.app/${"a".repeat(147)}/${"b".repeat(100)}"))?.contains("too long")
+    }
+}
+
+test "links and special entries are refused" {
+    provide { std.sys.Host } {
+        for kind in b"213x" {
+            let tar: Vec<u8> = []
+            directory(mut tar, "Fax.app/")
+            add(mut tar, tar_header("Fax.app/link", 0, 0o777, kind))
+            assert refusal(close_tar(tar))?.contains("link or a special file")
+        }
+    }
+}
+
+test "a path that is not UTF-8 is refused" {
+    provide { std.sys.Host } {
+        let header = tar_header("Fax.app/x", 0, 0o644, '0')
+        header[8] = 0xff
+        seal(mut header)
+        assert refusal(close_tar(header))?.contains("not UTF-8")
+    }
+}
+
+test "a duplicate, a bad checksum and a short file are refused" {
+    provide { std.sys.Host } {
+        let twice: Vec<u8> = []
+        directory(mut twice, "Fax.app/")
+        file(mut twice, "Fax.app/x", b"one", 0o644)
+        file(mut twice, "Fax.app/x", b"two", 0o644)
+        assert refusal(close_tar(twice))?.contains("two entries")
+
+        let changed = tar_header("Fax.app/", 0, 0o755, '5')
+        changed[0] = 'G'
+        assert refusal(close_tar(changed))?.contains("checksum")
+
+        // The size says 100 bytes, and the archive ends after 3.
+        let short = tar_header("Fax.app/", 0, 0o755, '5')
+        add(mut short, tar_header("Fax.app/x", 100, 0o644, '0'))
+        add(mut short, b"abc")
+        assert refusal(std.compress.gzip.compress(short))?.contains("shorter than its size")
+
+        assert refusal(std.compress.gzip.compress(tar_header("Fax.app/", 0, 0o755, '5')))?.contains("ends early")
+        assert refusal(b"not an archive")?.contains("ends early")
+        let whole = small_app()
+        assert refusal(whole[0..whole.len() / 2])? != "accepted"
+    }
+}
+
+test "the limits hold" {
+    provide { std.sys.Host } {
+        // The size field says more than the limit. No data is needed to refuse it.
+        let big = tar_header("Fax.app/", 0, 0o755, '5')
+        add(mut big, tar_header("Fax.app/big", UNPACKED_LIMIT + 1, 0o644, '0'))
+        assert refusal(std.compress.gzip.compress(big))?.contains("unpacks to more")
+
+        let many = tar_header("Fax.app/", 0, 0o755, '5')
+        for i in 0..ENTRY_LIMIT { directory(mut many, "Fax.app/$i") }
+        assert refusal(close_tar(many))?.contains("more than")
+    }
+}
+
+test "an archive without the app or with a file before its folder is refused" {
+    provide { std.sys.Host } {
+        let orphan: Vec<u8> = []
+        file(mut orphan, "Fax.app/x", b"x", 0o644)
+        assert refusal(close_tar(orphan))?.contains("Cannot write")
+        assert refusal(close_tar(b""))?.contains("no Fax.app")
+    }
+}
+
+test "the plist reader takes only plain strings" {
+    assert plist_string(PLIST, "CFBundleShortVersionString") == .Some("0.2.0")
+    assert plist_string(PLIST, "CFBundleName") is .None
+    assert plist_string("<key>CFBundleIdentifier</key><integer>1</integer>", "CFBundleIdentifier") is .None
+    assert plist_string("<key>A</key><string>a&amp;b</string>", "A") is .None
+}
+
+/// The Info.plist of `scripts/build-app` has document types with nested keys after the version and
+/// the bundle id. The update reads the values at the top.
+test "the plist reader takes a plist with document types as build-app writes it" {
+    let plist = PLIST.replace("</dict></plist>", "<key>UTExportedTypeDeclarations</key><array><dict><key>UTTypeTagSpecification</key><dict><key>public.filename-extension</key><array><string>faxsetup</string></array></dict></dict></array></dict></plist>")
+    assert plist.contains("<string>faxsetup</string>")
+    assert plist_string(plist, "CFBundleShortVersionString") == .Some("0.2.0")
+    assert plist_string(plist, "CFBundleIdentifier") == .Some("io.github.dlhck.fax")
+}

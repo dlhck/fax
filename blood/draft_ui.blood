@@ -1,0 +1,320 @@
+/// The drafts in the app: the Drafts view, a draft that opens in the composer, the question before
+/// a draft goes, and the answers of `fax.draft_work`. The jobs are in `draft_jobs.blood`.
+namespace fax.draft_ui
+
+/// How long a notice with Open shows, in seconds.
+const OPEN_TIME: i64 = 30
+const TICK: std.time.Duration = std.time.Duration { ns: 1_000_000_000 }
+
+pub struct Part {
+    jobs: std.Map<u64, Job> = []
+    /// The number of the last job.
+    next: u64 = 0
+    /// The jobs that asked the reply box for its content, in the order of the answers.
+    reply_asks: Vec<u64> = []
+    /// A timer for the next tick runs.
+    ticking: bool = false
+    /// The number of drafts, for the sidebar.
+    pub count: u64 = 0
+    /// The threads whose drafts the user wants to delete, while Fax asks.
+    pub confirm: Option<Vec<str>> = .None
+    /// The time of the Undo Send hold in seconds. 0 is off.
+    pub undo_send: u64 = 0
+    pub held: fax.hold.Records = fax.hold.Records {}
+    pub demo: fax.draft_work.Demo = fax.draft_work.Demo {}
+    /// The work of demo mode, and the answers for `after`.
+    queue: Vec<fax.draft_work.Work> = []
+    pub answers: Vec<fax.draft_work.Event> = []
+    /// The holds that need a timer, with their seconds.
+    holds: Vec<(u64, fax.hold.State, i64)> = []
+}
+
+/// What the button of a notice about a sent message does.
+@derive(Copy, Eq, Show)
+pub enum Reopen {
+    /// Stop the send of this job in the hold.
+    Undo(u64),
+    /// Open the message of this job, whose send failed.
+    Open(u64),
+    /// Open the Drafts view, after a hold that the app did not finish.
+    Drafts,
+    /// Cancel the schedule of the message of the notice and open it.
+    Unschedule,
+    /// Open the scheduled message of the notice, which changed in a different client.
+    Scheduled,
+}
+
+/// The key `z` is for the notice, not `o`.
+pub fn Reopen.undoes(r: Reopen) -> bool { r is .Undo(_) || r is .Unschedule }
+
+pub enum Msg {
+    /// A second passed for this session.
+    Tick(u64),
+    /// The hold `state` of a job of this session ended.
+    Release { session: u64, id: u64, state: fax.hold.State },
+    /// The button of the notice.
+    Reopen,
+    /// Open the draft with this message. `edit` can open it in the reply box.
+    Open { message: str, edit: bool },
+    /// Ask before the drafts of these threads go.
+    AskDiscard(Vec<str>),
+    Cancel,
+    Confirm,
+    /// The setting "Undo send".
+    UndoSeconds(u64),
+    /// A step of a scene.
+    Demo(Step),
+}
+
+pub fn view() -> fax.views.View { .Label(fax.gmail.DRAFT) }
+
+pub fn update(mut s: fax.app.State, m: Msg, mut cmds: ui.Cmds<fax.app.Msg>) needs { fax.app.World } {
+    match m {
+        .Tick(session) => { let _ = fax.account_ui.of_session(mut s, session, { mut s => s.drafts.ticking = false; tick(mut s); after(mut s, mut cmds) }) }
+        .Release { session, id, state } => { let _ = fax.account_ui.of_session(mut s, session, { mut s => release(mut s, id, state); after(mut s, mut cmds) }) }
+        .Reopen => fax.unified.with_notice(mut s, { mut s => reopen(mut s, mut cmds) })
+        .Open { message, edit } => open_draft(mut s, .None, .Some(message.clone()), edit)
+        .AskDiscard(threads) => if !threads.is_empty() { s.drafts.confirm = .Some(threads.clone()) }
+        .Cancel => s.drafts.confirm = .None
+        .Confirm => confirm_discard(mut s)
+        .UndoSeconds(seconds) => if fax.settings.save(mut s, "undo_send_seconds", std.json.Value.from_u64(seconds)) {
+            s.drafts.undo_send = seconds
+            for o in mut s.accounts.hub.others { o.drafts.undo_send = seconds }
+        }
+        .Demo(step) => play_step(mut s, step)
+    }
+}
+
+/// Load what the session needs. A hold that the last run did not finish shows a notice.
+pub fn start(mut s: fax.app.State) needs { fax.app.World } {
+    s.drafts.undo_send = fax.hold.seconds(s.config.undo_send_seconds)
+    s.drafts.held = fax.hold.load(s.session.account)
+    load_count(mut s)
+    unsent_at_start(mut s)
+}
+
+fn unsent_at_start(mut s: fax.app.State) needs { fax.app.World } {
+    let count = s.drafts.held.take().len()
+    if count == 0 { return }
+    s.tell_for(if count == 1 { "A message was not sent. It is in Drafts" } else { "$count messages were not sent. They are in Drafts" }, .Some(.Drafts), OPEN_TIME)
+}
+
+/// Forget the drafts of the account. The record of the holds belongs to it.
+pub fn end(mut s: fax.app.State) needs { fax.app.World } {
+    let _ = s.drafts.held.take()
+    s.drafts = Part { next: s.drafts.next }
+}
+
+/// Runs after each message: do the work of demo mode, take the answers and start the timers.
+pub fn after(mut s: fax.app.State, mut cmds: ui.Cmds<fax.app.Msg>) needs { fax.app.World } {
+    while !s.drafts.queue.is_empty() || !s.drafts.answers.is_empty() {
+        for work in std.mem.take(mut s.drafts.queue) {
+            let demo = std.mem.take(mut s.drafts.demo)
+            let answer = fax.draft_work.perform_demo(mut demo, work)
+            s.drafts.demo = demo
+            s.drafts.answers.push(answer)
+        }
+        for answer in std.mem.take(mut s.drafts.answers) { take(mut s, answer, mut cmds) }
+    }
+    let session = s.session.number
+    for (id, state, seconds) in std.mem.take(mut s.drafts.holds) { cmds.after(std.time.seconds(seconds), .Drafts(.Release { session, id, state })) }
+    if !s.drafts.ticking && !s.drafts.jobs.is_empty() {
+        s.drafts.ticking = true
+        cmds.after(TICK, .Drafts(.Tick(session)))
+    }
+    show_state(mut s)
+}
+
+/// Show the save state in the composer and in the reply box.
+fn show_state(mut s: fax.app.State) needs { fax.app.World } {
+    s.reply.saved = .None
+    if job_of(s, .Reply) is .Some(id) && s.drafts.jobs.get_view(id) is .Some(j) { s.reply.saved = j.autosave.shown.text(std.sys.Clock.now()) }
+    let .Some(id) = job_of(s, .Composer(s.composer.number)) else { return }
+    let .Some(j) = s.drafts.jobs.get_view(id) else { return }
+    let text = j.autosave.shown.text(std.sys.Clock.now())
+    let has_draft = j.autosave.known != fax.autosave.Known {}
+    fax.composer_ui.with(mut s) { mut c => c.set_saved(text, has_draft) }
+}
+
+fn take(mut s: fax.app.State, answer: fax.draft_work.Event, mut cmds: ui.Cmds<fax.app.Msg>) needs { fax.app.World } {
+    match answer {
+        .Saved { job, message, result } => saved(mut s, job, message, result)
+        .Sent { job, result, unsent } => sent(mut s, job, result, unsent)
+        .Discarded { message, error } => {
+            if error is .Some(e) { s.mail.status = "Draft not discarded: ${e.text()}"; return }
+            if message is .Some(m) { remove_draft_messages(mut s, [m.clone()]) }
+            s.mail.status = "Draft discarded"
+            load_count(mut s)
+        }
+        .Deleted { count, done, error } => {
+            if error is .Some(e) { s.mail.status = "Drafts not discarded: ${e.text()}" } else {
+                remove_draft_messages(mut s, done)
+                s.mail.status = if count == 1 { "Draft discarded" } else { "$count drafts discarded" }
+            }
+            load_count(mut s)
+        }
+        .Opened { result, edit } => match result {
+            .Ok(opened) => if edit && fits_reply_box(s, opened) { show_reply_draft(mut s, opened, mut cmds) } else { let _ = show_opened(mut s, opened, fax.autosave.Known.of(opened.reference), true, mut cmds) }
+            .Err(e) => s.mail.status = "Draft not opened: ${e.text()}"
+        }
+        .Count(count) => if count is .Some(n) { s.drafts.count = n }
+        .Prepared { id, result } => fax.outbox_ui.prepared(mut s, id, result)
+        .Posted { draft, error } => fax.outbox_ui.posted(mut s, draft, error)
+        .Read { draft, result } => fax.later_ui.read(mut s, draft, result)
+        .DraftSent { draft, error } => fax.later_ui.sent(mut s, draft, error)
+        .Summary { draft, found } => fax.later_ui.summary(mut s, draft, found)
+    }
+}
+
+// ---- a draft in the composer ----
+
+/// Open a draft in the composer: by draft id, or by the id of its message.
+pub fn open_draft(mut s: fax.app.State, draft: Option<str>, message: Option<str>, edit: bool) {
+    if !has_store(s) { return }
+    if s.composer.composer is .Some(_) { s.mail.status = "Close the open message first"; return }
+    s.mail.status = "Opening the draft…"
+    ask(mut s, .Open { draft: draft.clone(), message: message.clone(), edit })
+}
+
+/// "Edit draft" in the mail of the thread.
+pub fn edit(mut s: fax.app.State, message: str) { open_draft(mut s, .None, .Some(message.clone()), true) }
+
+/// The original of a draft that answers a message: the headers that the answer needs. The thread of
+/// the original can be closed, so the draft gives them.
+fn original_of(opened: fax.gmail.Opened) -> fax.gmail.Message {
+    let references = opened.message.references.trim()
+    fax.gmail.Message {
+        id: "", attachments: [], rfc_id: opened.in_reply_to.clone()
+        references: (fax.text.strip_suffix(references, opened.in_reply_to) ?? references).trim()
+        ..opened.message.clone()
+    }
+}
+
+/// Show an opened draft in the composer. `known` is what Fax knows about its Gmail draft. With
+/// `baseline`, a close without a change saves nothing. The result is the job of the composer.
+pub fn show_opened(mut s: fax.app.State, opened: fax.gmail.Opened, known: fax.autosave.Known, baseline: bool, mut cmds: ui.Cmds<fax.app.Msg>) -> Option<u64>
+    needs { fax.app.World } {
+    if s.composer.composer is .Some(_) { return .None }
+    let content = match try fax.drafts.content(opened) { .Ok(c) => c.clone(), .Err(e) => { s.mail.status = "Draft not opened: $e"; return .None } }
+    // A change of a scheduled message would stop its send. Gmail web also cancels the schedule when
+    // the user opens the message.
+    let _ = fax.later_ui.unschedule(mut s, opened.reference.id)
+    let kind = content.marker.kind
+    if kind is .None && !opened.in_reply_to.is_empty() { kind = .Some(.Reply) }
+    let files = fax.attach.forwarded(opened.message.id, content.files)
+    if s.is_demo() { for f in mut files { if f.source is .Loading { .. } { f.source = .Bytes(fax.demo.file_bytes(f.size)) } } }
+    let answer: Option<fax.send.Answer> = .None
+    if kind is .Some(k) { answer = .Some(fax.send.Answer { thread_id: opened.reference.thread_id.clone(), message: original_of(opened), kind: k }) }
+    fax.composer_ui.update(mut s, .Draft(fax.composer_ui.Draft { content: content.clone(), files: files.clone(), answer }), mut cmds)
+    let .Some(id) = composer_job(mut s) else { return .None }
+    change(mut s, id) { mut j =>
+        j.autosave = fax.autosave.Autosave.of(known)
+        if baseline { j.autosave.shown = .Saved }
+        j.marker = fax.drafts.Marker { kind, ..content.marker.clone() }
+        j.baseline = baseline
+        j.autosave.start()
+    }
+    if s.session.on {
+        for a in content.files {
+            if a.body is .Id(_) { s.work.push(.Attachment { composer: s.composer.number, message: opened.message.id.clone(), file: a.clone() }) }
+        }
+    }
+    s.mail.status = ""
+    // The content as opened, so that a close without a change saves nothing.
+    fax.composer_ui.snapshot(mut s)
+    .Some(id)
+}
+
+/// The button of the notice, `z` or `o`.
+fn reopen(mut s: fax.app.State, mut cmds: ui.Cmds<fax.app.Msg>) needs { fax.app.World } {
+    let .Some(n) = s.notice else { return }
+    let .Some(what) = n.reopen else { return }
+    match what {
+        .Undo(id) => undo_send(mut s, id, mut cmds)
+        .Open(id) => undo_send(mut s, id, mut cmds)
+        .Drafts => { s.notice = .None; s.show(view()) }
+        .Unschedule => fax.later_ui.reopen(mut s)
+        .Scheduled => fax.later_ui.reopen(mut s)
+    }
+}
+
+/// `z`: the notice undoes a send. The result is false when the notice is about an action.
+pub fn undo(mut s: fax.app.State, mut cmds: ui.Cmds<fax.app.Msg>) -> bool needs { fax.app.World } {
+    let mine = if s.notice is .Some(n) { if n.reopen is .Some(r) { r.undoes() } else { false } } else { false }
+    if mine { reopen(mut s, mut cmds) }
+    mine
+}
+
+// ---- the discard in the list ----
+
+/// The user said yes: delete the drafts of the threads permanently.
+fn confirm_discard(mut s: fax.app.State) {
+    let .Some(threads) = s.drafts.confirm.take() else { return }
+    if !has_store(s) { return }
+    let messages: Vec<str> = []
+    for id in threads {
+        let .Some(x) = s.mail.data.get_view(id) else { continue }
+        for m in x.thread.messages { if m.is_draft() { messages.push(m.id.clone()) } }
+    }
+    s.mail.status = "Discarding…"
+    ask(mut s, .Delete { messages })
+}
+
+/// Take discarded drafts out of their threads, and a thread without messages out of the list.
+fn remove_draft_messages(mut s: fax.app.State, messages: Vec<str>) needs { fax.app.World } {
+    for id in s.mail.data.keys() { let _ = s.mail.data.modify(id) { mut x => x.thread.messages.retain({ m => !messages.contains(m.id) }) } }
+    s.mail.data.retain({ _id, x => !x.thread.messages.is_empty() })
+    if s.fixture is .Some(_) {
+        let all = s.fixture.take() ?? []
+        for t in mut all { t.messages.retain({ m => !messages.contains(m.id) }) }
+        all.retain({ t => !t.messages.is_empty() })
+        s.fixture = .Some(all)
+    }
+    let kept: Vec<fax.gmail.ThreadRef> = []
+    for r in s.mail.listed { if s.mail.data.contains(r.id) { kept.push(r.clone()) } }
+    s.mail.listed = kept
+    if s.mail.selected.clone() is .Some(id) && !s.mail.data.contains(id) { s.mail.selected = .None }
+    s.page += 1
+    s.refresh(.None)
+}
+
+/// Escape. The result is true when something closed.
+pub fn close(mut s: fax.app.State) -> bool { s.drafts.confirm.take() is .Some(_) }
+
+/// The question is over the list, not over the mail.
+pub fn covers(_s: fax.app.State) -> bool { false }
+
+/// The keys while no dialog is open and a list shows.
+pub fn keys(s: fax.app.State, mut v: ui.View<fax.app.Msg>) {
+    if fax.unified.notice(s) is .Some(n) { if n.reopen is .Some(r) { if !r.undoes() { v.key(.Char { ch: 'o' }, ui.Mods {}, .Drafts(.Reopen)) } } }
+    if s.view != view() { return }
+    let selected = fax.select_ui.threads(s).map({ t => t.id.clone() })
+    if selected.is_empty() { if s.mail.selected is .Some(id) { selected.push(id.clone()) } }
+    fax.draw.typed(mut v, '#', .Drafts(.AskDiscard(selected)))
+    let .Some(t) = s.thread() else { return }
+    if t.draft() is .Some(at) { v.key(.Enter, ui.Mods {}, .Drafts(.Open { message: t.messages[at].id.clone(), edit: false })) }
+}
+
+/// The question of a discard in the list, where the notice shows.
+pub fn draw(s: fax.app.State, palette: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    let .Some(threads) = s.drafts.confirm else { return }
+    let p = fax.draw.over(palette, palette.menu)
+    fax.draw.over_list(s, p, mut v, "discard", 12.0, true) { mut v =>
+        let n = threads.len()
+        fax.draw.text(mut v, "text", if n == 1 { "Delete this draft permanently?" } else { "Delete $n drafts permanently?" }, fax.draw.Ink { color: p.text })
+        fax.control.button(mut v, p, "cancel", fax.control.Button { label: "Cancel", look: .Ghost, small: true }, .Drafts(.Cancel))
+        fax.control.button(mut v, p, "confirm", fax.control.Button { label: "Discard", look: .Destructive, small: true }, .Drafts(.Confirm))
+    }
+}
+
+/// The row "Undo send" of the settings page.
+pub fn settings(s: fax.app.State, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    let help = "After ⌘↵, Fax waits this long before it sends, and Z takes the message back. Fax does not send it if it quits in this time."
+    fax.settings.row(mut v, p, fax.settings.Row { icon: "undo-2", title: "Undo send", help }, { mut v =>
+        fax.control.segments(mut v, p, "seconds", { mut v =>
+            for n in fax.hold.CHOICES {
+                fax.control.segment(mut v, p, if n == 0 { "Off" } else { "$n s" }, n == s.drafts.undo_send, .Drafts(.UndoSeconds(n)), { mut _v => () })
+            }
+        })
+    }, { mut _v => () })
+}

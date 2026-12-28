@@ -1,0 +1,22 @@
+namespace fax.scenes
+
+/// Draw the window without a real one.
+pub fn drawn(s: fax.app.State) {
+    let w = ui.Scene.open<fax.app.Msg>(64, 1280.0, 800.0)
+    let _ = w.step_with(s, mut ui.FakeShell {}, ui.OutlineText {}, { s, mut v => fax.draw.draw(s, mut v) })
+}
+
+test "each scene plays and draws" {
+    provide { fax.app.Fake } {
+        let all: Vec<str> = []
+        for name in NAMES { all.push(name.clone()) }
+        for name in WRITE_NAMES { all.push(name.clone()) }
+        for name in all {
+            let s = fax.app.State.demo()
+            fax.app.play(mut s, steps(name))
+            drawn(s)
+        }
+        for i in 1..NAMES.len() { assert NAMES[i - 1] < NAMES[i] }
+        for i in 1..WRITE_NAMES.len() { assert WRITE_NAMES[i - 1] < WRITE_NAMES[i] }
+    }
+}

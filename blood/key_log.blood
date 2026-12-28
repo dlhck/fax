@@ -1,0 +1,90 @@
+/// A diagnostic for the keys that edit and move the caret. With the environment variable
+/// `FAX_KEY_LOG`, the app writes one line to stderr for each key down of these keys, and one line
+/// when a web view gets one of their characters as text.
+///
+/// A line contains no character of a text key and no text of the editor: only key codes of keys
+/// that do not type text, flags, states and class names.
+namespace fax.key_log
+
+/// The key codes of the keys that do not type text: Return, Tab, Delete, Escape, Enter, Home,
+/// Page Up, Forward Delete, End, Page Down and the four arrow keys.
+const KEYS: [u16; 14] = [36, 48, 51, 53, 76, 115, 116, 117, 119, 121, 123, 124, 125, 126]
+
+/// `NSEventTypeKeyDown`.
+const KEY_DOWN: u64 = 10
+
+pub fn on() -> bool needs { std.sys.Env } { std.sys.Env.var("FAX_KEY_LOG") is .Some(_) }
+
+/// A key event of the window, and what each part of the app did with it.
+pub struct Key {
+    /// The `NSEventType`.
+    pub kind: u64
+    pub code: u16
+    pub flags: u64
+    /// `.None` when the event has no window: then nothing has the first responder.
+    pub window_key: Option<bool>
+    pub active: bool
+    /// The class of the first responder. Empty when there is none.
+    pub responder: str
+    /// The result of `performKeyEquivalent:` of the window. `.None` when it was not asked.
+    pub equivalent: Option<bool>
+    /// What the UI of Blood did with the key. `.None` when it did not get it.
+    pub ui: Option<str>
+}
+
+/// The line of a key down of a key in `KEYS`. `.None` for each other event.
+pub fn Key.line(k: Key) -> Option<str> {
+    if k.kind != KEY_DOWN { return .None }
+    let watched = false
+    for code in KEYS { if code == k.code { watched = true } }
+    if !watched { return .None }
+    let responder: str = if k.window_key is .None { "no window" } else if k.responder.is_empty() { "none" } else { k.responder.clone() }
+    let equivalent = match k.equivalent { .Some(yes) => if yes { "yes" } else { "no" }, .None => "not asked" }
+    let ui = k.ui.clone() ?? "did not get it"
+    .Some("fax key: code ${k.code} flags 0x${hex(k.flags, 1, .Lower)} window-key ${k.window_key ?? false} app-active ${k.active} first-responder $responder key-equivalent $equivalent gpui $ui")
+}
+
+/// The key of a text of `key_log_mac.m`: `sent/equivalent/code/flags/window key/active/responder`.
+pub fn from_hook(text: str) -> Option<Key> {
+    let parts = text.split("/")
+    if parts.len() != 7 { return .None }
+    let n: Vec<i64> = []
+    for i in 0..6 {
+        let value: Option<i64> = try std.num.parse_i64(parts[i])
+        n.push(value ?? 0)
+    }
+    .Some(Key {
+        kind: KEY_DOWN, code: n[2].to_u16(), flags: n[3].to_u64(), window_key: answer(n[4]), active: n[5] == 1,
+        responder: parts[6].clone(), equivalent: answer(n[1]), ui: if n[0] == 1 { .None } else { .Some("got it") },
+    })
+}
+
+/// A negative number is no answer.
+fn answer(n: i64) -> Option<bool> { if n < 0 { .None } else { .Some(n == 1) } }
+
+/// The line of a text that a web view of the class `class` gets. `.None` when it is typed text.
+pub fn text_line(text: [u16], class: str) -> Option<str> {
+    let code = key_character(text)?
+    .Some("fax key: insertText U+${hex(code.to_u64(), 4, .Upper)} to $class")
+}
+
+/// The code of a text of one UTF-16 unit that is a control character, U+007F or a function key
+/// character of AppKit (U+F700 to U+F7FF). `.None` for each other text, so that the log never
+/// shows typed text.
+fn key_character(text: [u16]) -> Option<u16> {
+    if text.len != 1 { return .None }
+    let code = text[0]
+    if code < 0x20 || code == 0x7f || (code >= 0xf700 && code <= 0xf7ff) { .Some(code) } else { .None }
+}
+
+fn hex(n: u64, width: u64, case: std.enc.Case) -> str {
+    let out: str = ""
+    let rest = n
+    let count: u64 = 0
+    while rest > 0 || count < width {
+        out = "${std.text.from_utf8_lossy([std.enc.hex_digit_in(rest % 16, case)])}$out"
+        rest /= 16
+        count += 1
+    }
+    out
+}

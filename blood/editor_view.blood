@@ -1,0 +1,212 @@
+/// The web views of the editors: the body of the composer, the reply box and the dialog of a
+/// signature (`editor_mac.m`).
+namespace fax.editor_view
+
+pub struct Part {
+    /// The editor that must have the keys, or `.None` for the window of Blood.
+    pub keys: Option<fax.editor.Kind> = .None
+    /// Counts the wishes for the keys, so that the window loop does each one once.
+    pub turn: u64 = 0
+    /// An image of each page while something of Blood is over it.
+    pub stills: [Option<ui.ImageId>; 3] = [.None, .None, .None]
+    /// Open the panel that chooses files for this editor.
+    pub attach: Option<fax.editor.Kind> = .None
+}
+
+extern service Views {
+    fn run(slot: u32, script: [u8]) = "fax_editor_run"
+    fn close(slot: u32) = "fax_editor_close"
+    fn place(slot: u32, x: f32, y: f32, w: f32, h: f32) = "fax_editor_place"
+    fn hide(slot: u32) = "fax_editor_hide"
+    fn focus(slot: u32) = "fax_editor_focus"
+    /// Give the keys to the view of Blood, if a page has them.
+    fn blur() = "fax_editor_blur"
+    fn message_size() -> u64 = "fax_editor_message_size"
+    fn message_slot() -> u32 = "fax_editor_message_slot"
+    fn message_take(mut out: [u8]) = "fax_editor_message_take"
+    /// 1 when the page can show.
+    fn ready(slot: u32) -> u32 = "fax_editor_ready"
+    /// As `fax.web.Web.take_still`.
+    fn take_still(slot: u32) = "fax_editor_take_still"
+    fn still_width(slot: u32) -> u32 = "fax_editor_still_width"
+    fn still_height(slot: u32) -> u32 = "fax_editor_still_height"
+    fn still_copy(slot: u32, mut out: [u8]) = "fax_editor_still_copy"
+    fn attach(slot: u32) = "fax_editor_attach"
+}
+
+fn at(kind: fax.editor.Kind) -> u64 { match kind { .Compose => 0, .Reply => 1, .Signature => 2 } }
+
+/// The page of an editor. Each account has its own ones, so its text stays while another account shows.
+pub fn slot(s: fax.app.State, kind: fax.editor.Kind) -> u32 { s.session.account.number * 3 + at(kind).to_u32() }
+
+const KINDS: [fax.editor.Kind; 3] = [fax.editor.Kind.Compose, fax.editor.Kind.Reply, fax.editor.Kind.Signature]
+
+/// The place of a page in the window: x, y, width and height.
+@derive(Copy, Eq)
+pub struct Frame { pub x: f32, pub y: f32, pub w: f32, pub h: f32 }
+
+/// The next message of a page. `front` is the account that shows.
+pub fn next_message(front: fax.accounts.Account) -> Option<fax.app.Msg> needs { Views } {
+    let size = Views.message_size()
+    if size == 0 { return .None }
+    let slot = Views.message_slot()
+    let kind = KINDS[(slot % 3).to_u64()]
+    let bytes: Vec<u8> = Vec.filled(size, 0)
+    Views.message_take(mut bytes.items.slice_mut(0, size))
+    let text: Option<str> = try std.text.from_utf8_slice(bytes)
+    if slot / 3 == front.number { .Some(.Editor { kind, text: text ?? "" }) } else { .Some(.Accounts(.Editor { account: fax.accounts.Account { number: slot / 3 }, kind, text: text ?? "" })) }
+}
+
+/// What the web views show now.
+pub struct Shown {
+    /// The number of the composer whose page is open, or 0, for each account.
+    composers: std.Map<u32, u64> = []
+    /// The account that shows.
+    account: u32 = 0
+    turn: u64 = 0
+    /// The page that got the keys.
+    keys: Option<fax.editor.Kind> = .None
+    asked: [bool; 3] = [false, false, false]
+}
+
+/// Close the pages that have no editor, and run the scripts of the others. The result is the number of
+/// the open composer.
+fn prepare(shown: Shown, mut s: fax.app.State) -> u64 needs { Views } {
+    let composer = if s.composer.composer is .Some(_) { s.composer.number } else { 0 }
+    if (shown.composers.get_cloned(s.session.account.number) ?? 0) != composer { Views.close(slot(s, .Compose)) }
+    if s.signatures.edit is .None { Views.close(slot(s, .Signature)) }
+    for kind in KINDS {
+        let scripts: Vec<str> = []
+        with(mut s, kind) { mut e => scripts = std.mem.take(mut e.scripts) }
+        for script in scripts { Views.run(slot(s, kind), std.bytes.of_str(script)) }
+    }
+    composer
+}
+
+/// Does in the web views what the state wants. `frames` has the places of the pages from the last drawing.
+pub fn Shown.show(mut shown: Shown, mut s: fax.app.State, frames: [Option<Frame>; 3], mut r: ui.app.Runner<ui.app.Main, fax.app.Msg>) needs { Views, ui.WindowHost } {
+    let account = s.session.account.number
+    if shown.account != account {
+        for i in 0..3u32 { Views.hide(shown.account * 3 + i) }
+        shown.asked = [false, false, false]
+        shown.account = account
+    }
+    let live: std.Map<u32, u64> = []
+    live.insert(account, prepare(shown, mut s))
+    for o in mut s.accounts.hub.others { live.insert(o.session.account.number, prepare(shown, mut o)) }
+    shown.composers.for_each { number, _ => if !live.contains(number) { for i in 0..3u32 { Views.close(number * 3 + i) } } }
+    shown.composers = live
+    for kind in KINDS {
+        let i = at(kind)
+        let at = slot(s, kind)
+        let covered = frames[i] is .Some(_) && covers(s, kind)
+        if !covered {
+            shown.asked[i] = false
+            if s.editors.stills[i] is .Some(image) {
+                r.with_window(ui.app.MAIN) { mut w => w.release_image(image) }
+                s.editors.stills[i] = .None
+                r.invalidate(ui.app.MAIN)
+            }
+        }
+        let .Some(f) = frames[i] else { Views.hide(at); continue }
+        if s.editors.stills[i] is .Some(_) { Views.hide(at); continue }
+        Views.place(at, f.x, f.y, f.w, f.h)
+        // WebKit scrolled the caret into the old place, so the first line is cut.
+        if kind == .Reply && std.mem.replace(mut s.reply.opens, false) { Views.run(at, std.bytes.of_str("fax.scroll(0)")) }
+        if !covered || Views.ready(at) == 0 { continue }
+        if !shown.asked[i] { shown.asked[i] = true; Views.take_still(at); continue }
+        let (iw, ih) = (Views.still_width(at), Views.still_height(at))
+        if iw == 0 { continue }
+        let pixels: Vec<u8> = Vec.filled(iw.to_u64() * ih.to_u64() * 4, 0)
+        Views.still_copy(at, mut pixels.items.slice_mut(0, pixels.len()))
+        let image: Option<ui.ImageId> = .None
+        r.with_window(ui.app.MAIN) { mut w => image = .Some(w.upload_image(pixels, iw.to_u64(), ih.to_u64())) }
+        s.editors.stills[i] = image
+        // The next turn draws the image. The one after it hides the page.
+        r.invalidate(ui.app.MAIN)
+        r.wake_now()
+    }
+    if s.editors.attach.take() is .Some(kind) { Views.attach(slot(s, kind)) }
+    // A page below a dialog has no keys. It gets them back after the dialog.
+    let keys = s.editors.keys
+    if keys is .Some(kind) { if frames[at(kind)] is .None || covers(s, kind) { keys = .None } }
+    if shown.turn == s.editors.turn && shown.keys == keys { return }
+    shown.turn = s.editors.turn
+    shown.keys = keys
+    if keys is .Some(kind) { Views.focus(slot(s, kind)) } else { Views.blur() }
+}
+
+/// The open pages take the colors of the theme.
+pub fn restyle(mut s: fax.app.State) {
+    let p = s.palette()
+    for kind in KINDS { with(mut s, kind) { mut e => e.style(p) } }
+}
+
+/// Something of Blood is over the page.
+fn covers(s: fax.app.State, kind: fax.editor.Kind) -> bool {
+    match kind {
+        .Compose => s.dialog_over() || fax.composer_ui.popup_open(s)
+        .Reply => s.dialog_open() || fax.reply_ui.popup_open(s) || s.composer.composer is .Some(_)
+        .Signature => s.question is .Some(_)
+    }
+}
+
+/// The places of the open pages.
+pub fn frames(s: fax.app.State, mut v: ui.View<fax.app.Msg>) -> [Option<Frame>; 3] {
+    [fax.composer_ui.frame(s, mut v), fax.reply_ui.frame(s, mut v), fax.signature_ui.frame(s)]
+}
+
+/// The part of the window that takes files for an editor, and the page of the editor. The page takes its
+/// own drops.
+pub fn drop_zone(s: fax.app.State, frames: [Option<Frame>; 3]) -> (u32, Frame) {
+    if frames[0] is .Some(_) && !s.dialog_over() { return (slot(s, .Compose), Frame { x: 0.0, y: 0.0, w: s.w, h: s.h }) }
+    if frames[1] is .Some(f) && !covers(s, .Reply) { return (slot(s, .Reply), fax.reply_ui.around(s, f)) }
+    (0, Frame { x: 0.0, y: 0.0, w: 0.0, h: 0.0 })
+}
+
+/// The still image of a page, in its place in the drawing.
+pub fn still(s: fax.app.State, kind: fax.editor.Kind, w: f32, h: f32, mut v: ui.View<fax.app.Msg>) {
+    if s.editors.stills[at(kind)] is .Some(image) { v.image("still", ui.Size { w, h }, image) }
+}
+
+/// Give the keys to a page.
+pub fn focus(mut s: fax.app.State, kind: fax.editor.Kind) {
+    s.editors.keys = .Some(kind)
+    s.editors.turn += 1
+    with(mut s, kind) { mut e => e.run("fax.focus()") }
+}
+
+/// Give the keys to the window of Blood.
+pub fn to_app(mut s: fax.app.State) {
+    s.editors.keys = .None
+    s.editors.turn += 1
+}
+
+/// The account came to the front: an open composer has the keys, or else the list.
+pub fn came(mut s: fax.app.State) { if s.composer.composer is .Some(_) { focus(mut s, .Compose) } else { to_app(mut s) } }
+
+/// A click in the window of Blood took the keys.
+pub fn app_has_keys(mut s: fax.app.State) { if s.editors.keys is .Some(_) { to_app(mut s) } }
+
+/// Change the open editor `kind`.
+pub fn with(mut s: fax.app.State, kind: fax.editor.Kind, change: (mut fax.editor.Editor) -> ()) {
+    match kind {
+        .Compose => fax.composer_ui.with(mut s) { mut c => change(mut c.editor) }
+        .Reply => change(mut s.reply.editor)
+        .Signature => fax.signature_ui.with(mut s, change)
+    }
+}
+
+/// A message of a page.
+pub fn update(mut s: fax.app.State, kind: fax.editor.Kind, text: str, mut cmds: ui.Cmds<fax.app.Msg>) needs { fax.app.World } {
+    let told: Option<fax.editor.Told> = .None
+    with(mut s, kind) { mut e => told = e.take(text) }
+    let .Some(t) = told else { return }
+    if t == .Focused { s.editors.keys = .Some(kind) }
+    if t is .Output(parts) { fax.check.output(mut s, parts) }
+    match kind {
+        .Compose => fax.composer_ui.told(mut s, t, mut cmds)
+        .Reply => fax.reply_ui.told(mut s, t, mut cmds)
+        .Signature => fax.signature_ui.told(mut s, t, mut cmds)
+    }
+}

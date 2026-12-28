@@ -1,0 +1,210 @@
+/// "All inboxes": one list with the inbox of each account, in the same groups as an inbox, by date.
+///
+/// Each account keeps its own inbox. The state that shows makes the rows of all of them. The id of a
+/// row of another account is `<account>/<thread>`. When the user opens such a row, the state of its
+/// account comes to the front with the same list at the same place. So a reply, an action and an
+/// undo always use the account of the thread.
+namespace fax.unified
+
+const INBOX: fax.gmail.Source = .Label("INBOX")
+
+/// The row of a thread and what sorts it.
+struct Dated { group: fax.views.Group, date: i64, account: fax.accounts.Account, row: fax.views.Row }
+
+/// The part of `address` that tells it from the `others`: the domain, else the name before it, else
+/// the full address.
+pub fn short_name(address: str, others: Vec<str>) -> str {
+    let .Some((name, domain)) = fax.text.split_once(address, "@") else { return address.clone() }
+    let (same_name, same_domain) = (false, false)
+    for o in others {
+        let .Some((n, d)) = fax.text.split_once(o, "@") else { continue }
+        if fax.text.lower(n) == fax.text.lower(name) { same_name = true }
+        if fax.text.lower(d) == fax.text.lower(domain) { same_domain = true }
+    }
+    if !same_domain { domain } else if !same_name { name } else { address.clone() }
+}
+
+/// The list can show the inboxes of several accounts.
+pub fn has(s: fax.app.State) -> bool { s.signed_in() && fax.account_ui.has_others(s) }
+
+/// The state `o` is part of the list of another one.
+fn takes_part(o: fax.app.State) -> bool { o.view is .Unified && o.signed_in() }
+
+fn name_of(s: fax.app.State, account: fax.accounts.Account) -> str {
+    let .Some(own) = s.accounts.hub.directory.get(account) else { return "" }
+    short_name(own.address, s.accounts.hub.directory.others(account).map({ e => e.address.clone() }))
+}
+
+/// The rows of one inbox. A row without data has the date of the row above it. No row is newer than
+/// the row above it, so that the rows of an account keep their order.
+fn dated(s: fax.app.State, o: fax.app.State, front: bool, mut out: Vec<Dated>) needs { std.sys.Clock } {
+    let account = o.session.account
+    let name = name_of(s, account)
+    let group: fax.views.Group = .Unsorted
+    let date: i64 = std.i64.MAX
+    for r in move fax.views.rows(.Inbox, o.mail, o.triage, s.now) {
+        match move r {
+            .Header { group: next, .. } => { group = next; date = std.i64.MAX }
+            .Thread { at, id, line } => {
+                if o.mail.data.get_view(id) is .Some(x) { date = std.num.min(date, x.thread.last().date) }
+                let line: Option<fax.views.Line> = if move line is .Some(l) { .Some(fax.views.Line { account: name.clone(), ..l }) } else { .None }
+                let key = if front { id } else { account.notification(id) }
+                out.push(Dated { group, date, account, row: .Thread { at, id: key, line } })
+            }
+        }
+    }
+}
+
+/// The rows of all inboxes.
+pub fn rows(s: fax.app.State) -> Vec<fax.views.Row> needs { std.sys.Clock } {
+    let all: Vec<Dated> = []
+    dated(s, s, true, mut all)
+    for o in s.accounts.hub.others { if takes_part(o) { dated(s, o, false, mut all) } }
+    // The order of the accounts does not depend on the one that shows.
+    all.sort_by_key({ d => (-d.date, d.account.number) })
+    let groups: [fax.views.Group; 4] = [.Action, .Rest, .Unsorted, .Older]
+    let out: Vec<fax.views.Row> = []
+    for group in groups {
+        let count = all.count({ d => d.group == group })
+        if count == 0 { continue }
+        out.push(.Header { group, count })
+        for d in all { if d.group == group { out.push(d.row.clone()) } }
+    }
+    out
+}
+
+/// The count for the sidebar. It is 0 while an inbox is not loaded.
+pub fn count(s: fax.app.State) -> u64 {
+    if s.mail.loaded != INBOX { return 0 }
+    let n = s.mail.listed.len()
+    for o in s.accounts.hub.others {
+        if !o.signed_in() { continue }
+        if o.mail.loaded != INBOX { return 0 }
+        n += o.mail.listed.len()
+    }
+    n
+}
+
+/// One of the inboxes lists threads.
+pub fn lists(s: fax.app.State, empty: bool) -> bool { waits(s, empty) || s.accounts.hub.others.any({ o => takes_part(o) && waits(o, empty) }) }
+
+fn waits(o: fax.app.State, empty: bool) -> bool { if o.mail.run is .Some(r) { r.wanted is .None && (empty || r.page is .Some(_)) } else { false } }
+
+pub fn syncs(s: fax.app.State) -> bool {
+    s.mail.run is .Some(_) || (s.view is .Unified && s.accounts.hub.others.any({ o => takes_part(o) && o.mail.run is .Some(_) }))
+}
+
+/// `check` is true for each inbox of the list. In another view, it is for the account that shows.
+pub fn all(s: fax.app.State, check: (fax.app.State) -> bool) -> bool {
+    check(s) && (!(s.view is .Unified) || s.accounts.hub.others.all({ o => !takes_part(o) || check(o) }))
+}
+
+/// The state of a row of another account, and the id of its thread.
+fn elsewhere(s: fax.app.State, id: str) -> Option<(u64, str)> {
+    if !(s.view is .Unified) { return .None }
+    let .Some((account, thread)) = fax.accounts.of_notification(id) else { return .None }
+    for i in 0..s.accounts.hub.others.len() { if s.accounts.hub.others[i].session.account == account { return .Some((i, thread)) } }
+    .None
+}
+
+/// The thread of a row.
+pub fn thread(s: fax.app.State, id: str) -> Option<fax.gmail.Thread> {
+    let found: Option<fax.mailbox.Stored> = if elsewhere(s, id) is .Some((i, own)) { s.accounts.hub.others[i].mail.data.get_cloned(own) } else { s.mail.data.get_cloned(id) }
+    if found is .Some(x) { .Some(x.thread) } else { .None }
+}
+
+// ---- the state that shows ----
+
+/// The view of `s` changes to `view`: the other accounts open or leave the list too.
+pub fn change(mut s: fax.app.State, view: fax.views.View) needs { std.sys.Clock } {
+    let opens = view is .Unified
+    if opens == (s.view is .Unified) { return }
+    for o in mut s.accounts.hub.others { if o.signed_in() && opens != (o.view is .Unified) { o.show(if opens { .Unified } else { .Inbox }) } }
+}
+
+/// Change the thread of a row in the state of its account.
+pub fn on(mut s: fax.app.State, id: str, change: (mut fax.app.State, str) -> ()) needs { std.sys.Clock } {
+    let .Some((i, own)) = elsewhere(s, id) else { change(mut s, id); return }
+    fax.account_ui.within(mut s, i, { mut s => change(mut s, own) })
+    s.refresh(.None)
+}
+
+/// The state of the row `id` comes to the front, and the row keeps its place. The result is the id
+/// of the thread. It is `.None` when the thread is of the account that shows.
+pub fn forward(mut s: fax.app.State, id: str) -> Option<str> needs { fax.app.World } {
+    let .Some((i, own)) = elsewhere(s, id) else { return .None }
+    let y = s.top(s.row_of(id) ?? 0) - s.list.offset()
+    fax.account_ui.bring(mut s, i)
+    s.refresh(.Some((own.clone(), y)))
+    .Some(own)
+}
+
+/// The open thread leaves the list: the next one opens at the end of the update, because it can be
+/// of another account. The result is false in the other views.
+pub fn next_later(mut s: fax.app.State, id: str) -> bool {
+    if !(s.view is .Unified) { return false }
+    for delta in [1i64, -1i64] {
+        if s.accounts.next is .None && fax.views.step(s.rows, .Some(id.clone()), delta) is .Some((_, next)) { if next != id { s.accounts.next = .Some(next) } }
+    }
+    s.mail.selected = .None
+    true
+}
+
+pub fn open_next(mut s: fax.app.State) needs { fax.app.World } {
+    if s.accounts.next.take() is .Some(id) { if s.row_of(id) is .Some(_) { s.open(id) } }
+}
+
+/// Each inbox loads what the place of the user needs. An inbox with no row below the top row in view
+/// needs its next page.
+pub fn scrolled(mut s: fax.app.State) {
+    let first = s.list.shown().first
+    let own: Option<u64> = .None
+    let seen: Vec<Option<u64>> = s.accounts.hub.others.map({ _o => .None })
+    for r in s.rows.slice(std.num.min(first, s.rows.len()), s.rows.len()) {
+        let .Thread { at, id, .. } = r else { continue }
+        if elsewhere(s, id) is .Some((i, _)) { if seen[i] is .None { seen[i] = .Some(at) } } else if own is .None { own = .Some(at) }
+    }
+    s.mail.scrolled(own ?? s.mail.listed.len())
+    for i in 0..seen.len() {
+        if !takes_part(s.accounts.hub.others[i]) { continue }
+        s.accounts.hub.others[i].mail.scrolled(seen[i] ?? s.accounts.hub.others[i].mail.listed.len())
+    }
+}
+
+/// `⌘R` loads each inbox of the list.
+pub fn sync(mut s: fax.app.State) needs { std.sys.Clock } {
+    s.sync()
+    if !(s.view is .Unified) { return }
+    for o in mut s.accounts.hub.others { if takes_part(o) { o.sync() } }
+    s.refresh(.None)
+}
+
+// ---- notices ----
+
+/// The other state whose notice shows: the newest one, unless the state that shows has a newer one.
+fn newest(s: fax.app.State) -> Option<u64> {
+    if !(s.view is .Unified) { return .None }
+    let best: u64 = if s.notice is .Some(n) { n.number } else { 0 }
+    let found: Option<u64> = .None
+    for i in 0..s.accounts.hub.others.len() {
+        if !takes_part(s.accounts.hub.others[i]) { continue }
+        if s.accounts.hub.others[i].notice is .Some(n) { if n.number > best { best = n.number; found = .Some(i) } }
+    }
+    found
+}
+
+pub fn notice(s: fax.app.State) -> Option<fax.app.Notice> { if newest(s) is .Some(i) { s.accounts.hub.others[i].notice.clone() } else { s.notice.clone() } }
+
+pub fn undo(mut s: fax.app.State, mut cmds: ui.Cmds<fax.app.Msg>) needs { fax.app.World } {
+    with_notice(mut s, { mut s => if !fax.draft_ui.undo(mut s, mut cmds) { s.undo() } })
+}
+
+/// Change the state whose notice shows.
+pub fn with_notice(mut s: fax.app.State, change: (mut fax.app.State) -> ()) needs { fax.app.World } {
+    let .Some(i) = newest(s) else { change(mut s); return }
+    fax.account_ui.within(mut s, i, change)
+    // It opened a thread, a message or the Drafts view.
+    let o = s.accounts.hub.others[i]
+    if o.mail.selected is .Some(_) || o.composer.composer is .Some(_) || !takes_part(o) { fax.account_ui.bring(mut s, i) }
+    s.refresh(.None)
+}

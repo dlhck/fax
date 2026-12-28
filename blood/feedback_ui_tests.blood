@@ -1,0 +1,131 @@
+namespace fax.feedback_ui
+
+const SYSTEM: str = "Fax 0.2.1 · macOS 15.1 · aarch64 · dark · inbox"
+
+/// The value of the query parameter `name`, decoded.
+fn param(url: str, name: str) -> str {
+    let .Some((_, query)) = fax.text.split_once(url, "?") else { return "" }
+    for pair in query.split("&") {
+        if fax.text.strip_prefix(pair, "$name=") is .Some(value) { return fax.text.percent_bytes(value).into_str_lossy() }
+    }
+    ""
+}
+
+test "a short feedback fills each field of the form" {
+    let (url, long) = link(.Idea, "Dark sidebar\nThe sidebar is too bright.", SYSTEM)
+    assert !long
+    assert url == "$NEW_ISSUE?template=feedback.yml&title=Idea%3A%20Dark%20sidebar&feedback=Dark%20sidebar%0AThe%20sidebar%20is%20too%20bright.&system=Fax%200.2.1%20%C2%B7%20macOS%2015.1%20%C2%B7%20aarch64%20%C2%B7%20dark%20%C2%B7%20inbox"
+}
+
+test "each special character survives the url" {
+    let text = "a & b # c + d % e = f ? g / h\r\n🙂 Ünïcödé 日本語 Привет\ttab \"q\" 'q' <x>"
+    let (url, _) = link(.Bug, text, SYSTEM)
+    let .Some((_, query)) = fax.text.split_once(url, "?") else { assert false; return }
+    for c in [" ", "#", "+", "\"", "<", "\n", "\r", "\t", "?", "/"] { assert !query.contains(c) }
+    let separators: u64 = 0
+    for i in 0..query.len() { if query.byte(i) == '&' { separators += 1 } }
+    assert separators == 3
+    assert param(url, "feedback") == text && param(url, "system") == SYSTEM
+    assert encode("🙂") == "%F0%9F%99%82" && encode("&#+%") == "%26%23%2B%25" && encode("a-b_c.d~e") == "a-b_c.d~e"
+}
+
+fn times(text: str, n: u64) -> str {
+    let out: str = ""
+    for _ in 0..n { out.push(text) }
+    out
+}
+
+test "a long feedback asks to paste and keeps the url short" {
+    let (url, long) = link(.Bug, "First line\n${times("word ", 1000)}", SYSTEM)
+    assert long && url.len() <= MAX_URL
+    assert param(url, "feedback") == PASTE && param(url, "title") == "Bug: First line"
+    // Emoji encode to 12 bytes each, so fewer of them fit.
+    assert link(.Bug, times("🙂", 300), SYSTEM).1
+    assert !link(.Bug, times("🙂", 200), SYSTEM).1
+}
+
+test "the title is the first line cut at a word" {
+    assert title(.Bug, "\n  Crash on start  \nmore") == "Bug: Crash on start"
+    assert title(.Other, "") == "Other: "
+    let long = "The list scrolls to the top after each sync and I lose my place in a long inbox view"
+    assert title(.Idea, long) == "Idea: The list scrolls to the top after each sync and I lose my place in a long inbox…"
+    // A word of 100 letters is cut inside the word. Exactly 80 characters stay whole.
+    assert fax.text.char_count(title(.Bug, times("a", 100))) == 85
+    assert title(.Bug, times("b", 80)) == "Bug: ${times("b", 80)}"
+    assert fax.text.char_count(title(.Bug, times("слово ", 20))) <= 85
+}
+
+test "the system data has only its five parts" {
+    let got = system("15.1", false, "search")
+    let parts: Vec<str> = []
+    for part in got.split(" · ") { parts.push(part.clone()) }
+    assert parts.len() == 5 && parts[0] == "Fax ${fax.update.VERSION}" && parts[1] == "macOS 15.1"
+    assert parts[3] == "light" && parts[4] == "search"
+}
+
+test "no account or thread data gets into the system data" {
+    provide { fax.app.Fake } {
+        let s = fax.app.State.demo()
+        s.me = "secret.person@example.com"
+        s.name = "Secret Person"
+        fax.app.play(mut s, [.Open("contract"), .Feedback(.Open)])
+        let .Some(line) = s.feedback.system.clone() else { assert false; return }
+        assert line.ends_with(" · inbox, thread open")
+        let .Some(t) = s.thread() else { assert false; return }
+        for secret in ["secret", "Secret", "example.com", t.last().subject.clone()] { assert !line.contains(secret) }
+        // A search and a user label give the kind, not the query or the name.
+        fax.app.play(mut s, [.Escape, .Show(.Search("from:boss@example.com Clients"))])
+        assert view_kind(s) == "search"
+        fax.app.play(mut s, [.Show(.Label(s.labels[0].id.clone()))])
+        assert view_kind(s) == "label"
+        fax.app.play(mut s, [.Show(.Label("SENT"))])
+        assert view_kind(s) == "sent"
+        assert view_kind(fax.app.State.new()) == "setup"
+    }
+}
+
+test "a submit opens the issue once, and an empty feedback opens nothing" {
+    provide { fax.app.Fake } {
+        let s = fax.app.State.demo()
+        fax.app.play(mut s, [.Feedback(.Open), .Link("app:area-submit")])
+        assert covers(s) && s.feedback.opened is .None
+        fax.app.play(mut s, [.Link("app:area-text/1/Sync is slow & odd #1"), .Feedback(.Kind(.Bug)), .Link("app:area-submit")])
+        assert !covers(s) && s.mail.status == "Opened in GitHub"
+        let .Some(url) = s.feedback.opened.clone() else { assert false; return }
+        assert param(url, "title") == "Bug: Sync is slow & odd #1" && param(url, "feedback") == "Sync is slow & odd #1"
+        // The text and the kind go after a submit.
+        fax.app.play(mut s, [.Feedback(.Open)])
+        assert s.feedback.text.is_empty() && s.feedback.kind == .Other
+    }
+}
+
+test "the text stays after a close" {
+    provide { fax.app.Fake } {
+        let s = fax.app.State.demo()
+        fax.app.play(mut s, [.Feedback(.Open), .Link("app:area-text/2/Half a\nthought / two"), .Link("app:area-escape")])
+        assert !covers(s) && s.feedback.opened is .None && fax.area.wanted(s) is .None
+        fax.app.play(mut s, [.Feedback(.Open)])
+        assert fax.area.wanted(s) is .Some(a) && a.text == "Half a\nthought / two"
+    }
+}
+
+test "the dialog does not open over the composer or another dialog" {
+    provide { fax.app.Fake } {
+        let s = fax.app.State.demo()
+        assert fax.composer_ui.open_new(mut s)
+        fax.app.play(mut s, [.Feedback(.Open)])
+        assert !covers(s)
+        fax.composer_ui.finish(mut s)
+        fax.app.play(mut s, [.Question(.Ask(.SignOut)), .Feedback(.Open)])
+        assert !covers(s)
+    }
+}
+
+test "a long feedback goes on the pasteboard" {
+    provide { fax.app.Fake } {
+        let s = fax.app.State.demo()
+        fax.app.play(mut s, [.Feedback(.Open), .Feedback(.Text(times("x", MAX_URL), 70)), .Feedback(.Submit)])
+        assert s.mail.status == "Paste in GitHub"
+        assert param(s.feedback.opened.clone() ?? "", "feedback") == PASTE
+    }
+}

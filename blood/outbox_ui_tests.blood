@@ -1,0 +1,344 @@
+namespace fax.outbox_ui
+
+/// A message as the send writes it into the outbox.
+fn plan() -> str {
+    let d = fax.gmail.Draft { marker: .Some("v=1; token=00ff"), to: ["Ann Lee <ann@example.com>"], subject: "Plan", body: "Hello" }
+    d.rfc822()
+}
+
+/// The request did not leave the Mac.
+fn no_network() -> fax.net.Error { .NotReached("host not found") }
+/// The connection broke after the request: Gmail may have done it.
+fn broken() -> fax.net.Error { .Unsure { text: "connection reset", network: true } }
+fn refusal() -> fax.net.Error { .Other("HTTP 400 invalidArgument") }
+
+@derive(std.Default)
+priv struct Kept { drafts: Vec<(str, str)> = [], calls: Vec<str> = [], break_create: bool = false, changed: bool = false }
+
+priv service Look {
+    fn calls() -> str
+    fn put(id: str)
+    fn break_create()
+    fn change()
+    fn left() -> u64
+}
+
+/// Drafts in memory, with a log of the requests.
+priv layer Post: fax.autosave.Store, Look {
+    let state: std.sync.Shared<std.sync.Mutex<Kept>> = std.sync.Shared.new_mutex<Kept>(Kept {})
+    fn list(_b: bool) -> (Vec<fax.gmail.DraftRef>, bool) fails { fax.net.Error } { fail .Other("not used") }
+    fn get(id: str, _b: bool) -> Option<fax.gmail.DraftRef> fails { fax.net.Error } {
+        std.sync.Shared.with_mutex(state) { mut k =>
+            k.calls.push("get $id")
+            .Some(fax.gmail.DraftRef { id: id.clone(), message_id: if k.changed { "m-2" } else { "m-1" }, thread_id: "" })
+        }
+    }
+    fn create(_d: fax.gmail.Draft, _t: Option<str>, _b: bool) -> fax.gmail.DraftRef fails { fax.net.Error } { fail .Other("not used") }
+    fn create_raw(raw: str, _t: Option<str>) -> fax.gmail.DraftRef fails { fax.net.Error } {
+        std.sync.Shared.with_mutex(state) { mut k =>
+            k.calls.push("create")
+            let id = "r-${k.drafts.len() + 1}"
+            k.drafts.push((id.clone(), raw.clone()))
+            if std.mem.replace(mut k.break_create, false) { fail broken() }
+            fax.gmail.DraftRef { id, message_id: "", thread_id: "" }
+        }
+    }
+    fn update(_i: str, _d: fax.gmail.Draft, _t: Option<str>, _b: bool) -> fax.gmail.DraftRef fails { fax.net.Error } { fail .Other("not used") }
+    fn find(token: str, _b: bool) -> Option<fax.gmail.DraftRef> fails { fax.net.Error } {
+        std.sync.Shared.with_mutex(state) { mut k =>
+            k.calls.push("find")
+            let out: Option<fax.gmail.DraftRef> = .None
+            for d in k.drafts { if d.1.contains("token=$token") { out = .Some(fax.gmail.DraftRef { id: d.0.clone(), message_id: "", thread_id: "" }) } }
+            out
+        }
+    }
+    fn send(_i: Option<str>, _d: fax.gmail.Draft, _t: Option<str>) fails { fax.net.Error } { fail .Other("not used") }
+    fn delete(_i: str) fails { fax.net.Error } { fail .Other("not used") }
+    fn open(_i: str) -> fax.gmail.Opened fails { fax.net.Error } { fail .Other("not used") }
+    fn raw(_i: str) -> Option<(fax.gmail.DraftRef, str)> fails { fax.net.Error } { fail .Other("not used") }
+    fn send_raw(id: str, raw: str, _t: Option<str>) fails { fax.net.Error } {
+        std.sync.Shared.with_mutex(state) { mut k =>
+            k.calls.push(if raw.contains("X-Fax-Draft") { "send $id with the marker" } else { "send $id" })
+            let before = k.drafts.len()
+            k.drafts.retain({ d => d.0 != id })
+            if k.drafts.len() == before { fail .NotFound("HTTP 404 notFound") }
+        }
+    }
+    fn calls() -> str { std.sync.Shared.with_mutex(state) { mut k => std.text.join(k.calls, ", ") } }
+    fn put(id: str) { std.sync.Shared.with_mutex(state) { mut k => k.drafts.push((id.clone(), plan())) } }
+    fn break_create() { std.sync.Shared.with_mutex(state) { mut k => k.break_create = true } }
+    fn change() { std.sync.Shared.with_mutex(state) { mut k => k.changed = true } }
+    fn left() -> u64 { std.sync.Shared.with_mutex(state) { mut k => k.drafts.len() } }
+}
+
+/// One try without the app: the draft, then its send. The result is the draft and the error.
+fn try_one(u: fax.mail_store.Unsent) -> (Option<str>, Option<fax.net.Error>) needs { fax.autosave.Store, std.sys.Fs } {
+    let answer = fax.draft_work.perform(.Prepare(u.clone()), { => .None })
+    let .Prepared { result, .. } = answer else { return (.None, .None) }
+    let draft = match result { .Ok(d) => d.clone(), .Err(e) => return (.None, .Some(e.clone())) }
+    let done = fax.draft_work.perform(.Post { unsent: u.clone(), draft: draft.clone() }, { => .None })
+    (.Some(draft), if done is .Posted { error, .. } { error.clone() } else { .None })
+}
+
+fn queued(draft: Option<str>, expect: Option<str> = .None) -> fax.mail_store.Unsent {
+    fax.mail_store.Unsent { draft: draft.clone(), raw: plan(), at: 1_700_000_000, expect: expect.clone() }
+}
+
+test "a known draft goes out with a send only, and a changed one does not go" {
+    provide { Post, std.sys.MemFs } {
+        Look.put("r-7")
+        assert try_one(queued(.Some("r-7"))) == (Option<str>.Some("r-7"), Option<fax.net.Error>.None) && Look.calls() == "send r-7"
+        Look.put("r-7")
+        assert try_one(queued(.Some("r-7"), .Some("m-1"))).1 is .None
+        Look.put("r-7")
+        Look.change()
+        assert try_one(queued(.Some("r-7"), .Some("m-1"))).1 == .Some(fax.net.Error.Other(GONE.clone()))
+        assert Look.calls() == "send r-7, get r-7, send r-7, get r-7"
+    }
+}
+
+test "a message without a draft gets one, and an uncertain create makes no second one" {
+    provide { Post, std.sys.MemFs } {
+        Look.break_create()
+        let first = try_one(queued(.None))
+        assert first.0 is .None && first.1 is .Some(_)
+        assert try_one(queued(.None)).1 is .None
+        assert Look.calls() == "find, create, find, send r-1" && Look.left() == 0
+    }
+}
+
+test "only a send that did not leave the Mac or went through a draft waits" {
+    assert waits(no_network(), false) == .Some(false) && waits(broken(), true) == .Some(true)
+    // Without a draft, a second send could send the message two times.
+    assert waits(broken(), false) is .None
+    assert waits(refusal(), true) is .None && waits(.Unsure { text: "HTTP 503", network: false }, true) is .None
+}
+
+/// Demo mode with this number of messages in the outbox.
+fn with_messages(count: u64, draft: Option<str> = .None, sending: bool = false) -> fax.app.State needs { fax.app.World } {
+    let s = fax.app.State.demo()
+    fax.app.play(mut s, [.Nothing])
+    for _ in 0..count { let _ = add_unsent(mut s, draft, .None, .None, plan(), sending) }
+    s
+}
+
+/// The messages in the app, or none when the store has other ones.
+fn stored(s: fax.app.State) -> Vec<fax.mail_store.Unsent> needs { fax.app.World } {
+    let list: Vec<fax.mail_store.Unsent> = []
+    fax.disk.Disk.with(s.session.account) { mut d => list = d.unsent(s.me) }
+    if list == s.outbox.list { list } else { [] }
+}
+
+fn written(mut s: fax.app.State, text: str) needs { fax.app.World } {
+    let cmds = ui.Cmds.new<fax.app.Msg>()
+    fax.composer_ui.answer(mut s, .Compose, text, mut cmds)
+}
+
+/// The next message has this result.
+fn result(mut s: fax.app.State, draft: Option<str>, error: Option<fax.net.Error>) -> bool needs { fax.app.World } {
+    assert next_unsent(mut s) is .Some(_)
+    attempted(mut s, draft, error)
+}
+
+test "a send without a connection waits with its files, and the composer closes" {
+    provide { fax.app.Fake } {
+        let s = fax.app.State.demo()
+        fax.app.play(mut s, [.Drafts(.Demo(.Lost(true))), .Composer(.Open), .Composer(.Address { field: .To, text: "ann@example.com," })])
+        fax.composer_ui.with(mut s) { mut c => c.files = fax.demo.attachable() }
+        fax.app.play(mut s, [.Composer(.Send)])
+        written(mut s, "Hello")
+        let list = stored(s)
+        assert list.len() == 1 && !list[0].sending
+        assert list[0].raw.contains("To: ann@example.com") && list[0].raw.contains("X-Fax-Draft: v=1; token=") && list[0].raw.contains("Content-Disposition: attachment")
+        assert s.composer.composer is .None
+        assert s.notice is .Some(n) && n.text == "No connection. The message waits in the Outbox"
+    }
+}
+
+test "an answer of Gmail keeps the composer open" {
+    provide { fax.app.Fake } {
+        let s = fax.app.State.demo()
+        fax.app.play(mut s, [.Composer(.Open), .Composer(.Address { field: .To, text: "ann@example.com," }), .Composer(.Send)])
+        written(mut s, "Hello")
+        assert s.outbox.list.is_empty() && s.composer.composer is .Some(_) && s.mail.status == "Not sent: Demo mode has no network"
+    }
+}
+
+test "a forward keeps its inline images and its files" {
+    provide { fax.app.Fake } {
+        let s = fax.app.State.demo()
+        fax.app.play(mut s, [.Drafts(.Demo(.Lost(true))), .Composer(.Open)])
+        let message = fax.compose.Outgoing {
+            to: ["ann@example.com"], subject: "Fwd: Receipt", text: "See below", html: "<p>See below</p><img src=\"cid:logo\">", quote: .Some(true)
+            inline: [fax.mime.File { name: "logo.png", mime_type: "image/png", content_id: .Some("logo"), data: [1, 2, 3] }]
+            files: [fax.attach.in_memory("receipt.pdf", "application/pdf", [4, 5])]
+        }
+        fax.draft_ui.finished(mut s, fax.send.Letter { owner: .Composer, message }, .None)
+        fax.app.play(mut s, [.Nothing])
+        let list = stored(s)
+        assert list.len() == 1
+        let names = fax.gmail.parse_rfc822(list[0].raw).attachments.map({ a => "${a.name} ${a.content_id.clone() ?? "-"}" })
+        assert names.contains("logo.png logo") && names.contains("receipt.pdf -")
+    }
+}
+
+test "a send after the hold waits with its draft" {
+    provide { fax.app.Fake } {
+        let s = fax.app.State.demo()
+        s.drafts.undo_send = 5
+        fax.app.play(mut s, [.Drafts(.Demo(.Lost(true))), .Composer(.Open), .Composer(.Address { field: .To, text: "ann@example.com," }), .Composer(.Send)])
+        written(mut s, "Hello")
+        assert s.outbox.list.is_empty()
+        fax.app.play(mut s, [.Drafts(.Demo(.Release))])
+        let list = stored(s)
+        assert list.len() == 1 && list[0].draft is .Some(_) && s.drafts.held.take().is_empty()
+    }
+}
+
+test "the outbox goes in its order, one message at a time" {
+    provide { fax.app.Fake } {
+        let s = with_messages(4, .Some("r-1"))
+        let own: Option<str> = .Some("r-1")
+        let ids = s.outbox.list.map({ u => u.id })
+        // The store marks the first message as sending before its request.
+        let .Some(first) = next_unsent(mut s) else { assert false; return }
+        assert first.id == ids[0] && !first.sending && stored(s)[0].sending
+        assert attempted(mut s, own, .None)
+        // Refused: it stays with its error, and the send goes on.
+        assert result(mut s, own, .Some(refusal()))
+        // No connection: the next one waits, as it was, and the send stops.
+        assert !result(mut s, .None, .Some(no_network()))
+        assert stored(s).map({ u => u.id }) == [ids[1], ids[2], ids[3]]
+        assert stored(s)[0].refused == .Some("HTTP 400 invalidArgument") && !stored(s)[1].sending
+        // Gmail asks to wait.
+        assert !result(mut s, own, .Some(.Limited(.None)))
+        assert !stored(s)[1].sending && stored(s)[1].refused is .None
+        // A create that broke: no send went.
+        assert !result(mut s, .None, .Some(broken()))
+        assert !stored(s)[1].sending
+        // The connection broke after the send: Gmail may have sent it.
+        assert !result(mut s, own, .Some(broken()))
+        assert stored(s)[1].sending
+        outbox_end(mut s)
+        assert s.mail.status == "1 message refused by Gmail: HTTP 400 invalidArgument"
+        assert s.notice is .Some(n) && n.text == "Sent"
+    }
+}
+
+test "a quit during the send of a new draft sends no second message" {
+    provide { Post, fax.app.Fake } {
+        let s = with_messages(1)
+        let .Some(before) = next_unsent(mut s) else { assert false; return }
+        // Gmail sends the draft, and Fax quits before the answer.
+        let draft = match try draft_of(before) { .Ok(d) => d.clone(), .Err(_) => "" }
+        prepared(mut s, before.id, .Ok(draft.clone()))
+        assert try_one(fax.mail_store.Unsent { draft: .Some(draft), ..before.clone() }).1 is .None
+        s.outbox = Part {}
+        load(mut s, s.me.clone())
+        assert s.outbox.list.len() == 1 && s.outbox.list[0].draft == .Some("r-1") && s.outbox.list[0].sending
+        let .Some(again) = next_unsent(mut s) else { assert false; return }
+        let (own, error) = try_one(again)
+        assert attempted(mut s, own, error) && stored(s).is_empty() && s.outbox.list.is_empty()
+        assert Look.calls() == "find, create, send r-1, send r-1"
+    }
+}
+
+test "a draft that is gone on a retry counts as sent, else it was not sent" {
+    provide { fax.app.Fake } {
+        let s = with_messages(1, .Some("r-1"), true)
+        assert result(mut s, .Some("r-1"), .Some(.NotFound("HTTP 404 notFound"))) && s.outbox.list.is_empty()
+        assert add_unsent(mut s, .Some("r-2"), .None, .None, plan(), false)
+        assert result(mut s, .Some("r-2"), .Some(.NotFound("HTTP 404 notFound"))) && stored(s)[0].refused == .Some(GONE.clone())
+    }
+}
+
+test "the session sends each message through its draft and ends with the counts" {
+    provide { fax.app.Fake } {
+        let s = with_messages(2)
+        s.fixture = .None
+        s.session.on = true
+        send(mut s)
+        // A second trigger does not start a second send.
+        send(mut s)
+        let work = std.mem.take(mut s.work)
+        assert work.len() == 1 && work[0] is .Draft(.Prepare(_)) && s.outbox.sending
+        let id = s.outbox.list[0].id
+        fax.app.play(mut s, [.Answer(.Draft(.Prepared { id, result: .Ok("r-5") }))])
+        let next = std.mem.take(mut s.work)
+        assert next.len() == 1 && next[0] is .Draft(.Post { .. }) && stored(s)[0].draft == .Some("r-5")
+        fax.app.play(mut s, [.Answer(.Draft(.Posted { draft: "r-5", error: .None }))])
+        assert s.outbox.list.len() == 1 && s.work.any({ w => w is .Draft(.Prepare(_)) })
+        let other = s.outbox.list[0].id
+        fax.app.play(mut s, [.Answer(.Draft(.Prepared { id: other, result: .Ok("r-6") })), .Answer(.Draft(.Posted { draft: "r-6", error: .None }))])
+        assert !s.outbox.sending && s.outbox.list.is_empty()
+        assert s.notice is .Some(n) && n.text == "2 messages sent"
+    }
+}
+
+test "Enter takes a message back into the composer, and it leaves after its first save" {
+    provide { fax.app.Fake } {
+        let s = with_messages(2)
+        fax.app.play(mut s, [.Outbox(.Open), .Outbox(.Move(1)), .Outbox(.Move(1))])
+        assert s.outbox.view == .Some(1) && s.outbox.rows[1].to == "Ann Lee" && s.outbox.rows[1].subject == "Plan"
+        fax.app.play(mut s, [.Outbox(.Edit(1))])
+        // It stays in the outbox, marked, until the save.
+        assert stored(s).len() == 2 && !stored(s)[0].edited && stored(s)[1].edited && s.outbox.view is .None
+        written(mut s, "Hello")
+        assert s.drafts.demo.drafts.len() == 1 && s.drafts.demo.drafts[0].1.contains("To: Ann Lee <ann@example.com>") && stored(s).len() == 1
+        fax.app.play(mut s, [.Outbox(.Edit(0))])
+        assert s.mail.status == "Close the open message first"
+        fax.composer_ui.finish(mut s)
+        let _ = next_unsent(mut s)
+        fax.app.play(mut s, [.Outbox(.Edit(0))])
+        assert s.mail.status == "This message is sending now" && stored(s).len() == 1
+    }
+}
+
+test "a refused message stays, is not sent again and opens again" {
+    provide { fax.app.Fake } {
+        let s = with_messages(1)
+        assert result(mut s, .None, .Some(refusal())) && next_unsent(mut s) is .None
+        assert state(s, s.outbox.list[0]) == ("mail-warning", "Not sent: Gmail did not accept the request.")
+        fax.app.play(mut s, [.Outbox(.Edit(0))])
+        assert s.composer.composer is .Some(_)
+        written(mut s, "Hello")
+        assert s.outbox.list.is_empty()
+    }
+}
+
+test "an edit without a save keeps the message, and the outbox does not send it" {
+    provide { fax.app.Fake } {
+        let s = with_messages(2)
+        let other = s.outbox.list[1].id
+        fax.app.play(mut s, [.Drafts(.Demo(.SaveError(.Some("HTTP 503 backendError")))), .Outbox(.Edit(0))])
+        written(mut s, "Hello")
+        assert stored(s).len() == 2 && stored(s)[0].edited && state(s, s.outbox.list[0]).1 == "Open in the composer"
+        assert next_unsent(mut s) is .Some(u) && u.id == other
+        // After a quit, the message is still there, and is still not sent.
+        fax.composer_ui.finish(mut s)
+        s.outbox = Part {}
+        load(mut s, s.me.clone())
+        assert stored(s).len() == 2 && state(s, s.outbox.list[0]).1 == "Not sent: opened to edit"
+        assert next_unsent(mut s) is .Some(u) && u.id == other
+        s.outbox.flight = .None
+        fax.app.play(mut s, [.Drafts(.Demo(.SaveError(.None))), .Outbox(.Edit(0))])
+        written(mut s, "Hello")
+        assert stored(s).map({ u => u.id }) == [other]
+    }
+}
+
+test "a sign-out and an import count the messages, and Clear local mail keeps them" {
+    provide { fax.app.Fake } {
+        let s = with_messages(1, .Some("r-1"), true)
+        assert add_unsent(mut s, .None, .None, .None, plan(), false)
+        let before = stored(s)
+        fax.storage.clear(mut s)
+        assert before.len() == 2 && stored(s) == before
+        assert fax.storage.waiting(s).line() == .Some("2 messages not sent")
+        let cmds = ui.Cmds.new<fax.app.Msg>()
+        assert !fax.storage.confirm_drop(mut s, mut cmds) && s.mail.status == "2 messages not sent. Import again to drop them"
+        assert fax.storage.confirm_drop(mut s, mut cmds)
+        fax.session.end(mut s, .SignOut)
+        assert s.outbox.list.is_empty()
+    }
+}

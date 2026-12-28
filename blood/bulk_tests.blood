@@ -1,0 +1,180 @@
+namespace fax.bulk
+
+fn thread(id: str, labels: Vec<str>) -> fax.gmail.Thread {
+    let m = fax.gmail.Message { id: "$id-1", from_email: "ann@example.com", unread: fax.gmail.contains(labels, fax.gmail.UNREAD), label_ids: labels.clone() }
+    fax.gmail.Thread { id: id.clone(), messages: [m] }
+}
+
+fn ids(all: Vec<fax.gmail.Thread>) -> str { std.text.join(all.map({ t => t.id.clone() }), " ") }
+
+test "a star or a label goes on the threads without it" {
+    let (a, b) = (thread("a", ["INBOX", "STARRED", "L1"]), thread("b", ["INBOX"]))
+    assert ids(targets(.Star, [a.clone(), b.clone()])) == "b" && ids(targets(.Label("L1"), [a.clone(), b.clone()])) == "b"
+    // When each one has it, the action removes it from each one.
+    assert ids(targets(.Star, [a.clone()])) == "a" && ids(targets(.Label("L1"), [a.clone()])) == "a"
+}
+
+fn off(selected: Vec<fax.gmail.Thread>, name: str) -> str {
+    for c in choices(selected, true) { if c.name == name { return c.off.clone() ?? "on" } }
+    "none"
+}
+
+test "the actions of a mixed selection" {
+    let inbox = thread("inbox", ["INBOX", "UNREAD"])
+    let archived = thread("archived", ["L1"])
+    let trashed = thread("trashed", ["TRASH"])
+    let spam = thread("spam", ["SPAM"])
+    let all: Vec<fax.gmail.Thread> = [inbox.clone(), archived.clone()]
+    assert ids(targets(.Archive, all)) == "inbox" && ids(targets(.MoveToInbox, all)) == "archived"
+    assert ids(targets(.MarkRead, all)) == "inbox" && ids(targets(.MarkUnread, all)) == "archived"
+    let anywhere: Vec<fax.gmail.Thread> = [inbox.clone(), trashed.clone(), spam.clone()]
+    assert ids(targets(.Archive, anywhere)) == "inbox" && ids(targets(.MoveToInbox, anywhere)) == ""
+    assert ids(targets(.Delete, anywhere)) == "inbox spam" && ids(targets(.Spam, anywhere)) == "inbox trashed"
+    // `#` and `!` take the threads back out when each one is in Trash or in Spam.
+    assert move_kind(.Delete, anywhere) == .Delete
+    assert move_kind(.Delete, [trashed.clone()]) == .Restore && move_kind(.Spam, [spam]) == .NotSpam
+    assert off([archived.clone()], "Archive") == "Not in the Inbox" && off([inbox.clone()], "Mark as unread") == "Already unread"
+    assert off([archived.clone()], "Move to inbox") == "on" && off([archived.clone()], "Mark as read") == "Already read"
+    assert off([trashed.clone()], "Archive") == "Not in the Inbox"
+    assert choices([inbox], false).any({ c => c.off == .Some("No labels") })
+}
+
+test "a fresh read tells if gmail did the change" {
+    let archive: Vec<fax.gmail.Op> = [.Labels { add: [], remove: ["INBOX"] }]
+    assert applied(thread("a", ["L1"]), archive) && !applied(thread("a", ["INBOX"]), archive)
+    // A message that came after the change has the inbox again, so it is not done.
+    let newer = thread("a", ["L1"])
+    newer.messages.push(thread("a2", ["INBOX"]).messages[0].clone())
+    assert !applied(newer, archive) && applied(thread("a", ["TRASH"]), [.Trash])
+}
+
+test "one undo reverses a bulk action of demo mode" {
+    provide { fax.app.Fake } {
+        let s = fax.app.State.demo()
+        fax.app.play(mut s, [.Open("roadmap")])
+        fax.app.press(mut s, "x J e")
+        assert s.mail.listed.len() == 10 && s.select.is_empty() && s.mail.selected == .Some("standup")
+        assert s.notice is .Some(n) && n.text == "2 conversations archived" && s.session.removed.contains("contract")
+        fax.app.press(mut s, "z")
+        assert s.mail.listed.len() == 12 && s.mail.selected == .Some("roadmap") && s.select.bulks.is_empty()
+        assert s.notice is .Some(n) && n.text == "Action undone" && n.undo is .None && !s.session.removed.contains("contract")
+    }
+}
+
+/// The requests for the threads that wait for the background.
+fn sent(mut s: fax.app.State) -> str {
+    let out: Vec<str> = []
+    for w in move std.mem.take(mut s.work) { if w is .Bulk(ask) { match ask.what {
+        .Busy => out.push("busy")
+        .Idle => out.push("idle")
+        .Change { id, .. } => out.push(id.clone())
+        _ => out.push("other")
+    } } }
+    std.text.join(out, " ")
+}
+
+fn number(s: fax.app.State) -> u64 { s.last_action }
+
+fn answer(mut s: fax.app.State, id: str, ops: Vec<fax.gmail.Op>, outcome: Outcome) needs { fax.app.World } {
+    fax.session.take(mut s, .Bulk(Answer { ask: Ask { number: number(s), what: .Change { id: id.clone(), ops: ops.clone() } }, outcome: outcome.clone() }))
+}
+
+fn archive_all(ids: Vec<str>) -> fax.app.State needs { fax.app.World, std.sys.Env.TestControl } {
+    let s = fax.session.signed_in(ids)
+    let _ = sent(mut s)
+    fax.app.play(mut s, [.Select(.Open), .Select(.Act(.Archive))])
+    s
+}
+
+test "the requests go one after the other, and only a thread that failed comes back" {
+    provide { fax.app.Fake } {
+        let s = archive_all(["a", "b", "c"])
+        let ops: Vec<fax.gmail.Op> = [.Labels { add: [], remove: ["INBOX"] }]
+        assert s.mail.listed.is_empty() && sent(mut s) == "busy a" && s.mail.status == "Archive: 0 of 3 done"
+        answer(mut s, "a", ops, .Wait(std.time.Duration { ns: 2_100_000_000 }))
+        assert s.mail.status == "Archive: 0 of 3 done. Gmail quota: next in 3 s" && sent(mut s) == "a"
+        answer(mut s, "a", ops, .Done)
+        // A sync lists the threads whose requests did not go yet. They stay out.
+        fax.app.play(mut s, [.Sync])
+        fax.session.list(mut s, ["b", "c"])
+        assert s.mail.listed.is_empty()
+        answer(mut s, "b", ops, .Failed(.NotFound("HTTP 404 notFound: Requested entity was not found.")))
+        assert fax.session.ids(s) == "b" && !s.session.removed.contains("b") && s.session.removed.contains("a")
+        answer(mut s, "c", ops, .Done)
+        assert sent(mut s).ends_with("c idle") && s.notice is .Some(n) && n.text == "3 conversations archived. 1 failed"
+        assert s.mail.status == "1 of 3 not changed: HTTP 404 notFound: Requested entity was not found."
+        // Undo puts back the threads that Gmail changed. "b" stays as it is.
+        fax.app.play(mut s, [.Undo])
+        assert fax.session.ids(s) == "a b c" && sent(mut s) == "busy a"
+        answer(mut s, "a", [.Labels { add: ["INBOX"], remove: [] }], .Done)
+        answer(mut s, "c", [.Labels { add: ["INBOX"], remove: [] }], .Done)
+        assert s.select.bulks.is_empty() && s.mail.status.is_empty()
+    }
+}
+
+test "when all threads fail there is nothing to undo" {
+    provide { fax.app.Fake } {
+        let s = archive_all(["a", "b"])
+        answer(mut s, "a", [], .Failed(.Other("no")))
+        answer(mut s, "b", [], .Failed(.Other("later")))
+        assert fax.session.ids(s) == "a b" && s.notice is .None && s.select.bulks.is_empty()
+        assert s.mail.status == "2 of 2 not changed: no"
+    }
+}
+
+test "an undo while the action runs stops its requests" {
+    provide { fax.app.Fake } {
+        let s = archive_all(["a", "b", "c"])
+        fax.app.play(mut s, [.Undo])
+        assert fax.session.ids(s) == "a b c" && sent(mut s) == "busy a"
+        answer(mut s, "a", [], .Done)
+        // Gmail changed "a" only, so only that change is reversed.
+        assert sent(mut s) == "idle busy a" && s.select.bulks.len() == 1
+        answer(mut s, "a", [], .Done)
+        assert s.select.bulks.is_empty() && fax.session.ids(s) == "a b c" && s.mail.status.is_empty()
+    }
+}
+
+test "all mail keeps the threads that a bulk action archives" {
+    provide { fax.app.Fake } {
+        let s = fax.app.State.demo()
+        fax.app.play(mut s, [.Act { kind: .Archive, id: .Some("roadmap") }, .Show(.All), .Select(.Open)])
+        let all = s.mail.listed.len()
+        fax.app.play(mut s, [.Select(.Act(.Archive))])
+        assert s.mail.listed.len() == all && s.select.ids.len() == all
+        assert s.notice is .Some(n) && n.text == "11 conversations archived"
+        fax.app.play(mut s, [.Select(.Act(.Delete))])
+        assert s.mail.listed.is_empty() && s.select.is_empty()
+    }
+}
+
+test "without a connection the threads wait in the queue, and the undo takes them out" {
+    provide { fax.app.Fake } {
+        let s = archive_all(["a", "b", "c"])
+        let ops: Vec<fax.gmail.Op> = [.Labels { add: [], remove: ["INBOX"] }]
+        let _ = sent(mut s)
+        answer(mut s, "a", ops, .Done)
+        answer(mut s, "b", ops, .Failed(.NotReached("no connection")))
+        assert s.offline.waits("b") && s.mail.listed.is_empty()
+        answer(mut s, "c", ops, .Failed(.NotReached("no connection")))
+        assert s.offline.waits("c") && s.notice is .Some(n) && n.text == "3 conversations archived"
+        let _ = sent(mut s)
+        // Gmail changed "a" only.
+        fax.app.play(mut s, [.Undo])
+        assert !s.offline.waits("b") && !s.offline.waits("c")
+        assert fax.session.ids(s) == "a b c" && sent(mut s) == "busy a"
+    }
+}
+
+test "a thread that waits gets the change of a bulk action behind it" {
+    provide { fax.app.Fake } {
+        let s = fax.session.signed_in(["a", "b"])
+        fax.app.play(mut s, [.Act { kind: .Star, id: .Some("a") }])
+        let star: Vec<fax.gmail.Op> = [.Labels { add: ["STARRED"], remove: [] }]
+        s.changed(.Edit, "a", star, .Some(.NotReached("no connection")))
+        assert s.offline.waits("a")
+        let _ = sent(mut s)
+        fax.app.play(mut s, [.Select(.Open), .Select(.Act(.Archive))])
+        assert sent(mut s) == "busy b" && s.offline.queue.len() == 2
+    }
+}

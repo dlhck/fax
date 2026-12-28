@@ -1,0 +1,45 @@
+namespace fax.actions
+
+const ALL: [Kind; 10] = [.Archive, .MoveToInbox, .Delete, .Restore, .Spam, .NotSpam, .MarkUnread, .MarkRead, .Star, .Label("L")]
+
+fn thread(labels: Vec<str>, unread: bool) -> fax.gmail.Thread {
+    fax.gmail.Thread { id: "t", messages: [fax.gmail.Message { id: "a", label_ids: labels.clone(), unread }, fax.gmail.Message { id: "b", label_ids: labels.clone(), unread }] }
+}
+
+fn sorted(t: fax.gmail.Thread) -> Vec<Vec<str>> { t.messages.map { m => let l = m.label_ids.clone(); l.sort(); l } }
+
+test "undo gives the labels back" {
+    let states: [Vec<str>; 4] = [["INBOX", "UNREAD"], ["INBOX", "STARRED", "L"], ["L"], ["SPAM"]]
+    for labels in states {
+        for kind in ALL {
+            let t = thread(labels, fax.gmail.contains(labels, "UNREAD"))
+            // Only a thread in Spam has "Not spam", and only the others have "Report spam".
+            if (kind == .NotSpam) != t.has_label("SPAM") && (kind == .NotSpam || kind == .Spam) { continue }
+            let before = sorted(t)
+            let .Some(p) = plan(kind, t, "L") else { continue }
+            // Gmail remembers the inbox of a thread in the trash. The label change does not.
+            if kind == .Restore { continue }
+            for op in p.ops { t.apply(op) }
+            assert sorted(t) != before
+            for op in p.undo { t.apply(op) }
+            assert sorted(t) == before
+        }
+    }
+}
+
+test "an action that changes nothing has no plan" {
+    let inbox: Vec<str> = ["INBOX"]
+    let none: Vec<str> = []
+    assert plan(.Archive, thread(none, false), "") is .None && plan(.MoveToInbox, thread(inbox, false), "") is .None
+    assert plan(.MarkRead, thread(inbox, false), "") is .None
+}
+
+test "a star goes on the newest message, and unstar takes each star" {
+    let none: Vec<str> = []
+    let t = thread(none, false)
+    let .Some(p) = plan(.Star, t, "") else { assert false; return }
+    for op in p.ops { t.apply(op) }
+    assert !t.messages[0].has_label("STARRED") && t.messages[1].has_label("STARRED")
+    let .Some(q) = plan(.Star, t, "") else { assert false; return }
+    assert q.text == "Star removed" && q.undo.len() == 1
+}

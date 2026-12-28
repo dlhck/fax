@@ -1,0 +1,84 @@
+/// The steps of the scenes with drafts. Demo mode only.
+namespace fax.draft_ui
+
+pub enum Step {
+    /// Put the drafts of `fax.demo.drafts` into Gmail of demo mode and into their threads.
+    Drafts,
+    /// Open this draft.
+    Open(str),
+    /// The open editor saves its draft now.
+    Save,
+    /// The next saves fail with this error, or work again.
+    SaveError(Option<str>),
+    /// The draft of the open composer changes in another app. With `true`, the other app sends or
+    /// discards it.
+    Elsewhere(bool),
+    /// The sends fail as without a network.
+    Lost(bool),
+    /// The Undo Send hold has this number of seconds.
+    Hold(u64),
+    /// End each hold now.
+    Release,
+    /// The app starts after a quit with this number of messages in the hold.
+    Unsent(u64),
+    /// Do these steps at once.
+    All(Vec<Step>),
+}
+
+fn play_step(mut s: fax.app.State, step: Step) needs { fax.app.World } {
+    if !s.is_demo() { return }
+    match step {
+        .Drafts => demo_drafts(mut s, fax.demo.drafts())
+        .Open(id) => open_draft(mut s, .Some(id.clone()), .None, false)
+        .Save => save_now(mut s)
+        .SaveError(error) => s.drafts.demo.fail = error.clone()
+        .Elsewhere(gone) => elsewhere(mut s, gone)
+        .Lost(lost) => s.drafts.demo.lost = lost
+        .Hold(seconds) => s.drafts.undo_send = seconds
+        .Release => {
+            let holds: Vec<(u64, fax.hold.State)> = []
+            s.drafts.jobs.for_each { id, j => if j.held is .Some(h) { holds.push((id, h.state)) } }
+            for (id, state) in holds { release(mut s, id, state) }
+        }
+        .Unsent(count) => {
+            for i in 0..count { s.drafts.held.add("r-unsent-$i", i) }
+            unsent_at_start(mut s)
+        }
+        .All(steps) => for one in steps { play_step(mut s, one) }
+    }
+}
+
+/// Put drafts into Gmail of demo mode and into their threads.
+pub fn demo_drafts(mut s: fax.app.State, drafts: Vec<(fax.gmail.DraftRef, str)>) needs { fax.app.World } {
+    let all = s.fixture.take() ?? []
+    for (reference, raw) in drafts {
+        let message = fax.gmail.open_raw(reference, raw).message
+        message.date = fax.dates.now() * 1000
+        match all.find_index({ t => t.id == reference.thread_id }) {
+            .Some(at) => all[at].messages.push(message)
+            .None => all.push(fax.gmail.Thread { id: reference.thread_id.clone(), messages: [message] })
+        }
+    }
+    s.fixture = .Some(all)
+    s.drafts.demo.drafts.append_cloned(drafts)
+    s.page += 1
+    s.sync()
+    load_count(mut s)
+}
+
+fn save_now(mut s: fax.app.State) needs { fax.app.World } {
+    let job = composer_job(mut s)
+    if job is .None { job = job_of(s, .Reply) }
+    let .Some(id) = job else { return }
+    let now = std.sys.Clock.now()
+    change(mut s, id) { mut j => j.autosave.now(now) }
+    ask_snapshot(mut s, id)
+}
+
+fn elsewhere(mut s: fax.app.State, gone: bool) needs { fax.app.World } {
+    let .Some(id) = composer_job(mut s) else { return }
+    let .Some(j) = s.drafts.jobs.get_view(id) else { return }
+    let .Some(draft) = j.autosave.known.draft.clone() else { return }
+    if gone { s.drafts.demo.drafts.retain({ d => d.0.id != draft.id }); return }
+    for d in mut s.drafts.demo.drafts { if d.0.id == draft.id { d.0.message_id.push("-web") } }
+}

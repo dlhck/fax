@@ -1,0 +1,117 @@
+/// The native parts of the app that are not the web view of the mail: what they ask of macOS, and
+/// the texts that they send to the window loop with `fax_post`.
+namespace fax.native
+
+/// Small services of macOS. In a capture, none of them opens or changes something outside of the
+/// app.
+pub shareable service Native {
+    /// The version of macOS, such as `15.1`.
+    fn macos() -> str
+    /// The Command key is down now. A link of the page and a click give no modifiers.
+    fn command_down() -> bool
+    /// Mark a file as downloaded from the internet, as a browser does. Without the mark, macOS does
+    /// not check an app or an installer from a mail.
+    fn quarantine(path: str) -> bool
+    /// Give a file to its default app, or show it in Finder. False when macOS did not do it.
+    fn open_file(path: str, reveal: bool) -> bool
+    /// Show a file in the Quick Look panel. Its keys come back as texts: see `take`.
+    fn preview(path: str)
+    fn end_preview()
+    /// The folder of the shares of the share extension. `.None` in a build without it.
+    fn shares() -> Option<str>
+    /// Draw an image file as a tile: 64 × 64 pixels in RGBA on white, with round corners. False when
+    /// it is not an image.
+    fn tile(file: [u8], mut pixels: Vec<u8>) -> bool
+}
+
+pub layer Native.None: Native {
+    fn macos() -> str { "unknown" }
+    fn command_down() -> bool { false }
+    fn quarantine(_path: str) -> bool { true }
+    fn open_file(_path: str, _reveal: bool) -> bool { false }
+    fn preview(_path: str) {}
+    fn end_preview() {}
+    fn shares() -> Option<str> { .None }
+    fn tile(_file: [u8], mut _pixels: Vec<u8>) -> bool { false }
+}
+
+pub layer Native.Mac: Native needs { Functions } {
+    fn macos() -> str { "${Functions.macos_part(0)}.${Functions.macos_part(1)}${if Functions.macos_part(2) > 0 { ".${Functions.macos_part(2)}" } else { "" }}" }
+    fn command_down() -> bool { Functions.command_down() == 1 }
+    fn quarantine(path: str) -> bool { Functions.quarantine(path) == 1 }
+    fn open_file(path: str, reveal: bool) -> bool { Functions.open_file(path, if reveal { 1 } else { 0 }) == 1 }
+    fn preview(path: str) { Functions.preview(path) }
+    fn end_preview() { Functions.end_preview() }
+    fn shares() -> Option<str> {
+        let path: Vec<u8> = Vec.filled(1024, 0)
+        let size = Functions.shares(mut path.items.slice_mut(0, 1024)).to_u64()
+        if size == 0 { return .None }
+        try std.text.from_utf8_slice(path[0..size])
+    }
+    fn tile(file: [u8], mut pixels: Vec<u8>) -> bool { let n = pixels.len(); Functions.tile(file, mut pixels.items.slice_mut(0, n)) == 1 }
+}
+
+/// The C functions of `native_mac.m` and `quick_look_mac.m`.
+priv shareable extern service Functions {
+    fn macos_part(index: u32) -> i64 = "fax_macos_part"
+    fn command_down() -> i32 = "fax_command_down"
+    fn quarantine(path: [u8]) -> i32 = "fax_quarantine"
+    fn open_file(path: [u8], reveal: i32) -> i32 = "fax_open_file"
+    fn preview(path: [u8]) = "fax_quick_look_show"
+    fn end_preview() = "fax_quick_look_close"
+    fn shares(mut path: [u8]) -> u32 = "fax_shares"
+    fn tile(file: [u8], mut pixels: [u8]) -> i32 = "fax_tile"
+}
+
+/// The hooks that the app installs when it starts. In a capture, only the key log works.
+pub extern service Hooks {
+    /// The `fax://` links of macOS. Before the first window opens.
+    fn links() = "fax_links_install"
+    /// The Google client of the app bundle goes to the environment: see `fax.config`.
+    fn built_client() = "fax_built_client"
+    /// 0 when another Fax runs. It uses the same files, so this one must stop.
+    fn alone() -> i32 = "fax_alone"
+    /// The menus "Fax" and "Edit". After the first window opened.
+    fn menu() = "fax_menu_install"
+    /// Write a note to the file `path` when the app stops: see `fax.panic_log`.
+    fn panic(path: [u8], version: [u8]) = "fax_panic_install"
+    fn key_log() = "fax_key_log_install"
+}
+
+/// Take a text that a native part sent. The result is false for a link of a page.
+pub fn take(mut s: fax.app.State, text: str, mut cmds: ui.Cmds<fax.app.Msg>) -> bool needs { fax.app.World } {
+    if text.starts_with(fax.mail_html.SCHEME) { fax.files_ui.link(mut s, text); return true }
+    let .Some(rest) = fax.text.strip_prefix(text, "app:") else { return false }
+    let (name, value) = fax.text.split_once(rest, "/") ?? (rest.clone(), "")
+    match name {
+        "area-escape" => fax.app.update(mut s, .Escape, mut cmds)
+        "area-submit" => fax.app.update(mut s, .Feedback(.Submit), mut cmds)
+        "area-text" => {
+            let .Some((lines, typed)) = fax.text.split_once(value, "/") else { return true }
+            let count: Option<u64> = try std.num.parse_u64(lines)
+            fax.app.update(mut s, .Feedback(.Text(typed, count ?? 1)), mut cmds)
+        }
+        "preview-up" => fax.app.update(mut s, .Files(.PanelMove(-1)), mut cmds)
+        "preview-down" => fax.app.update(mut s, .Files(.PanelMove(1)), mut cmds)
+        "menu-updates" => menu(mut s, .Updates(.Key), mut cmds)
+        // The feedback dialog closes the palette.
+        "menu-feedback" => if fax.command_ui.covers(s) { fax.app.update(mut s, .Command(.Feedback), mut cmds) } else { menu(mut s, .Feedback(.Open), mut cmds) }
+        "menu-settings" => menu(mut s, .Settings(.Toggle), mut cmds)
+        "open" => fax.external.open(mut s, value, mut cmds)
+        "key" => if fax.key_log.from_hook(value) is .Some(k) && k.line() is .Some(line) { std.sys.Stdio.eprintln(line) }
+        "key-text" => {
+            let (code, class) = fax.text.split_once(value, "/") ?? ("", "")
+            let unit: Option<u64> = try std.num.parse_u64(code)
+            if unit is .Some(u) && u <= 0xffff && fax.key_log.text_line([u.to_u16()], class) is .Some(line) { std.sys.Stdio.eprintln(line) }
+        }
+        "preview-close" => { fax.files_ui.end_preview(mut s); fax.attach_preview.end(mut s) }
+        _ => ()
+    }
+    true
+}
+
+/// An item of the menu bar. Its key comes here too, because AppKit asks the menu first. A dialog keeps
+/// the keys.
+fn menu(mut s: fax.app.State, m: fax.app.Msg, mut cmds: ui.Cmds<fax.app.Msg>) needs { fax.app.World } {
+    if !s.dialog_open() { fax.app.update(mut s, m, mut cmds) }
+}

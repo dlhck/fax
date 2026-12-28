@@ -1,0 +1,94 @@
+/// The logos of the senders in the rows. A sender without a logo has the first letter on a color. A
+/// person of the user's own domain has the letter too, because one logo for all colleagues tells
+/// nothing.
+namespace fax.logo_ui
+
+/// Requests that run at the same time.
+const LIMIT: u64 = 4
+/// The side of a logo in pixels, and its bytes.
+const SIDE: u64 = 64
+const BYTES: u64 = SIDE * SIDE * 4
+
+pub struct Part {
+    /// The images by domain. Demo mode has them by address.
+    pub images: std.Map<str, ui.ImageId> = []
+    /// The files that the window loop did not upload yet.
+    pub arrived: Vec<(str, Vec<u8>)> = []
+    /// The images of an old session. The window loop releases them.
+    gone: Vec<ui.ImageId> = []
+    /// The domains that the session asked for.
+    asked: std.Set<str> = []
+    waiting: Vec<str> = []
+    running: u64 = 0
+}
+
+pub struct Work { pub domain: str }
+
+/// `bytes` is `.None` without an answer: the letter stays until the next start.
+pub struct Event { pub domain: str, pub bytes: Option<Vec<u8>> }
+
+pub fn perform(w: Work) -> Event needs { fax.os.Http } {
+    let bytes: Option<Vec<u8>> = try fax.logos.fetch(w.domain)
+    Event { domain: w.domain.clone(), bytes }
+}
+
+/// Ask for the logos of the listed senders that the session did not ask for yet.
+pub fn load(mut s: fax.app.State) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if s.is_demo() || !s.session.on { return }
+    let own = fax.logos.domain(s.me)
+    for r in s.rows {
+        let .Thread { line: .Some(line), .. } = r else { continue }
+        let .Some(name) = fax.logos.domain(line.email) else { continue }
+        if own == .Some(name.clone()) || s.logos.asked.contains(name) { continue }
+        s.logos.asked.insert(name.clone())
+        // An empty file is a domain without a logo.
+        if fax.logos.saved(s.session.account, name) is .Some(bytes) { arrive(mut s, name, bytes) } else { s.logos.waiting.push(name) }
+    }
+    while s.logos.running < LIMIT && s.logos.waiting.try_remove(0) is .Some(name) {
+        s.logos.running += 1
+        s.work.push(.Logo(Work { domain: name }))
+    }
+}
+
+/// Take an answer of the current session. Sign-out deleted the files, so an old session writes none.
+pub fn take(mut s: fax.app.State, e: Event) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if s.logos.running > 0 { s.logos.running -= 1 }
+    if e.bytes is .Some(bytes) {
+        fax.logos.save(s.session.account, e.domain, bytes)
+        arrive(mut s, e.domain, bytes)
+    }
+    load(mut s)
+}
+
+fn arrive(mut s: fax.app.State, name: str, bytes: Vec<u8>) {
+    if fax.logos.is_logo(bytes) { s.logos.arrived.push((name.clone(), bytes.clone())) }
+}
+
+/// The session ends.
+pub fn end(mut s: fax.app.State) {
+    let gone = s.logos.gone.clone()
+    for (_, image) in s.logos.images.entries() { gone.push(image) }
+    s.logos = Part { gone }
+}
+
+/// The logo of the sender with this address.
+pub fn of(s: fax.app.State, email: str) -> Option<ui.ImageId> {
+    if s.logos.images.get_cloned(email) is .Some(image) { return .Some(image) }
+    let name = fax.logos.domain(email)?
+    s.logos.images.get_cloned(name)
+}
+
+/// Upload the logos that arrived.
+pub fn show(mut s: fax.app.State, mut r: ui.app.Runner<ui.app.Main, fax.app.Msg>) needs { fax.native.Native, ui.WindowHost } {
+    if s.logos.arrived.is_empty() && s.logos.gone.is_empty() { return }
+    r.with_window(ui.app.MAIN) { mut w =>
+        for image in std.mem.take(mut s.logos.gone) { w.release_image(image) }
+        for (name, bytes) in std.mem.take(mut s.logos.arrived) {
+            let pixels: Vec<u8> = Vec.filled(BYTES, 0)
+            if !fax.native.Native.tile(bytes, mut pixels) { continue }
+            s.logos.images.insert(name.clone(), w.upload_image(pixels, SIDE, SIDE))
+        }
+    }
+    r.invalidate(ui.app.MAIN)
+    r.wake_now()
+}

@@ -1,0 +1,69 @@
+/// The invented drafts of the scenes. As in `demo.blood`, use only `example.com`.
+namespace fax.demo
+
+/// The drafts in Gmail, as raw RFC 5322 text: a new message and a reply in "contract" that Fax
+/// saved, a draft that Gmail web saved, with a table and colors, and a draft with script in it. It
+/// must run no script in the editor.
+pub fn drafts() -> Vec<(fax.gmail.DraftRef, str)> needs { std.sys.Clock } {
+    let original = fax.gmail.Message {}
+    for t in fixture(fax.dates.now()).threads { if t.id == "contract" { original = t.messages[t.last_index()].clone() } }
+    let signature = "${fax.drafts.SIGNATURE_START}$SIGNATURE</div>"
+    let new = fax.gmail.Draft {
+        marker: .Some(fax.drafts.Marker { token: "0000000000000001" }.header()), to: [LENA], subject: "Offsite agenda"
+        body: "Hi Lena,\n\nHere is the **agenda** for the offsite:\n\n- Roadmap\n- Hiring"
+        html: .Some("<p>Hi Lena,</p><p>Here is the <strong>agenda</strong> for the offsite:</p><ul><li>Roadmap</li><li>Hiring</li></ul>$signature")
+    }
+    let quote = fax.reply.Quote.new(original, .Reply)
+    let (quote_text, quote_html) = quote.wrap(quote.html, quote.text)
+    let reply = fax.gmail.Draft {
+        marker: .Some(fax.drafts.Marker { token: "0000000000000002", kind: .Some(.Reply), quote: .Some(false) }.header())
+        to: [MAYA], subject: "Re: Contract review before Friday"
+        body: "Hi Maya,\n\nLegal agrees with *30 days*. I send the signed copy today.$quote_text"
+        html: .Some("<p>Hi Maya,</p><p>Legal agrees with <em>30 days</em>. I send the signed copy today.</p>$signature$quote_html")
+        reply_id: original.rfc_id.clone(), references: original.references.clone()
+    }
+    // Gmail web writes no `X-Fax-Draft` header.
+    let web = fax.gmail.Draft {
+        to: [THEO], subject: "Budget numbers", body: "Theo, the numbers:\n\nQ1 12\nQ2 15"
+        html: .Some("<div dir=\"ltr\">Theo, the <span style=\"color:#cc0000\">numbers</span>:<table><tr><td>Q1</td><td>12</td></tr><tr><td>Q2</td><td>15</td></tr></table></div>")
+    }
+    let hostile = fax.gmail.Draft {
+        subject: "Invoice", body: "Invoice attached"
+        html: .Some("<p>Invoice <a href=\"javascript:window.faxHostile=21\" onclick=\"window.faxHostile=22\">here</a></p><img src=\"x\" onerror=\"window.faxHostile=23\"><script>window.faxHostile=24</script><iframe srcdoc=\"<script>parent.faxHostile=25</script>\"></iframe>")
+    }
+    [
+        (draft_ref("r-offsite", "draft-offsite"), new.rfc822())
+        (draft_ref("r-contract", "contract"), reply.rfc822())
+        (draft_ref("r-budget", "draft-budget"), web.rfc822())
+        (draft_ref("r-invoice", "draft-invoice"), hostile.rfc822())
+    ]
+}
+
+/// The messages of the outbox, as the send writes them: a new message with a file, and a reply in
+/// the thread "contract". Each is a thread id and a raw message.
+pub fn outbox() -> Vec<(Option<str>, str)> {
+    let new = fax.gmail.Draft {
+        marker: .Some(fax.drafts.Marker { token: "00000000000000b1" }.header()), to: [MAYA], subject: "Halden budget for Q3", body: "Hi Maya,\n\nThe budget is attached."
+        files: [fax.mime.File { name: "Halden budget.xlsx", mime_type: SHEET, data: file_bytes(48_000) }]
+    }
+    let reply = fax.gmail.Draft { marker: .Some(fax.drafts.Marker { token: "00000000000000b2" }.header()), to: [THEO], subject: "Re: Contract review before Friday", body: "Thanks, Theo. I will sign it today." }
+    [(.None, new.rfc822()), (.Some("contract"), reply.rfc822())]
+}
+
+/// The drafts that wait for their time, each with the seconds from the demo clock to its time and its
+/// send address.
+pub fn scheduled() -> Vec<(fax.gmail.DraftRef, str, i64, Option<str>)> {
+    let travel = "Hi Lena, the train leaves at 08:12. The tickets are in the shared folder."
+    let invoice = "Hi Maya, a reminder that invoice 2026-114 is due on Friday."
+    let one = fax.gmail.Draft { to: [LENA], subject: "Offsite travel plan", body: travel.clone(), html: .Some("<p>$travel</p>") }
+    let two = fax.gmail.Draft { from: .Some("Fernhill Billing <billing@example.com>"), to: [MAYA], subject: "Invoice 2026-114 is due", body: invoice.clone(), html: .Some("<p>$invoice</p>") }
+    let of: Vec<(str, str, i64, bool)> = [("1", one.rfc822(), 90 * 60, false), ("2", two.rfc822(), 22 * 3600 + 30 * 60, true)]
+    let out: Vec<(fax.gmail.DraftRef, str, i64, Option<str>)> = []
+    for (n, raw, wait, billing) in of {
+        let from: Option<str> = if billing { .Some("billing@example.com") } else { .None }
+        out.push((fax.gmail.DraftRef { id: "r-later-$n", message_id: "r-later-$n-m1", thread_id: "draft-later-$n" }, raw.clone(), wait, from))
+    }
+    out
+}
+
+fn draft_ref(id: str, thread: str) -> fax.gmail.DraftRef { fax.gmail.DraftRef { id: id.clone(), message_id: "$id-m0", thread_id: thread.clone() } }

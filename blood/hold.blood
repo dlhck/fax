@@ -1,0 +1,133 @@
+/// Undo Send. After `⌘↵`, Fax holds the message for some seconds before it sends it, as Gmail
+/// web does. The Gmail API has no method to take back a sent message, so the hold is in Fax only.
+///
+/// - While the hold runs, the message is a Gmail draft: Fax saves it at once. The send at the end
+///   of the hold is `drafts.send` with that draft.
+/// - Fax never sends a held message after the app closed. A record of the held drafts
+///   (`held.json`) tells the next start that a message was not sent. The record has draft ids and
+///   times only: no subject, no address and no body.
+namespace fax.hold
+
+/// The hold times that the settings offer, in seconds. 0 is off.
+pub const CHOICES: [u64; 5] = [0, 5, 10, 20, 30]
+/// The hold time when `config.json` has no valid value.
+pub const DEFAULT: u64 = 10
+/// The largest number of entries in `held.json`.
+const MAX_ENTRIES: u64 = 100
+/// The longest draft id that the record accepts.
+const MAX_ID: u64 = 64
+
+/// The hold time for a value of `config.json`. A value that the settings do not offer gives the
+/// default.
+pub fn seconds(value: Option<u64>) -> u64 {
+    let v = value ?? DEFAULT
+    for c in CHOICES { if c == v { return v } }
+    DEFAULT
+}
+
+/// The state of one held message. The times are those of `std.sys.Clock.now`, in nanoseconds.
+@derive(Eq, Show, Copy)
+pub enum State {
+    /// Fax sends the message at this time.
+    Holding(u64),
+    /// The send request runs. Undo is not possible now.
+    Sending,
+    /// The user stopped the send.
+    Undone,
+    /// The send failed. The message is still a draft.
+    Failed,
+}
+
+pub fn State.start(now: u64, seconds: u64) -> State { State.Holding(now + seconds * 1_000_000_000) }
+
+/// The timer of the hold ended: the send starts. It gives `true` when it does. The end time of the
+/// hold identifies it, so a timer of an earlier hold of the same message does nothing.
+pub fn State.release(mut s: State) -> bool {
+    if !(s is .Holding(_)) { return false }
+    s = State.Sending
+    true
+}
+
+/// The user stops the send, or opens a message whose send failed. It gives `true` when the
+/// message comes back to the user.
+pub fn State.undo(mut s: State) -> bool {
+    if s is .Sending || s is .Undone { return false }
+    s = State.Undone
+    true
+}
+
+pub fn State.fail_send(mut s: State) { if s is .Sending { s = State.Failed } }
+
+/// One held draft in `held.json`.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Entry {
+    /// The Gmail draft id.
+    pub draft: str
+    /// The start of the hold, in Unix seconds.
+    pub at: u64
+}
+
+/// A Gmail draft id has letters, digits, `-` and `_` only.
+fn valid_id(id: str) -> bool {
+    if id.is_empty() || id.len() > MAX_ID { return false }
+    for b in std.bytes.of_str(id) { if !fax.text.is_alnum(b) && b != '-' && b != '_' { return false } }
+    true
+}
+
+/// The held drafts on disk. Without a path, as in demo mode, in a capture and in tests, nothing
+/// goes to disk.
+pub struct Records {
+    pub entries: Vec<Entry> = []
+    path: Option<str> = .None
+}
+
+/// The record of `account`.
+pub fn load(account: fax.accounts.Account) -> Records needs { std.sys.Fs, std.sys.Env } {
+    load_from(std.path.join(account.dir(), "held.json"))
+}
+
+/// A file that does not parse, that has an unknown field or a bad id, gives no entries. The next
+/// save replaces it.
+fn load_from(path: str) -> Records needs { std.sys.Fs } {
+    let parsed: Option<Vec<Entry>> = try std.json.decode<Vec<Entry>>(fax.os.read(path) ?? "")
+    let entries = parsed ?? []
+    if entries.len() > MAX_ENTRIES { entries = [] }
+    for e in entries.clone() { if !valid_id(e.draft) { entries = [] } }
+    Records { entries, path: .Some(path.clone()) }
+}
+
+/// Record a held draft. The oldest entry goes when the record is full.
+pub fn Records.add(mut r: Records, draft: str, at: u64) needs { std.sys.Fs } {
+    if !valid_id(draft) { return }
+    for e in r.entries { if e.draft == draft { return } }
+    if r.entries.len() >= MAX_ENTRIES { let _oldest: Option<Entry> = try r.entries.remove(0) }
+    r.entries.push(Entry { draft: draft.clone(), at })
+    r.save()
+}
+
+/// The hold of this draft ended: sent, undone, or the user knows that it failed.
+pub fn Records.remove(mut r: Records, draft: str) needs { std.sys.Fs } {
+    let kept: Vec<Entry> = []
+    for e in r.entries { if e.draft != draft { kept.push(e.clone()) } }
+    if kept.len() == r.entries.len() { return }
+    r.entries = kept
+    r.save()
+}
+
+/// The entries of a run that ended in a hold. The record is empty after this.
+pub fn Records.take(mut r: Records) -> Vec<Entry> needs { std.sys.Fs } {
+    let entries = std.mem.take(mut r.entries)
+    if !entries.is_empty() { r.save() }
+    entries
+}
+
+/// An empty record removes the file.
+fn Records.save(r: Records) needs { std.sys.Fs } {
+    let .Some(path) = r.path else { return }
+    if r.entries.is_empty() {
+        let _done: Option<()> = try std.sys.Fs.remove(path)
+        return
+    }
+    let _done: Option<()> = try fax.os.write_private(path, std.bytes.of_str(std.json.encode(r.entries)))
+}

@@ -1,0 +1,100 @@
+namespace fax.contacts
+
+const ME: str = "me@example.com"
+
+fn emails(found: Vec<Contact>) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in found { out.push(c.email.clone()) }
+    out
+}
+
+test "parses quoted commas and bare addresses" {
+    let book = Contacts.from_headers(["\"Lee, Ann\" <ann@example.com>, bob@example.com, Cy <cy@example.com>"], ME)
+    assert book.search("ann", 10) == [Contact { name: "Lee, Ann", email: "ann@example.com" }]
+    assert book.search("bob", 10)[0].name == ""
+    assert emails(book.search("c", 10)) == ["cy@example.com"]
+    assert book.entries.len() == 3
+    // A quote with an escape in a quoted name does not end the name.
+    let odd = Contacts.from_headers(["\"A \\\" , b\" <odd@example.com>, bob@example.com"], ME)
+    assert odd.entries.len() == 2
+}
+
+test "merges duplicates by lowercase email" {
+    let book = Contacts.from_headers(["ann@example.com", "Ann Lee <ANN@example.com>", "\"Other Name\" <ann@example.com>"], ME)
+    assert book.entries.len() == 1
+    assert book.entries[0].count == 3
+    assert book.entries[0].name == "Ann Lee"
+    assert book.entries[0].email == "ann@example.com"
+}
+
+test "drops the own address" {
+    let book = Contacts.from_headers(["Me <Me@Example.com>, ann@example.com"], ME)
+    assert book.search("me", 10).is_empty()
+    assert emails(book.search("ann", 10)) == ["ann@example.com"]
+}
+
+test "ranks prefix matches then frequency then email" {
+    let book = Contacts.from_headers([
+        "Zed Mark <zed@mark.example.org>", "Marta Kay <zz@example.com>", "mark@example.com", "Bo <mark2@example.com>",
+        "Bo <mark2@example.com>", "Al Smark <al@smark.example.net>", "Al Smark <al@smark.example.net>", "Al Smark <al@smark.example.net>"
+    ], ME)
+    // The first three start with the query in the email or the first name. They sort by count,
+    // then by email. Zed matches on the second name word and comes last.
+    assert emails(book.search("MAR", 10)) == ["mark2@example.com", "mark@example.com", "zz@example.com", "zed@mark.example.org"]
+    assert book.search("mar", 2).len() == 2
+    assert book.search("", 10).is_empty()
+    // Domain prefix.
+    assert emails(book.search("smark", 10)) == ["al@smark.example.net"]
+}
+
+test "saves and loads the book" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null } {
+        let a = fax.accounts.FIRST
+        assert Contacts.load(a) is .None
+        let book = Contacts.from_headers(["Ann Lee <ann@example.com>, bob@example.com"], ME)
+        book.set_refreshed(1_700_000_000, 1_700_000_500)
+        book.save(a)
+        let .Some(loaded) = Contacts.load(a) else { assert false; return }
+        assert loaded.refreshed() == .Some(1_700_000_000)
+        assert !loaded.due(1_700_000_500 + REFRESH_SECONDS - 1)
+        assert loaded.search("ann", 10) == [Contact { name: "Ann Lee", email: "ann@example.com" }]
+        assert emails(loaded.search("bob", 10)) == ["bob@example.com"]
+        // A file that is not a book is no book.
+        std.sys.Fs.write(path(a), std.bytes.of_str("{"))?
+        assert Contacts.load(a) is .None
+        Contacts.delete(a)
+        assert !std.sys.Fs.exists(path(a))?
+        Contacts.delete(a)
+    }
+}
+
+test "merges newer mail into the book" {
+    let book = Contacts.from_headers(["bob@example.com", "ann@example.com"], ME)
+    book.merge(Contacts.from_headers(["Bob Ray <BOB@example.com>", "cy@example.com", "me@example.com"], ME))
+    assert book.entries.len() == 3
+    assert book.entries[0].email == "bob@example.com" && book.entries[0].count == 2 && book.entries[0].name == "Bob Ray"
+    assert emails(book.search("cy", 10)) == ["cy@example.com"]
+    // The new mail ranks the address higher.
+    assert emails(book.search("b", 10)) == ["bob@example.com"]
+}
+
+test "refreshes at most once a day" {
+    let book = Contacts.from_headers(["ann@example.com"], ME)
+    // A book that never refreshed is due.
+    assert book.due(5_000_000)
+    book.set_refreshed(1_000_000, 1_000_000)
+    assert !book.due(1_000_000)
+    assert !book.due(1_000_000 + REFRESH_SECONDS - 1)
+    assert book.due(1_000_000 + REFRESH_SECONDS)
+    // A clock that went back does not make it due.
+    assert !book.due(10)
+}
+
+test "a refresh that is behind still waits for the next day" {
+    let book = Contacts.from_headers(["ann@example.com"], ME)
+    // The refresh ran now, but it read only the mail up to an older time.
+    book.set_refreshed(1_000_000, 5_000_000)
+    assert book.refreshed() == .Some(1_000_000)
+    assert !book.due(5_000_000 + REFRESH_SECONDS - 1)
+    assert book.due(5_000_000 + REFRESH_SECONDS)
+}

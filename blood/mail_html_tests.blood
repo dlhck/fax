@@ -1,0 +1,354 @@
+namespace fax.mail_html
+
+const TOKEN: str = "0123456789abcdef0123456789abcdef"
+
+fn sample_colors(n: str) -> Colors {
+    Colors {
+        panel: "#1111$n", text: "#2222$n", text_secondary: "#3333$n", text_tertiary: "#4444$n", border: "#5555$n"
+        selected: "#6666$n", scrollbar: "#7777$n", hover: "#8888$n", destructive_text: "#9999$n"
+    }
+}
+
+fn page() -> Page {
+    let inline: Map<(str, str), str> = Map.new<(str, str), str>()
+    inline.insert(("m", "logo@x"), "data:image/png;base64,AA")
+    Page {
+        token: TOKEN, me: "Alex Morgan", address: "alex.morgan@example.com", inline, end_row: true
+        theme: Theme { light: sample_colors("11"), dark: sample_colors("dd"), invert: "0.965", mail_bg: "#aaaaaa", mail_text: "#bbbbbb" }
+    }
+}
+
+fn with_state(expanded: Vec<str>, quotes: Vec<str>) -> Page {
+    let page = page()
+    page.expanded = expanded.clone()
+    page.quotes = quotes.clone()
+    page
+}
+
+fn mail(html: Option<str>) -> fax.gmail.Message {
+    fax.gmail.Message {
+        id: "m", from_name: "Ann <b>Lee</b>", from_email: "ann@example.com", date: 7
+        body: "1 < 2 & \"so on\"\nsecond line", html: html.clone()
+    }
+}
+
+fn thread(html: Option<str>) -> fax.gmail.Thread { fax.gmail.Thread { id: "t", messages: [mail(html)] } }
+
+fn reply(id: str, html: Option<str>, body: str) -> fax.gmail.Message {
+    let message = mail(html)
+    message.id = id.clone()
+    message.body = body.clone()
+    message.subject = "Re: Plan"
+    message
+}
+
+fn part(id: str, name: str, mime: str, cid: Option<str>) -> fax.gmail.Attachment {
+    fax.gmail.Attachment {
+        part_id: id.clone(), name: name.clone(), mime_type: mime.clone(), size: 1240000
+        content_id: cid.clone(), inline: cid is .Some(_), body: .Id("x")
+    }
+}
+
+fn with_files(html: str) -> fax.gmail.Thread {
+    let thread = thread(.Some(html.clone()))
+    thread.messages[0].attachments = [
+        part("1", "logo.png", "image/png", .Some("logo@x"))
+        part("2", "<b>report</b>.pdf", "application/pdf", .None)
+    ]
+    thread
+}
+
+/// A thread of a mail and two replies with quotes.
+fn replies() -> fax.gmail.Thread {
+    let last = reply("m", .Some("<p>Room 3B.</p><div class=\"gmail_quote\">On Tue, Alex wrote:<blockquote class=\"gmail_quote\"><img src=\"cid:logo@x\">Yes, at ten.</blockquote></div>"), "Room 3B.\n\nOn Tue, Alex wrote:\n> Yes, at ten.")
+    // The logo is an inline image of the quote only.
+    last.attachments = [part("1", "logo.png", "image/png", .Some("logo@x"))]
+    fax.gmail.Thread {
+        id: "t"
+        messages: [
+            reply("m0", .None, "Can we meet on Friday?")
+            reply("m1", .None, "Yes, at ten.\n\nOn Mon, Ann wrote:\n> Can we meet on Friday?\n")
+            last
+        ]
+    }
+}
+
+fn show(thread: fax.gmail.Thread, page: Page) -> str { document(thread, false, |_| "", page) }
+fn dated(thread: fax.gmail.Thread, page: Page) -> str { document(thread, false, |ms| "day $ms", page) }
+
+fn count(text: str, needle: str) -> u64 {
+    let n: u64 = 0
+    let from: u64 = 0
+    while fax.text.find(text, needle, from) is .Some(at) {
+        n += 1
+        from = at + needle.len()
+    }
+    n
+}
+
+test "escapes plain text and headers" {
+    let page = dated(thread(.None), page())
+    assert page.contains("<div class=\"text\">1 &lt; 2 &amp; &quot;so on&quot;\nsecond line</div>")
+    assert page.contains("<div class=\"name\">Ann &lt;b&gt;Lee&lt;/b&gt;</div>")
+    assert page.contains("<div class=\"date\">day 7</div>")
+    assert page.contains("<div class=\"avatar\">A</div>")
+    assert page.contains("<a href=\"fax:$TOKEN/reply-all/m\" title=\"Reply all\">")
+    assert page.contains("<a href=\"fax:$TOKEN/forward/m\" title=\"Forward\">")
+}
+
+test "a draft of Fax has the letter of the account" {
+    let draft = thread(.None)
+    draft.messages[0].from_name = ""
+    draft.messages[0].from_email = ""
+    draft.messages[0].to = "Lena Fischer <lena@example.com>"
+    draft.messages[0].label_ids = ["DRAFT"]
+    let page = show(draft, page())
+    assert page.contains("<div class=\"avatar\">A</div>")
+    assert page.contains("<div class=\"name all\">To Lena Fischer &lt;lena@example.com&gt;</div>")
+    // A thread of drafts only has no row of answers.
+    assert !page.contains("class=\"end\"")
+}
+
+test "the end of the thread answers the newest message" {
+    let thread = thread(.None)
+    let draft = mail(.None)
+    draft.id = "d"
+    draft.label_ids = ["DRAFT"]
+    thread.messages.push(draft)
+    let page = show(thread, page())
+    let at = fax.text.find(page, "<nav class=\"end\">", 0).get()?
+    let end = page[at..].clone()
+    // The draft is the last message, but the row answers the newest mail.
+    for link in [("reply", "Reply"), ("reply-all", "Reply all"), ("forward", "Forward")] {
+        assert end.contains("href=\"fax:$TOKEN/${link.0}/m\"") && end.contains("</svg>${link.1}</a>")
+    }
+    assert end.contains("</nav></main>")
+}
+
+test "a page for the open reply box has no end row" {
+    let page = page()
+    page.end_row = false
+    assert !show(thread(.None), page).contains("class=\"end\"")
+}
+
+test "a sender without a name shows the address one time" {
+    let mail = thread(.None)
+    mail.messages[0].from_name = ""
+    let page = show(mail, page())
+    assert page.contains("<div class=\"name\">ann@example.com</div><div class=\"email\"></div>")
+    assert count(page, "ann@example.com") == 1
+}
+
+test "the account without a name shows the name of the profile" {
+    let mail = thread(.None)
+    mail.messages[0].from_name = ""
+    mail.messages[0].from_email = "Alex.Morgan@example.com"
+    mail.messages[0].to = "Maya Okafor <maya@example.com>"
+    mail.messages[0].cc = "alex.morgan@example.com"
+    mail.messages[0].bcc = "theo@example.com"
+    let html = show(mail, page())
+    assert html.contains("<div class=\"name\">Alex Morgan</div><div class=\"email\">Alex.Morgan@example.com</div>")
+    assert html.contains("<span class=\"line\">to Maya Okafor, cc me, bcc theo@example.com</span>")
+    // The recipients line is below the header, outside the link that closes the message.
+    assert html.contains("</header><div class=\"to\"><a href=\"fax:$TOKEN/recipients/m\"")
+    // Without the name of the profile, the address shows one time.
+    let page = page()
+    page.me = "Alex.Morgan@example.com"
+    assert show(mail, page).contains("<div class=\"name\">Alex.Morgan@example.com</div><div class=\"email\"></div>")
+}
+
+test "a closed message of the account shows its recipients" {
+    let thread = replies()
+    thread.messages[0].from_email = "alex.morgan@example.com"
+    thread.messages[0].to = "Theo Brandt <theo@example.com>"
+    thread.messages[1].to = "Sam <sam@example.com>"
+    let page = show(thread, with_state(["m"], []))
+    assert page.contains("</div><div class=\"rcpt\"><span class=\"line\">to Theo Brandt</span></div><div class=\"intro\">")
+    // A closed message of another sender shows its text only.
+    assert !page.contains("to Sam")
+}
+
+test "decodes the name of the sender" {
+    let mail = thread(.None)
+    mail.messages[0].from_name = "=?utf-8?Q?J=C3=BCrgen_<i>?="
+    assert show(mail, page()).contains("<div class=\"name\">Jürgen &lt;i&gt;</div>")
+}
+
+test "the initial is the first letter or digit" {
+    assert initial("'Sam Rivera' via Team", "team@example.com") == "S"
+    assert initial("\"ana\"", "x@example.com") == "A"
+    assert initial("9 Lives Shop", "shop@example.com") == "9"
+    assert initial("élise", "e@example.com") == "É"
+    assert initial("", "_noreply@example.com") == "N"
+    assert initial("--", "'quote'@example.com") == "Q"
+    assert initial("", "") == ""
+}
+
+test "isolates HTML mail in a shadow root" {
+    let page = show(thread(.Some("<p style=\"color:red\">Hi</p>")), page())
+    assert page.contains("<div class=\"html\"><div><template shadowrootmode=\"open\">$DARK<div class=\"fax-mail\" style=\"padding:16px\"><p style=\"color:red\">Hi</p></div></template></div></div>")
+    assert !page.contains("class=\"text\"")
+}
+
+test "the style uses the column sizes" {
+    assert STYLE.contains("max-width: ${COLUMN_WIDTH}px; margin: 0 auto; padding: 0 ${COLUMN_PADDING}px")
+    assert STYLE.contains("html { overflow-y: scroll; }\n::-webkit-scrollbar { width: ${SCROLLBAR_WIDTH}px;")
+}
+
+test "the page uses the colors of the theme" {
+    let page = page()
+    let html = show(thread(.None), page)
+    let (light, dark) = fax.text.split_once(html, "@media (prefers-color-scheme: dark)").get()?
+    for side in [(light, page.theme.light.clone()), (dark.clone(), page.theme.dark.clone())] {
+        assert side.0.contains("--bg: ${side.1.panel};") && side.0.contains("--text: ${side.1.text};")
+        assert side.0.contains("--destructive: ${side.1.destructive_text};")
+    }
+    assert dark.contains("--invert: 0.965; --mail-bg: #aaaaaa; --mail-text: #bbbbbb;")
+    // The page defines each custom property that it uses.
+    let from: u64 = 0
+    while fax.text.find(html, "var(--", from) is .Some(at) {
+        let end = fax.text.find(html, ")", at).get()?
+        assert html.contains(" --${html[at + 6..end]}: ")
+        from = end
+    }
+    assert from > 0
+    // The text sizes of the theme: small 14, regular 14 with a line of 21, mini 12.
+    assert STYLE.contains("font: 14px/20px -apple-system")
+    assert STYLE.contains(".text { font-size: 14px; line-height: 21px;")
+    assert STYLE.contains(".date { flex: none; color: var(--tertiary); font-size: 12px;")
+}
+
+test "HTML mail has the dark filter only on a dark page" {
+    assert STYLE.contains("@media (prefers-color-scheme: dark) {\n  body:not(.original) .html { background: var(--mail-bg); color: var(--mail-text);")
+    assert DARK.starts_with("<style>@media (prefers-color-scheme: dark) {")
+    assert count(DARK, "backdrop-filter: invert(var(--invert)) hue-rotate(180deg);") == 2
+    let mail = thread(.Some("<p style=\"color:#000\">Hi</p><img src=\"cid:logo@x\">"))
+    let html = show(mail, page())
+    assert html.contains("<template shadowrootmode=\"open\">$DARK<div class=\"fax-mail\"") && html.contains("<body><main>")
+    // The original colors: no layer, and the page has the class.
+    let original = page()
+    original.original_colors = true
+    let plain = show(mail, original)
+    assert !plain.contains(DARK) && plain.contains("<body class=\"original\"><main>")
+}
+
+test "the dark layer does not change the mail" {
+    // The mail goes into the page as it is, after the constant style. A style value that closes
+    // the attribute, a `url(` and a style against the layer stay inside the shadow root.
+    let hostile = "<p style=\"color:#000&quot; onload=&quot;x\">a</p><td style=\"background:url(https://example.com/x.png)\">b</td><style>.fax-mail::after{display:none}</style></style><style>body{display:none}"
+    let page = show(thread(.Some(hostile.clone())), page())
+    assert page.contains("$DARK<div class=\"fax-mail\" style=\"padding:16px\">$hostile</div></template>")
+    assert count(page, DARK) == 1
+}
+
+test "blocks remote content unless images are on" {
+    for case in [(false, "data:"), (true, "data: https:")] {
+        // Only images widen, and only to `https:`.
+        let page = document(thread(.None), case.0, |_| "", page())
+        let end = fax.text.find(page, "<style>", 0).get()?
+        assert page[0..end].clone() == "<!doctype html><html><head><meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; img-src ${case.1}\"><meta name=\"referrer\" content=\"no-referrer\">"
+    }
+}
+
+test "a closed message and a hidden quote have no image" {
+    let thread = replies()
+    let pixel = "<img src=\"https://example.com/p.png\">"
+    thread.messages[0].html = .Some("<p>Can we meet on Friday?</p>$pixel")
+    thread.messages[2].html = .Some("<p>Room 3B.</p><div class=\"gmail_quote\">On Tue, Alex wrote:<blockquote class=\"gmail_quote\">${pixel}Yes, at ten.</blockquote></div>")
+    let closed = document(thread, true, |_| "", with_state(["m"], []))
+    assert !closed.contains("example.com/p.png")
+    let open = document(thread, true, |_| "", with_state(["m0", "m"], ["m"]))
+    assert count(open, "example.com/p.png") == 2
+}
+
+test "a closed message is one row" {
+    let rows = dated(replies(), with_state(["m"], []))
+    assert rows.contains("<article class=\"row\" id=\"m-m1\"><a class=\"who\" href=\"fax:$TOKEN/expand/m1\" title=\"Expand\"><div class=\"avatar\">A</div><div class=\"name\">Ann &lt;b&gt;Lee&lt;/b&gt;</div><div class=\"intro\">Yes, at ten.</div><div class=\"date\">day 7</div></a></article>")
+    // A closed message has no body and no answer links.
+    assert !rows.contains("Can we meet on Friday?\n") && !rows.contains("fax:$TOKEN/reply/m1")
+    assert rows.contains("fax:$TOKEN/reply/m")
+    // The only open message does not close.
+    assert rows.contains("<div class=\"who\"><div class=\"avatar\">") && !rows.contains("/collapse/")
+    let two = show(replies(), with_state(["m1", "m"], []))
+    assert two.contains("<a class=\"who\" href=\"fax:$TOKEN/collapse/m\" title=\"Collapse\">")
+    // A thread with one message has no closed state.
+    let one = show(thread(.None), page())
+    assert one.contains("<div class=\"text\">") && !one.contains("/expand/")
+}
+
+test "the intro is one line of 200 characters at most" {
+    let message = mail(.None)
+    message.body = "  a\n\n b\u{a0}c  "
+    assert intro(message) == "a b c"
+    message.body = "é".repeat(300)
+    assert fax.text.char_count(intro(message)) == 200
+    message.body = "${"é".repeat(200)} x"
+    assert fax.text.char_count(intro(message)) == 200
+    message.body = " \n"
+    message.snippet = "From Gmail"
+    assert intro(message) == "From Gmail"
+}
+
+test "the trailing quote is behind a control" {
+    let page = show(replies(), with_state(["m1", "m"], []))
+    assert page.contains("<div class=\"text\">Yes, at ten.</div>") && !page.contains("&gt; Can we meet")
+    assert page.contains("<a class=\"dots\" id=\"q-m1\" href=\"fax:$TOKEN/quote/m1\" title=\"Show quoted text\">•••</a>")
+    assert page.contains("<p>Room 3B.</p></div></template>")
+    // The inline image is only in the hidden quote: no image and no row.
+    assert !page.contains("data:image/png") && !page.contains("class=\"files\"")
+    let open = show(replies(), with_state(["m1", "m"], ["m1", "m"]))
+    assert open.contains("title=\"Hide quoted text\">•••</a></div><div class=\"text\">On Mon, Ann wrote:\n&gt; Can we meet")
+    assert open.contains("<div class=\"fax-mail\" style=\"padding:16px\"><div class=\"gmail_quote\">On Tue, Alex wrote:")
+    assert open.contains("<img src=\"data:image/png;base64,AA\">")
+}
+
+test "a mail cannot forge a control" {
+    // The links of the mail have no token, so the app ignores them.
+    let hostile = "<a href=\"fax:guess/expand/m1\">x</a><a class=\"dots\" href=\"fax:/quote/m1\">•••</a><details open><summary>s</summary></details>"
+    let thread = replies()
+    thread.messages[2].html = .Some(hostile.clone())
+    let page = show(thread, with_state(["m"], []))
+    // The controls of the page are outside the shadow root of the mail.
+    let mail = fax.text.find(page, hostile, 0).get()?
+    let end = fax.text.find(page, "</template>", mail).get()?
+    assert !page[mail..end].contains(TOKEN)
+}
+
+test "shows attachment rows below the mail and inline images" {
+    let page = show(with_files("<img src=\"cid:logo@x\">"), page())
+    assert page.contains("<img src=\"data:image/png;base64,AA\">")
+    // The rows are outside the mail.
+    assert fax.text.find(page, "<div class=\"files\">", 0).get()? > fax.text.find(page, "</template></div></div>", 0).get()?
+    assert page.contains("href=\"fax-attachment:$TOKEN/open/m/2\"") && page.contains("href=\"fax-attachment:$TOKEN/save/m/2\"")
+    assert page.contains("&lt;b&gt;report&lt;/b&gt;.pdf") && page.contains("1.2 MB")
+    // The logo shows in the mail, so it has no row.
+    assert !page.contains("/open/m/1")
+}
+
+test "mail HTML cannot leave its shadow root" {
+    let page = show(with_files("<p>x</p></template></div></div><style>.files{display:none}</style><TEMPLATE shadowrootmode=open></Template >"), page())
+    assert count(page, "</template>") == 1 && count(fax.text.lower(page), "<template") == 1
+    assert page.contains("</x-template></div></div><style>")
+    assert page.contains("<x-template shadowrootmode=open></x-template >")
+}
+
+test "the mail box contains its fixed and moved content" {
+    assert STYLE.contains("overflow-x: auto; contain: layout paint;")
+    // The host of the shadow root is a box inside `.html`, so `:host` rules of the mail, also
+    // with `!important`, stay inside the containment.
+    assert show(with_files("<style>:host{position:fixed!important}</style>"), page()).contains("<div class=\"html\"><div><template")
+}
+
+test "only a row of this page is an action" {
+    let row = "fax-attachment:$TOKEN/save/m/2"
+    assert parse_link(row, TOKEN) == .Some((.Save, "m", "2"))
+    // A link in the mail with a guessed or an old token.
+    assert parse_link("fax-attachment:guess/save/m/2", TOKEN) == .None
+    assert parse_link(row, "fedcba9876543210fedcba9876543210") == .None
+    assert parse_link("fax-attachment:/save/m/2", "") == .None
+    assert parse_link("$row/more", TOKEN) == .None
+    assert parse_link("fax-attachment:$TOKEN/run/m/2", TOKEN) == .None
+    assert parse_link("https://example.com/", TOKEN) == .None
+    // An id cannot add a part to the link.
+    assert link(TOKEN, .Open, "m/../x", "1\"2") == "fax-attachment:$TOKEN/open/m..x/12"
+}

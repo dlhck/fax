@@ -1,0 +1,214 @@
+namespace fax.ui_smart_sync
+
+/// The filters of this Mac and its dialog. The time of each step is the first of January 1970.
+struct Mac {
+    p: SyncPanel
+    s: fax.smart.SmartStore
+}
+
+bundle World = { fax.smart_sync.Mailbox.Memory, std.sys.Random.Live, std.sys.MemFs, std.sys.Clock.Test }
+
+/// Does the run and each run that follows it. The result is the last status.
+fn drive(mut m: Mac, move run: Option<Run>) -> Option<str> needs { fax.smart_sync.Mailbox, std.sys.Random, std.sys.Fs, std.sys.Clock } {
+    let status: Option<str> = .None
+    let next = move run
+    loop {
+        let .Some(now) = std.Option.take(mut next) else { return status }
+        let done = m.p.finish(mut m.s, now.work(), 3600)
+        if done.status is .Some(text) { status = .Some(text.clone()) }
+        next = done.next
+    }
+}
+
+/// Two filters, sync on, and the records of another Mac. `kind` is `on` (in sync), `remote` (a
+/// change waits), `conflict` (this Mac changed the same filter) or `fork` (two heads).
+fn mac(kind: str) -> Mac needs { fax.smart_sync.Mailbox, fax.smart_sync.MemoryBox, std.sys.Random, std.sys.Fs, std.sys.Clock } fails { fax.net.Error } {
+    let trips = fax.smart.new(1, "Trips", "Bookings, flights and check-in for my trips.")
+    trips.mode = .On
+    trips.actions.label = .Some("L-travel")
+    trips.add_example(fax.smart.Example { thread_id: "flight", message_id: "flight-0", matches: true })
+    let m = Mac { p: SyncPanel {}, s: fax.smart.SmartStore {} }
+    m.s.filters = [trips, fax.smart.new(2, "Money", "Invoices and receipts.")]
+    let _ = drive(mut m, m.p.start("me@example.com", m.s.filters, 0))
+    let _ = drive(mut m, m.p.turn_on(m.s.filters, 0))
+    let .Some(known) = m.p.store.state.known else { return m }
+    if kind == "on" { return m }
+    let there = fax.smart_sync.shared(m.s.filters)
+    there[0].description = "Bookings, flights, hotels and check-in for my trips."
+    there.push(fax.smart_sync.shared([receipts()])[0].clone())
+    if kind == "conflict" { m.s.filters[0].set_text("Trips", "Flights and trains for my trips.") }
+    put([known.clone()], -600, there)?
+    if kind == "fork" { put([known.clone()], 60, there[..1].to_vec())? }
+    let _ = drive(mut m, m.p.sync(m.s.filters, 0))
+    m
+}
+
+fn receipts() -> fax.smart.SmartFilter {
+    let f = fax.smart.new(7, "Receipts", "Receipts and invoices from shops and cafés.")
+    f.actions.skip_inbox = true
+    f.mode = .On
+    f
+}
+
+fn put(prev: Vec<fax.smart_sync.Known>, time: i64, filters: Vec<fax.smart_sync.Shared>) needs { fax.smart_sync.MemoryBox, std.sys.Random } fails { fax.net.Error } {
+    let (text, _) = fax.smart_sync.body(fax.smart_sync.new_record(prev, time, filters)?)
+    let _ = fax.smart_sync.MemoryBox.put([fax.smart_sync.MEMORY_LABEL], text)
+}
+
+fn press(mut m: Mac, key: str) -> Option<str> needs { fax.smart_sync.Mailbox, std.sys.Random, std.sys.Fs, std.sys.Clock } { drive(mut m, m.p.key(key, m.s.filters, 0)) }
+
+test "a sync that runs or an open editor blocks the restart" {
+    provide { World } {
+        let m = mac("on")?
+        let run = m.p.sync(m.s.filters, 0)
+        assert m.p.blocks_restart(true) == .Some("Wait until the smart filters are synced, then restart")
+        // A change during the step makes one more step after it.
+        assert m.p.sync(m.s.filters, 0) is .None
+        let .Some(first) = run else { assert false; return }
+        let done = m.p.finish(mut m.s, first.work(), 0)
+        assert done.next is .Some(_)
+        let _ = drive(mut m, move done.next)
+        assert m.p.blocks_restart(true) == .Some("Save or close the smart filter first, then restart")
+        assert m.p.blocks_restart(false) is .None
+    }
+}
+
+test "no step runs before the address of the user, and the first runs once" {
+    provide { World } {
+        let p = SyncPanel {}
+        assert p.turn_on([], 0) is .None && p.blocks_restart(false) is .None
+        assert p.start("", [], 0) is .None
+        assert p.start("me@example.com", [], 0) is .Some(_)
+        assert p.start("me@example.com", [], 0) is .None
+    }
+}
+
+test "a sync change waits for review, and its hiding actions wait for the editor" {
+    provide { World } {
+        let m = mac("remote")?
+        // The change of the other Mac is not active before the user accepts it.
+        assert m.p.found is .Some(.Review(_)) && m.s.get(7) is .None
+        assert m.p.notice() == .Some("A sync change waits.")
+        assert m.p.status() == "A change from another Mac, from 31 Dec, 23:50, waits for your review."
+        let _ = drive(mut m, m.p.open(m.s.filters, 0))
+        let _ = press(mut m, "enter")
+        let .Some(.Review { candidate, .. }) = m.p.view else { assert false; return }
+        let texts = m.p.changes(m.s.filters, candidate).map(change_text)
+        assert texts == ["Changed on the other Mac", "Added on the other Mac"]
+        assert press(mut m, "enter") == .Some("Smart filters of the other Mac accepted")
+        assert m.p.found is .None && m.p.notice() is .None && m.p.view is .Some(.Main)
+        assert m.p.status() == "On. In sync at 01:00."
+        let .Some(got) = m.s.get(7) else { assert false; return }
+        // Its skip of the inbox waits for the editor on this Mac.
+        assert got.unconfirmed && fax.smart.decide(got, .Some(0.99), true) == [.Show]
+        m.p.escape()
+        assert m.p.view is .None
+        let ui = fax.ui_smart.Smart {}
+        ui.store.filters = m.s.filters.clone()
+        ui.open_editor(.Some(7), [], [], fax.store.empty())
+        let cache = fax.store.empty()
+        assert ui.save_editor(mut cache, [])? is .Some(_)
+        let .Some(saved) = ui.store.get(7) else { assert false; return }
+        assert !saved.unconfirmed && fax.smart.decide(saved, .Some(0.99), true) == [.Show, .SkipInbox]
+    }
+}
+
+test "a concurrent edit needs a choice, and a decline changes nothing" {
+    provide { World } {
+        let m = mac("conflict")?
+        let before = m.s.filters.clone()
+        let _ = drive(mut m, m.p.open(m.s.filters, 0))
+        let _ = press(mut m, "enter")
+        let .Some(.Review { candidate, choices }) = m.p.view else { assert false; return }
+        let changes = m.p.changes(m.s.filters, candidate)
+        assert change_text(changes[0]) == "Changed on both Macs. Choose one." && !can_accept(changes, choices)
+        // Without a choice for "Trips", Enter accepts nothing.
+        assert m.p.key("enter", m.s.filters, 0) is .None
+        assert m.p.view is .Some(.Review { .. }) && m.s.filters == before
+        let _ = press(mut m, "d")
+        assert m.s.filters == before && m.p.found is .None && m.p.store.state.declined.len() == 1
+    }
+}
+
+test "a choice for each conflict accepts the change" {
+    provide { World } {
+        let m = mac("conflict")?
+        // The other Mac trashes the record that it replaced.
+        for own in m.p.store.state.own { fax.smart_sync.Mailbox.trash(own.message)? }
+        m.p.review()
+        m.p.choose(1, .Here)
+        assert press(mut m, "enter") == .Some("Smart filters of the other Mac accepted")
+        assert m.s.filters.len() == 3 && m.s.filters[0].description == "Flights and trains for my trips."
+        assert m.p.found is .None
+    }
+}
+
+test "two heads are unclear, and each record waits for its review" {
+    provide { World } {
+        let m = mac("fork")?
+        assert m.p.notice() == .Some("Sync needs you.") && m.p.unclear().len() == 2 && m.p.broken().is_empty()
+        let texts: Vec<str> = []
+        for c in m.p.unclear() { texts.push(record_text(c)) }
+        assert texts.contains("Sync message of 31 Dec, 23:50, with 3 filters")
+        assert texts.contains("Sync message of 1 Jan, 00:01, with 1 filter")
+        let _ = drive(mut m, m.p.open(m.s.filters, 0))
+        let _ = press(mut m, "enter")
+        assert m.p.view is .Some(.Unclear)
+        let _ = press(mut m, "enter")
+        assert m.p.view is .Some(.Review { .. })
+        m.p.escape()
+        assert m.p.view is .Some(.Main)
+    }
+}
+
+test "turn off shows its plan, then trashes the records of this Mac" {
+    provide { World } {
+        let m = mac("on")?
+        let _ = drive(mut m, m.p.open(m.s.filters, 0))
+        let _ = press(mut m, "t")
+        let .Some(.TurnOff(.Some(plan))) = m.p.view else { assert false; return }
+        assert plan.lines() == ["Fax moves this message to the Trash of Gmail. Gmail deletes it from there after 30 days.",
+            "• Sync message of 1 Jan, 00:00", "Then Fax deletes the label “Fax/Smart filters”, because no other message has it."]
+        assert press(mut m, "enter") == .Some("Sync is off. The smart filters stay on this Mac.")
+        assert !m.p.store.state.on && m.s.filters.len() == 2 && m.p.view is .Some(.Main)
+        assert fax.smart_sync.MemoryBox.ids().is_empty() && !fax.smart_sync.MemoryBox.has_label()
+    }
+}
+
+/// A mailbox without a network.
+layer Offline: fax.smart_sync.Mailbox {
+    fn list() -> Vec<str> fails { fax.net.Error } { fail .NotReached("no network") }
+    fn get(_id: str) -> fax.smart_sync.Stored fails { fax.net.Error } { fail .NotReached("no network") }
+    fn insert(_body: str) -> str fails { fax.net.Error } { fail .NotReached("no network") }
+    fn trash(_id: str) fails { fax.net.Error } { fail .NotReached("no network") }
+    fn delete_label() fails { fax.net.Error } { fail .NotReached("no network") }
+}
+
+test "a failed run says what did not work" {
+    provide { Offline, std.sys.Random.Live, std.sys.MemFs, std.sys.Clock.Test } {
+        let m = Mac { p: SyncPanel {}, s: fax.smart.SmartStore {} }
+        let _ = m.p.start("me@example.com", [], 0)
+        let why = fax.net.Error.NotReached("no network").text()
+        assert drive(mut m, m.p.turn_on([], 0)) == .Some("Smart filters not synced: $why")
+        assert drive(mut m, m.p.ask_turn_off([], 0)) == .Some("Sync not turned off: $why")
+        // The dialog goes back to its first page, and sync stays on.
+        assert m.p.view is .Some(.Main) && m.p.store.state.on && m.p.blocks_restart(false) is .None
+    }
+}
+
+fn label_of(id: str) -> Option<str> { if id == "L1" { .Some("Travel") } else { .None } }
+
+test "a filter in plain words" {
+    let f = receipts()
+    assert describe(fax.smart_sync.shared([f.clone()])[0], label_of) == "On · skip the inbox · 0 examples"
+    f.actions = fax.smart.Actions { label: .Some("L1"), star: true, mark_read: true }
+    f.add_example(fax.smart.Example { thread_id: "a", message_id: "a-1", matches: true })
+    f.mode = .Preview
+    assert describe(fax.smart_sync.shared([f.clone()])[0], label_of) == "Preview · label Travel · star · mark as read · 1 example"
+    f.actions = fax.smart.Actions { label: .Some("L9") }
+    assert describe(fax.smart_sync.shared([f.clone()])[0], label_of) == "Preview · label a label that is not here · 1 example"
+}
+
+test "a time that no clock has gives no text" {
+    provide { std.sys.Clock.Test } { assert when(std.i64.MAX) == "" && when(std.i64.MIN) == "" && when(0) == "1 Jan, 00:00" }
+}

@@ -1,0 +1,290 @@
+/// The signatures: the section "Signatures" of the settings page, and the editor of a Fax signature.
+/// The editor is that of the composer, so a signature has the same formats, and pasted HTML goes
+/// through the same clean step. The menu of a message is in the composer and in the reply box.
+namespace fax.signature_ui
+
+/// Gmail has no link to the signature of one address. This page has the signatures of all addresses.
+const GMAIL_SETTINGS: str = "https://mail.google.com/mail/u/0/#settings/general"
+
+pub struct Part {
+    /// The Fax signatures and the defaults of each address.
+    pub store: fax.signatures.Signatures = fax.signatures.Signatures {}
+    /// The Gmail signature of the default address.
+    pub account: Option<fax.signature.Signature> = .None
+    /// The open editor of a Fax signature.
+    pub edit: Option<Edit> = .None
+    /// The Fax signature with this id waits for a second click on Delete.
+    delete: Option<str> = .None
+    /// The open list of the default of an address. The address is empty while Fax has no send-as
+    /// addresses.
+    list: Option<(str, fax.signatures.Use)> = .None
+}
+
+pub struct Edit {
+    /// `.None` for a new signature.
+    pub id: Option<str> = .None
+    pub name: str = ""
+    pub editor: fax.editor.Editor
+    /// Why the last save failed.
+    pub note: Option<str> = .None
+}
+
+pub enum Msg {
+    New,
+    Edit(str),
+    Close,
+    Name(str),
+    /// The field of the name got the focus of the window.
+    NameFocus,
+    ToBody,
+    Save,
+    Delete(str),
+    Keep,
+    Remove(str),
+    /// Open or close the list of a default.
+    List(str, fax.signatures.Use),
+    Default { email: str, kind: fax.signatures.Use, key: str },
+    Below(bool),
+}
+
+const KEY: str = "signature editor"
+
+pub fn update(mut s: fax.app.State, m: Msg, mut cmds: ui.Cmds<fax.app.Msg>) needs { fax.app.World } {
+    match m {
+        .New => {
+            let editor = fax.editor.Editor { kind: .Signature }
+            editor.style(s.palette())
+            s.signatures.edit = .Some(Edit { editor })
+            fax.editor_view.to_app(mut s)
+            cmds.focus(ui.key("root").child(KEY).child("box").child("body").child("name"))
+        }
+        .Edit(id) => {
+            let .Some(item) = s.signatures.store.get(id) else { return }
+            let editor = fax.editor.Editor { kind: .Signature }
+            editor.style(s.palette())
+            // The body is HTML of the user. It goes through the clean step of a paste.
+            editor.open_draft(item.html, .None, .None, false)
+            s.signatures.edit = .Some(Edit { id: .Some(id.clone()), name: item.name.clone(), editor })
+            to_body(mut s, mut cmds)
+        }
+        .Close => { let _ = close(mut s); cmds.focus(ui.NO_KEY) }
+        .Name(text) => if s.signatures.edit.take() is .Some(e) { s.signatures.edit = .Some(Edit { name: text.clone(), ..e }) }
+        .NameFocus => fax.editor_view.app_has_keys(mut s)
+        .ToBody => to_body(mut s, mut cmds)
+        .Save => with(mut s) { mut e => e.ask(.Send) }
+        .Delete(id) => s.signatures.delete = .Some(id.clone())
+        .Keep => s.signatures.delete = .None
+        .Remove(id) => { s.signatures.delete = .None; let r = try s.signatures.store.remove(id); saved(mut s, r) }
+        .List(email, kind) => {
+            let open = s.signatures.list == .Some((email.clone(), kind))
+            s.signatures.list = if open { .None } else { .Some((email.clone(), kind)) }
+        }
+        .Default { email, kind, key } => {
+            s.signatures.list = .None
+            let r = try s.signatures.store.set_default(email, kind, fax.signatures.parse_choice(key) ?? .None)
+            saved(mut s, r)
+        }
+        .Below(on) => { let r = try s.signatures.store.set_below_quote(on); saved(mut s, r) }
+    }
+}
+
+/// An error goes to the status line.
+fn saved(mut s: fax.app.State, result: Result<(), fax.signatures.Problem>) {
+    if result is .Err(e) { s.mail.status = e.text.clone() }
+}
+
+fn to_body(mut s: fax.app.State, mut cmds: ui.Cmds<fax.app.Msg>) {
+    fax.editor_view.focus(mut s, .Signature)
+    cmds.focus(ui.NO_KEY)
+}
+
+/// Change the open editor.
+pub fn with(mut s: fax.app.State, change: (mut fax.editor.Editor) -> ()) {
+    let .Some(e) = move s.signatures.edit.take() else { return }
+    change(mut e.editor)
+    s.signatures.edit = .Some(move e)
+}
+
+/// The page of the editor told something.
+pub fn told(mut s: fax.app.State, t: fax.editor.Told, mut cmds: ui.Cmds<fax.app.Msg>) needs { fax.app.World } {
+    match t {
+        .Focused => cmds.focus(ui.NO_KEY)
+        .Escape => { let _ = close(mut s) }
+        .Command { key, shift } => if key == "enter" && !shift { update(mut s, .Save, mut cmds) }
+        .Output(parts) => {
+            let .Some(e) = s.signatures.edit.clone() else { return }
+            let error: Option<str> = if e.id is .Some(id) {
+                match try s.signatures.store.update(id, e.name, parts.html) { .Ok(_) => .None, .Err(p) => .Some(p.text.clone()) }
+            } else {
+                match try s.signatures.store.add(e.name, parts.html) { .Ok(_) => .None, .Err(p) => .Some(p.text.clone()) }
+            }
+            if error is .None { let _ = close(mut s) } else { s.signatures.edit = .Some(Edit { note: error, ..e }) }
+        }
+        _ => ()
+    }
+}
+
+/// Escape. It saves nothing. The result is true when the editor closed.
+pub fn close(mut s: fax.app.State) -> bool {
+    if s.signatures.edit is .None { return false }
+    s.signatures.edit = .None
+    fax.editor_view.to_app(mut s)
+    true
+}
+
+pub fn covers(s: fax.app.State) -> bool { s.signatures.edit is .Some(_) }
+
+/// The signature of the account arrived: the open editors follow.
+pub fn changed(mut s: fax.app.State) {
+    let (store, account) = (s.signatures.store.clone(), s.signatures.account.clone())
+    fax.composer_ui.with(mut s) { mut c => c.set_signature(store, account) }
+    fax.reply_ui.signature_arrived(mut s)
+}
+
+// ---- the editor ----
+
+const W: f32 = 560.0
+const TOP: f32 = 96.0
+const HEAD: f32 = 44.0
+const PAGE: f32 = 220.0
+/// The native view is a rectangle. The inset keeps it inside the round corners.
+const INSET: f32 = 3.0
+
+pub fn frame(s: fax.app.State) -> Option<fax.editor_view.Frame> {
+    if s.signatures.edit is .None { return .None }
+    .Some(fax.editor_view.Frame { x: (s.w - W) / 2.0 + 16.0 + INSET, y: TOP + HEAD + 16.0 + 32.0 + 9.75 + INSET, w: W - 32.0 - 2.0 * INSET, h: PAGE - 2.0 * INSET })
+}
+
+pub fn draw(s: fax.app.State, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    let .Some(e) = s.signatures.edit else { return }
+    let title = if e.id is .Some(_) { "Edit signature" } else { "New signature" }
+    fax.control.dialog(mut v, p, KEY, title, fax.control.Frame { w: W, top: TOP, native: true }, .Nothing) { mut v, p =>
+        v.key(.Enter, ui.Mods { cmd: true }, .Signatures(.Save))
+        v.row("head", ui.Box { w: .Fill, h: .Fixed(HEAD - 1.0), gap: 6.5, align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+            fax.draw.icon(mut v, "icon", "signature", fax.draw.ICON, p.text_tertiary)
+            fax.draw.text(mut v, "title", title, fax.draw.Ink { color: p.text, face: ui.FACE_SEMIBOLD })
+        }
+        fax.draw.hline(mut v, p)
+        v.col("body", ui.Box { w: .Fill, h: .Hug, gap: 9.75, pad: ui.Insets.all(16.0) }) { mut v =>
+            fax.control.field(mut v, p, "name", "Name", e.name) { move text => .Signatures(.Name(text)) }
+            v.on_key(.Enter, ui.Mods {}, .Signatures(.ToBody))
+            v.on_input { move e => if e.kind is .Focus { .Send(.Signatures(.NameFocus)) } else { .Pass } }
+            let style = v.style(ui.Style { bg: .Some(p.elevated), border: .Some(p.field_border), border_w: 1.0, radius: fax.theme.RADIUS_8 })
+            v.col("page", ui.Box { w: .Fill, h: .Fixed(PAGE), pad: ui.Insets.all(INSET), style }) { mut v => fax.editor_view.still(s, .Signature, W - 32.0 - 2.0 * INSET, PAGE - 2.0 * INSET, mut v) }
+            fax.control.paragraph(mut v, "about", "Markdown and pasted text keep their format. An image comes from pasted HTML with an https: link. Fax does not upload images.", p.text_tertiary, 12.0, ui.FACE_REGULAR, W - 32.0)
+            if e.note is .Some(note) { fax.control.paragraph(mut v, "note", note, p.destructive_text) }
+        }
+        fax.control.footer(mut v, p) { mut v =>
+            fax.control.button(mut v, p, "cancel", fax.control.Button { label: "Cancel", look: .Ghost }, .Signatures(.Close))
+            fax.control.button(mut v, p, "save", fax.control.Button { label: "Save", look: .Primary }, .Signatures(.Save))
+            fax.draw.tip(mut v, "Save", "⌘↵")
+        }
+    }
+}
+
+// ---- the settings ----
+
+/// The rows of the section "Signatures". `room` is the width below the title of a row.
+pub fn rows(s: fax.app.State, p: fax.theme.Palette, room: f32, mut v: ui.View<fax.app.Msg>) {
+    let gmail: Vec<(str, str, fax.signature.Signature)> = []
+    if s.composer.aliases.is_empty() {
+        if s.signatures.account is .Some(own) { gmail.push(("Gmail signature", s.me.clone(), own.clone())) }
+    }
+    for a in s.composer.aliases {
+        if a.signature is .Some(html) { gmail.push((if a.name.is_empty() { a.email.clone() } else { a.name.clone() }, a.email.clone(), fax.signature.Signature.new(html))) }
+    }
+    for i in 0..gmail.len() {
+        let (name, email, signature) = gmail[i].clone()
+        let help = "Gmail signature of $email. Edit this signature in Gmail settings."
+        setting(mut v, p, "gmail $i", fax.settings.Row { icon: "mail", title: name, help, more: true }, { mut v => gmail_link(mut v, p) }, { mut v => preview(mut v, p, signature, room) })
+    }
+    for item in s.signatures.store.list() { own(s, p, item, room, mut v) }
+    setting(mut v, p, "new", fax.settings.Row { icon: "signature", title: "Fax signatures", help: "A Fax signature stays on this Mac. It is not in Gmail." }
+        { mut v => fax.control.button(mut v, p, "new", fax.control.Button { label: "New signature" }, .Signatures(.New)) }, { mut _v => () })
+    let items = fax.signatures.items(s.signatures.store, s.composer.aliases, s.signatures.account)
+    // Without send-as addresses, the account has the defaults.
+    let addresses: Vec<(str, str)> = s.composer.aliases.map({ a => (a.email.clone(), fax.from.label(a)) })
+    if addresses.is_empty() { addresses.push(("", s.me.clone())) }
+    for a in addresses {
+        setting(mut v, p, "address ${a.0}", fax.settings.Row { icon: "at-sign", title: a.1.clone(), help: "The signature that a message from this address gets.", more: true }, { mut _v => () }) { mut v =>
+            choice(s, p, a.0, .New, items, mut v)
+            choice(s, p, a.0, .Reply, items, mut v)
+        }
+    }
+    let below = s.signatures.store.below_quote()
+    v.col("below", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+        let title = "Put the signature below the quote in replies"
+        v.on_click(.Signatures(.Below(!below)))
+        v.describe_click_label(title)
+        fax.settings.row(mut v, p, fax.settings.Row { icon: "arrow-down-to-line", title, help: "Also in forwards. Gmail puts it above the quote." }, { mut v => fax.control.check_box(mut v, p, below) }, { mut _v => () })
+    }
+}
+
+/// A row with a line below it. Two signatures can have the same name, so `key` is the key.
+fn setting(mut v: ui.View<fax.app.Msg>, p: fax.theme.Palette, key: str, r: fax.settings.Row, control: (mut ui.View<fax.app.Msg>) -> (), below: (mut ui.View<fax.app.Msg>) -> ()) {
+    v.col(key, ui.Box { w: .Fill, h: .Hug }) { mut v =>
+        fax.settings.row(mut v, p, r, control, below)
+        fax.draw.hline(mut v, p)
+    }
+}
+
+fn gmail_link(mut v: ui.View<fax.app.Msg>, p: fax.theme.Palette) {
+    let style = v.style(ui.Style { hover_bg: .Some(p.hover), radius: fax.theme.RADIUS_6 })
+    v.row("gmail", ui.Box { w: .Hug, h: .Fixed(22.75), gap: 3.25, align: .Center, pad: ui.Insets.xy(6.5, 0.0), style }) { mut v =>
+        v.on_click(.OpenUrl(GMAIL_SETTINGS.clone()))
+        v.describe_click_label("Gmail settings")
+        fax.draw.text(mut v, "label", "Gmail settings", fax.draw.Ink { color: p.brand_text })
+        fax.draw.icon(mut v, "icon", "external-link", fax.draw.ICON, p.brand_text)
+    }
+}
+
+/// The first lines of a signature as text.
+fn preview(mut v: ui.View<fax.app.Msg>, p: fax.theme.Palette, signature: fax.signature.Signature, room: f32) {
+    let ink = fax.draw.Ink { color: p.text_secondary, pt: 12.0 }
+    let lines: Vec<str> = []
+    for line in signature.text.split("\n") { if !line.trim().is_empty() && lines.len() < 3 { lines.push(line.clone()) } }
+    let h = 12.0 * 10.0 / 7.0
+    v.row("preview", ui.Box { w: .Fill, h: .Hug, gap: 6.5 }) { mut v =>
+        let edge = v.style(ui.Style { bg: .Some(p.border) })
+        v.col("edge", ui.Box { w: .Fixed(2.0), h: .Fixed(h * lines.len().to_f32()), style: edge }) { mut _v => () }
+        v.col("lines", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+            for i in 0..lines.len() {
+                v.row("line $i", ui.Box { w: .Fill, h: .Fixed(h), align: .Center }) { mut v => fax.draw.text(mut v, "text", fax.draw.fit(mut v, lines[i], ink, room - 8.5), ink) }
+            }
+        }
+    }
+}
+
+fn own(s: fax.app.State, p: fax.theme.Palette, item: fax.signatures.FaxSignature, room: f32, mut v: ui.View<fax.app.Msg>) {
+    let asked = s.signatures.delete == .Some(item.id.clone())
+    let help = if asked { "Delete this signature? Fax deletes it from this Mac. A default that uses it is the Gmail signature again." } else { "Fax signature" }
+    setting(mut v, p, "fax ${item.id}", fax.settings.Row { icon: "signature", title: item.name.clone(), help, more: true }, { mut v =>
+        if asked {
+            fax.control.button(mut v, p, "cancel", fax.control.Button { label: "Cancel", look: .Ghost }, .Signatures(.Keep))
+            fax.control.button(mut v, p, "confirm", fax.control.Button { label: "Delete", look: .Destructive }, .Signatures(.Remove(item.id.clone())))
+        } else {
+            fax.control.button(mut v, p, "edit", fax.control.Button { label: "Edit" }, .Signatures(.Edit(item.id.clone())))
+            fax.control.button(mut v, p, "delete", fax.control.Button { label: "Delete", color: .Some(p.destructive_text) }, .Signatures(.Delete(item.id.clone())))
+        }
+    }, { mut v => preview(mut v, p, fax.signature.Signature.new(item.html), room) })
+}
+
+/// The default of `email` for `kind`, and its open list.
+fn choice(s: fax.app.State, p: fax.theme.Palette, email: str, kind: fax.signatures.Use, items: Vec<fax.signatures.Item>, mut v: ui.View<fax.app.Msg>) {
+    let current = s.signatures.store.default_choice(email, kind)
+    let name: str = if current is .Gmail(_) { "Gmail signature (none)" } else { "No signature" }
+    let at = items.len()
+    for i in 0..items.len() { if items[i].key == current.key() { at = i; name = items[i].name.clone() } }
+    let label = if kind == .New { "New messages" } else { "Replies and forwards" }
+    v.col(label, ui.Box { w: .Fill, h: .Hug, gap: 3.25 }) { mut v =>
+        v.row("line", ui.Box { w: .Fill, h: .Hug, gap: 6.5, align: .Center }) { mut v =>
+            v.row("label", ui.Box { w: .Fixed(160.0), h: .Hug }) { mut v => fax.draw.text(mut v, "text", label, fax.draw.Ink { color: p.text_tertiary }) }
+            fax.control.button(mut v, p, "choice", fax.control.Button { label: name, small: true, tail: "chevron-down" }, .Signatures(.List(email.clone(), kind)))
+        }
+        if s.signatures.list == .Some((email.clone(), kind)) {
+            v.row("list", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 168.0 } }) { mut v =>
+                fax.menu_ui.list(mut v, s.palette(), "rows", fax.menu_ui.signature_rows(items), items.len(), .Some(at)) { i => .Signatures(.Default { email: email.clone(), kind, key: items[i].key.clone() }) }
+            }
+        }
+    }
+}

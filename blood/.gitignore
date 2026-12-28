@@ -1,0 +1,5 @@
+.db*
+fax
+shots/
+__pycache__/
+dist/

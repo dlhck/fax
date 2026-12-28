@@ -1,0 +1,189 @@
+namespace fax.session
+
+pub fn mail(id: str, label: str) -> fax.gmail.Fetched {
+    let m = fax.gmail.parse_rfc822("From: Mara <mara@example.com>\nSubject: $id\n\nHi")
+    m.id = "$id-1"
+    m.label_ids = [label.clone()]
+    fax.gmail.Fetched { thread: fax.gmail.Thread { id: id.clone(), messages: [m] }, history_id: "1", full: true }
+}
+
+/// Signed in, with the threads of `ids` in the inbox and a Jev key.
+pub fn signed_in(ids: Vec<str>) -> fax.app.State needs { World, std.sys.Env.TestControl } {
+    std.sys.Env.Test.set("HOME", "/home")
+    std.sys.Env.Test.set("FAX_GOOGLE_CLIENT_ID", "id")
+    std.sys.Env.Test.set("FAX_GOOGLE_CLIENT_SECRET", "secret")
+    std.sys.Env.Test.set("TYPESAFE_API_KEY", "key")
+    let _ = fax.oauth.store_refresh_token(fax.accounts.FIRST, "token")
+    let s = fax.app.State.new()
+    start(mut s)
+    let labels: Vec<fax.gmail.Label> = [
+        fax.gmail.Label { id: "3", name: "Zoo", user: true }, fax.gmail.Label { id: "2", name: "Fax/Social", user: true }
+        fax.gmail.Label { id: "1", name: "art/ink", user: true }, fax.gmail.Label { id: "0", name: "Art", user: true }, fax.gmail.Label { id: "INBOX", name: "INBOX" }
+    ]
+    take(mut s, .Labels { me: .Some("me@example.com"), labels })
+    list(mut s, ids)
+    s
+}
+
+pub fn list(mut s: fax.app.State, ids: Vec<str>) needs { World } {
+    let run = if s.mail.run is .Some(r) { r.id } else { 0 }
+    take(mut s, .Listed { run, listed: ids.map({ id => fax.gmail.ThreadRef { id: id.clone(), history_id: "1" } }), next: .None })
+    take(mut s, .Piece { run, asked: ids.len(), fetched: ids.map({ id => mail(id, "INBOX") }), error: .None })
+}
+
+pub fn ids(s: fax.app.State) -> str { std.text.join(s.mail.listed.map({ r => r.id.clone() }), " ") }
+fn changes(mut s: fax.app.State) -> u64 {
+    let n: u64 = 0
+    for w in std.mem.take(mut s.work) { if w is .Change { .. } { n += 1 } }
+    n
+}
+
+test "without a client the app shows the setup" {
+    provide { fax.app.Fake } {
+        let s = fax.app.State.new()
+        start(mut s)
+        assert !s.signed_in() && s.session.config is .None && s.session.problem == fax.config.NO_CLIENT
+        assert s.work.is_empty() && s.mail.jobs.is_empty()
+    }
+}
+
+test "a stored token starts the session" {
+    provide { fax.app.Fake } {
+        let s = signed_in(["a", "b"])
+        assert s.session.on && s.session.number == 1 && s.session.connect is .Some(_)
+        assert s.me == "me@example.com" && ids(s) == "a b" && s.mail.status.starts_with("Synced ")
+        assert std.text.join(s.labels.map({ l => l.name.clone() }), " ") == "Art art/ink Zoo"
+        assert s.session.fax_labels.get_cloned("Fax/Social") == .Some("2")
+    }
+}
+
+test "jev reads four threads at once, and its answer sorts the thread" {
+    provide { fax.app.Fake } {
+        let s = signed_in(["a", "b", "c", "d", "e", "f"])
+        assert s.session.running == 4 && s.session.waiting.len() == 2
+        let asked = fax.jev_job.Asked { triage: fax.jev.Triage { action: 0.1, category: .Social }, answers: [], add: ["2"] }
+        take(mut s, .Read { id: "a", last: "a-1", asked })
+        assert s.triage.contains("a") && s.session.running == 4 && s.session.waiting.len() == 1
+        assert s.mail.data.get_view("a") is .Some(x) && x.thread.has_label("2")
+        // A thread that failed waits for the next sync.
+        take(mut s, .NotRead { id: "b", last: "b-1", error: .Other("down") })
+        assert s.mail.status == "Jev: down" && s.session.running == 4 && s.session.waiting.is_empty()
+    }
+}
+
+test "a refused action puts the thread back at its place" {
+    provide { fax.app.Fake } {
+        let s = signed_in(["a", "b", "c"])
+        let _ = changes(mut s)
+        fax.app.play(mut s, [.Act { kind: .Archive, id: .Some("b") }])
+        assert ids(s) == "a c" && changes(mut s) == 1 && s.session.removed.contains("b")
+        take(mut s, .Changed { why: .Action(1), id: "b", ops: [], error: .Some(.Other("refused")) })
+        assert ids(s) == "a b c" && s.notice is .None && s.mail.status == "refused" && !s.session.removed.contains("b")
+    }
+}
+
+test "a sync does not bring back the thread of a running action" {
+    provide { fax.app.Fake } {
+        let s = signed_in(["a", "b", "c"])
+        fax.app.play(mut s, [.Act { kind: .Archive, id: .Some("b") }, .Sync])
+        let run = if s.mail.run is .Some(r) { r.id } else { 0 }
+        let all: Vec<str> = ["a", "b", "c"]
+        take(mut s, .Listed { run, listed: all.map({ id => fax.gmail.ThreadRef { id: id.clone(), history_id: "1" } }), next: .None })
+        assert ids(s) == "a c"
+    }
+}
+
+test "the undo of a running action goes to gmail after it" {
+    provide { fax.app.Fake } {
+        let s = signed_in(["a", "b"])
+        let _ = changes(mut s)
+        fax.app.play(mut s, [.Act { kind: .Archive, id: .Some("a") }, .Undo])
+        assert ids(s) == "a b" && changes(mut s) == 1
+        take(mut s, .Changed { why: .Action(1), id: "a", ops: [], error: .None })
+        assert changes(mut s) == 1 && s.actions.is_empty()
+        // Gmail refuses the undo, so the thread leaves the list again.
+        take(mut s, .Changed { why: .Undo, id: "a", ops: [.Labels { add: ["INBOX"], remove: [] }], error: .Some(.Other("no")) })
+        assert ids(s) == "b" && s.mail.status == "Not undone: no"
+    }
+}
+
+test "an expired sign in keeps no session and no token" {
+    provide { fax.app.Fake } {
+        let s = signed_in(["a"])
+        take(mut s, .LabelsFailed(.Other(fax.net.NEW_PERMISSION)))
+        assert !s.signed_in() && s.rows.is_empty() && s.me.is_empty() && s.mail.status == fax.net.NEW_PERMISSION
+        assert fax.oauth.stored_refresh_token(fax.accounts.FIRST) is .None && s.session.config is .Some(_)
+        // The answer of the new sign-in connects again.
+        let .Some(config) = s.session.config.clone() else { assert false; return }
+        fax.app.play(mut s, [.SignIn, .Answer(.SignedIn { config, token: fax.login.Token { token: "new", address: "me@example.com" } })])
+        assert s.session.on && fax.oauth.stored_refresh_token(fax.accounts.FIRST) == .Some("new")
+    }
+}
+
+test "Jev waits for the examples, and an example that failed waits for the next sync" {
+    provide { fax.app.Fake } {
+        let s = signed_in(["a", "b"])
+        s.session.running = 0
+        s.session.reading = []
+        s.session.waiting = []
+        let f = fax.smart.new(1, "Trips", "Flights.")
+        f.mode = .On
+        f.actions.label = .Some("1")
+        f.add_example(fax.smart.Example { thread_id: "x", message_id: "x-1", matches: true })
+        s.smart.smart.store.filters = [f]
+        s.work = []
+        ask_jev(mut s)
+        assert s.work.len() == 1 && s.work[0] is .Smart(.Examples(ids)) && ids == ["x-1"]
+        take(mut s, .Smart(.Examples { texts: [], failed: 1 }))
+        assert s.mail.status == "1 examples of smart filters did not load"
+        // The triage goes on. The filter has no text of its example, so Jev does not get it.
+        assert s.work.len() == 3 && s.work[1] is .Triage(r) && r.job.filters.is_empty()
+        s.smart.smart.tried = []
+        ask_jev(mut s)
+        assert s.work.len() == 4 && s.work[3] is .Smart(.Examples(_))
+        take(mut s, .Smart(.Examples { texts: [("x-1", fax.smart.ExampleText { from: "a@example.com", subject: "Flight", excerpt: "" })], failed: 0 }))
+        // The answer of Jev labels the thread, and the log has the act.
+        let answers: std.Map<u32, f64> = []
+        answers.insert(1, 0.95)
+        let asked = fax.jev_job.Asked { triage: fax.jev.Triage { action: 0.1, category: .Social }, answers, revisions: [(1, 1)], acted: [1], done: [(1, [.Label("1")])], add: ["1"] }
+        take(mut s, .Read { id: "a", last: "a-1", asked })
+        fax.app.play(mut s, [.Show(.Smart(1))])
+        assert ids(s) == "a b" && s.rows.len() == 1 && s.smart.smart.log.entries.len() == 1
+        let log = "/home/Library/Application Support/fax/smart_log.json"
+        assert fax.os.read(log) is .Some(_)
+        end(mut s, .SignOut)
+        assert s.smart.smart.log.entries.is_empty() && fax.os.read(log) is .None
+    }
+}
+
+test "the Gmail filters load for the dialog" {
+    provide { fax.app.Fake } {
+        let s = signed_in(["a"])
+        s.work = []
+        fax.app.play(mut s, [.Filters(.Open)])
+        assert s.work.len() == 1 && s.work[0] is .Filters(.List) && s.filters.open && s.filters.filters is .None
+        take(mut s, .Filters(.NotListed(.Other("offline"))))
+        assert s.filters.error == "offline"
+        fax.app.play(mut s, [.Filters(.Open)])
+        take(mut s, .Filters(.Listed([])))
+        assert s.filters.error.is_empty() && s.filters.filters is .Some(all) && all.is_empty()
+    }
+}
+
+test "a list of the inbox drops the answers of the threads that left it" {
+    provide { fax.app.Fake } {
+        let s = signed_in(["a", "b", "c", "d", "e"])
+        for id in ["a", "b", "c", "d", "e"] { s.session.cache.insert(id, "$id-1", fax.jev.Triage { action: 0.1, category: .Social }) }
+        fax.app.play(mut s, [.Act { kind: .Archive, id: .Some("b") }])
+        fax.app.play(mut s, [.Select(.Toggle(.Some("d"))), .Select(.Toggle(.Some("e"))), .Select(.Act(.Archive))])
+        // An old run changes nothing.
+        take(mut s, .Listed { run: 999, listed: [], next: .None })
+        assert s.session.cache.get("c", "c-1") is .Some(_)
+        s.sync()
+        list(mut s, ["a"])
+        // Undo can put "b" back, or "d" and "e".
+        assert s.session.cache.get("d", "d-1") is .Some(_) && s.session.cache.get("e", "e-1") is .Some(_)
+        assert s.session.cache.get("a", "a-1") is .Some(_) && s.session.cache.get("b", "b-1") is .Some(_)
+        assert s.session.cache.get("c", "c-1") is .None
+    }
+}

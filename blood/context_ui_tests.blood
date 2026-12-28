@@ -1,0 +1,95 @@
+namespace fax.context_ui
+
+fn names(s: fax.app.State) -> str { std.text.join(items(s).map({ x => x.label.clone() }), ", ") }
+fn open_id(s: fax.app.State) -> str { s.mail.selected.clone() ?? "" }
+fn told(s: fax.app.State) -> str { if s.notice is .Some(n) { n.text.clone() } else { "" } }
+
+/// The headless window has no right button, so this sends the message of the row.
+fn right_click(mut x: fax.app.Screen, mut s: fax.app.State, id: str) needs { fax.app.World } {
+    x.play(mut s, [.Context(.Row { id: id.clone(), x: 364.0, y: 150.0 })])
+}
+
+/// Click the item of the menu.
+fn pick(mut x: fax.app.Screen, mut s: fax.app.State, label: str) needs { fax.app.World } {
+    let all = items(s)
+    for i in 0..all.len() { if all[i].label == label { x.play(mut s, [.Context(.Choose(i))]); return } }
+}
+
+const THREAD: str = "Reply, Reply all, Forward, Archive, Report spam, Delete, Mark as unread, Star, Labels…"
+
+test "a right click opens the thread, and its menu deletes it" {
+    provide { fax.app.Fake } {
+        let s = fax.session.signed_in(["a", "b", "c"])
+        let x = fax.app.Screen.open(s)
+        right_click(mut x, mut s, "b")
+        assert s.context.open && open_id(s) == "b" && names(s) == THREAD
+        pick(mut x, mut s, "Delete")
+        assert !s.context.open && !s.mail.listed.any({ r => r.id == "b" })
+        assert told(s) == "Conversation moved to Trash"
+    }
+}
+
+test "the keys move the highlight, and enter does the item" {
+    provide { fax.app.Fake } {
+        let s = fax.session.signed_in(["a", "b"])
+        let x = fax.app.Screen.open(s)
+        right_click(mut x, mut s, "a")
+        x.press(mut s, "down j j up")
+        assert s.context.highlight == .Some(1)
+        x.press(mut s, "k k")
+        assert s.context.highlight == .Some(8)
+        // A shortcut key does nothing while the menu is open.
+        x.press(mut s, "e")
+        assert s.context.open && s.mail.listed.len() == 2
+        x.press(mut s, "enter")
+        assert !s.context.open && s.labels_of.open
+    }
+}
+
+test "escape and a click outside close the menu only" {
+    provide { fax.app.Fake } {
+        let s = fax.session.signed_in(["a", "b"])
+        let x = fax.app.Screen.open(s)
+        right_click(mut x, mut s, "a")
+        x.press(mut s, "escape")
+        assert !s.context.open && open_id(s) == "a"
+        right_click(mut x, mut s, "a")
+        x.click(mut s, "b", 20.0)
+        assert !s.context.open && open_id(s) == "a"
+    }
+}
+
+test "the menu of a selected row acts on the selection, and another row clears it" {
+    provide { fax.app.Fake } {
+        let s = fax.session.signed_in(["a", "b", "c"])
+        fax.app.play(mut s, [.Select(.Toggle(.Some("a"))), .Select(.Toggle(.Some("b")))])
+        let x = fax.app.Screen.open(s)
+        right_click(mut x, mut s, "b")
+        assert names(s) == "Archive, Report spam, Delete, Mark as read, Mark as unread, Star, Labels…"
+        pick(mut x, mut s, "Archive")
+        assert s.mail.listed.len() == 1
+        fax.app.play(mut s, [.Undo, .Select(.Toggle(.Some("a")))])
+        right_click(mut x, mut s, "c")
+        assert s.select.is_empty() && open_id(s) == "c" && names(s) == THREAD
+    }
+}
+
+test "the more menu has what has no button in the header" {
+    provide { fax.app.Fake } {
+        let s = fax.app.State.demo()
+        fax.app.play(mut s, [.Context(.Open)])
+        assert !s.context.open
+        fax.app.play(mut s, [.Open("contract"), .Context(.Open)])
+        assert names(s).starts_with("Reply all, Forward, Mark as unread, Report spam, More like this, Expand all, ") && covers(s)
+        fax.app.play(mut s, [.Context(.Choose(5)), .Context(.Open)])
+        assert names(s).contains("Collapse all")
+    }
+}
+
+test "the rows of the drafts have no menu" {
+    provide { fax.app.Fake } {
+        let s = fax.app.State.demo()
+        fax.app.play(mut s, [.Show(.Label("DRAFT")), .Context(.Row { id: "x", x: 300.0, y: 100.0 })])
+        assert !s.context.open
+    }
+}

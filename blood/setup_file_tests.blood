@@ -1,0 +1,170 @@
+namespace fax.setup_file
+
+/// A client ID in the form of Google. The suffix is put together at run time, so that the source
+/// has no client ID.
+fn id() -> str { "123456789012-abc123def.${std.text.join(["apps", "googleusercontent", "com"], ".")}" }
+
+fn client(secret: str) -> Option<Client> { .Some(Client { id: id(), secret: secret.clone() }) }
+
+fn read_text(text: str) -> SetupFile fails { Problem } { parse(text)? }
+
+/// The text of the refusal, or an empty text.
+fn refusal(bytes: [u8]) -> str { match try parse(bytes) { .Ok(_) => "", .Err(p) => p.text.clone() } }
+fn google_refusal(bytes: [u8]) -> str { match try parse_google(bytes) { .Ok(_) => "", .Err(p) => p.text.clone() } }
+
+fn has(text: str, part: str) -> bool { fax.text.find(text, part, 0) is .Some(_) }
+
+test "a valid file gives the client and the key" {
+    let file = read_text("{\"version\":1,\"google_client\":{\"id\":\"${id()}\",\"secret\":\"demo-secret-1234\"},\"jev_key\":\"ts_demo_0000000000\"}")?
+    assert file.client == client("demo-secret-1234")
+    assert file.jev_key == .Some("ts_demo_0000000000")
+    let only_key = read_text("{\"version\":1,\"jev_key\":\"ts_demo_1\"}")?
+    assert only_key.client == .None
+    let only_client = read_text("{\"version\":1,\"google_client\":{\"id\":\"${id()}\",\"secret\":\"demo-secret\"}}")?
+    assert only_client.jev_key == .None
+}
+
+test "the client file of Google gives the client" {
+    let text = "{\"installed\":{\"client_id\":\"${id()}\",\"project_id\":\"personal-mode-app\",\"auth_uri\":\"https://accounts.example.com/auth\",\"client_secret\":\"demo-secret-1234\",\"redirect_uris\":[\"http://localhost\"]}}"
+    assert parse_google(text)? == SetupFile { client: client("demo-secret-1234") }
+}
+
+test "another client file is an error without its values" {
+    for (text, part) in [
+        ("{\"web\":{\"client_id\":\"${id()}\",\"client_secret\":\"hidden-value\"}}", "not a desktop app"),
+        ("{\"installed\":{\"client_id\":\"${id()}\"}}", "no client secret"),
+        ("{\"installed\":{\"client_id\":\"hidden-value\",\"client_secret\":\"s\"}}", "not the ID"),
+        ("{\"installed\":{\"client_id\":\"${id()}\",\"client_secret\":\"hidden-value 1\"}}", "characters"),
+        ("{\"type\":\"service_account\",\"private_key\":\"hidden-value\"}", "not the client file"),
+        ("[\"hidden-value\"]", "not the client file"),
+    ] {
+        let error = google_refusal(text)
+        assert has(error, part) && !has(error, "hidden-value")
+    }
+    assert google_refusal(std.text.repeat(" ", MAX_BYTES + 1)) == "The file is larger than 16 kB."
+}
+
+test "an unknown or token-like field is an error without its value" {
+    for text in [
+        "{\"version\":1,\"jev_key\":\"k1\",\"refresh_token\":\"hidden-value\"}",
+        "{\"version\":1,\"jev_key\":\"k1\",\"account\":\"ann@example.com\"}",
+        "{\"version\":1,\"google_client\":{\"id\":\"${id()}\",\"secret\":\"s\",\"access_token\":\"hidden-value\"}}",
+    ] { assert refusal(text) == "The file has a field that Fax does not know." }
+}
+
+test "a wrong type or text shows no value" {
+    for text in ["{\"version\":\"hidden-value\"}", "{\"version\":1,\"jev_key\":5}", "[\"hidden-value\"]", "hidden-value",
+        "{\"version\":1,\"jev_key\":\"k1\",\"jev_key\":\"k2\"}"] { assert refusal(text) == "The file is not a Fax setup file." }
+    let broken: [u8; 2] = [0xff, 0xfe]
+    assert refusal(broken) == "The file is not a Fax setup file."
+}
+
+test "a wrong version is an error" {
+    assert refusal("{\"version\":2,\"jev_key\":\"k1\"}") == "The file has format version 2. This Fax reads version 1."
+    assert refusal("{\"jev_key\":\"k1\"}") == "The file is not a Fax setup file."
+}
+
+test "an empty file is an error" {
+    assert refusal("{\"version\":1}") == "The file has no Google client and no Jev key."
+}
+
+test "a value that is too long is an error" {
+    assert refusal("{\"version\":1,\"jev_key\":\"${std.text.repeat("k", MAX_KEY + 1)}\"}") == "The Jev key in the file is too long."
+    assert refusal("{\"version\":1,\"jev_key\":\"${std.text.repeat("k", MAX_KEY)}\"}") == ""
+    assert refusal("{\"version\":1,\"google_client\":{\"id\":\"${id()}\",\"secret\":\"${std.text.repeat("s", MAX_SECRET + 1)}\"}}")
+        == "The client secret in the file is too long."
+    let long_id = id().replace("abc123def", std.text.repeat("a", MAX_ID))
+    assert refusal("{\"version\":1,\"google_client\":{\"id\":\"$long_id\",\"secret\":\"s\"}}") == "The client ID in the file is too long."
+}
+
+test "a file that is too large is an error" {
+    let text = "{\"version\":1,\"jev_key\":\"k1\"}${std.text.repeat(" ", MAX_BYTES)}"
+    assert refusal(text) == "The file is larger than 16 kB."
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/big.faxsetup", std.bytes.of_str(text))?
+        assert (try read("/big.faxsetup")) == .Err(problem(TOO_LARGE))
+    }
+}
+
+test "an empty value or one with spaces or controls is an error" {
+    for key in ["", " k1", "k1\\n", "k\\u00071", "k\\u00e91"] {
+        assert refusal("{\"version\":1,\"jev_key\":\"$key\"}") == "The Jev key in the file has characters that a key cannot have."
+    }
+    assert refusal("{\"version\":1,\"google_client\":{\"id\":\"${id()}\",\"secret\":\"\"}}")
+        == "The client secret in the file has characters that a secret cannot have."
+}
+
+test "the client ID must have the form of Google" {
+    assert is_client_id(id())
+    let domain = std.text.join(["apps", "googleusercontent", "com"], ".")
+    for bad in ["", "123456789012-demo.apps.example.com", "abc-def.$domain.evil", "-abc.$domain", "123-.$domain", "123-ab_c.$domain",
+        "123-abc.x.$domain", "123-abc.$domain "] { assert !is_client_id(bad) }
+    assert refusal("{\"version\":1,\"google_client\":{\"id\":\"123456789012-demo.apps.example.com\",\"secret\":\"s\"}}")
+        == "The client ID in the file is not the ID of a Google OAuth client."
+}
+
+test "the mask shows only the last four characters of a long secret" {
+    assert mask("demo-secret-1234") == "••••1234"
+    assert mask("ts_demo_0000000000") == "••••0000"
+    assert mask("short-12345") == "••••"
+    assert mask("") == "••••"
+    assert mask("äääääääääääxyzw") == "••••xyzw"
+}
+
+test "the export has only the chosen parts and parses again" {
+    let both = SetupFile { client: client("demo-secret-1234"), jev_key: .Some("ts_demo_1") }
+    let text = to_json(both)
+    assert (std.json.Value.parse(text)?).encode()
+        == "{\"version\":1,\"google_client\":{\"id\":\"${id()}\",\"secret\":\"demo-secret-1234\"},\"jev_key\":\"ts_demo_1\"}"
+    assert text.starts_with("{\n  \"version\": 1,\n") && text.ends_with("}\n")
+    assert parse(text)? == both
+    let only_key = SetupFile { jev_key: .Some("ts_demo_1") }
+    assert (std.json.Value.parse(to_json(only_key))?).encode() == "{\"version\":1,\"jev_key\":\"ts_demo_1\"}"
+    let only_client = SetupFile { client: client("demo-secret-1234") }
+    assert !has(to_json(only_client), "jev_key")
+    assert parse(to_json(only_client))? == only_client
+}
+
+test "the export is for the user only and replaces a link not its target" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("fax-setup")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = SetupFile { jev_key: .Some("ts_demo_1") }
+        let path = std.path.join(dir.path(), "Team.faxsetup")
+        write(path, file)?
+        assert (std.sys.Fs.stat(path)?).mode & 0o777 == 0o600
+        assert read(path)? == file
+
+        // A link at the place of the file: the write replaces the link, and the target keeps its text.
+        let target = std.path.join(dir.path(), "target.txt")
+        std.sys.Fs.write(target, std.bytes.of_str("keep"))?
+        let link = std.path.join(dir.path(), "Link.faxsetup")
+        std.sys.Fs.symlink(target, link)?
+        write(link, file)?
+        assert std.sys.Fs.read_text(target)? == "keep"
+        assert (std.sys.Fs.lstat(link)?).kind is .File
+        assert read(link)? == file
+
+        // A link at the place of the temporary file is removed, not followed.
+        let trap = std.path.join(dir.path(), "Trap.faxsetup")
+        std.sys.Fs.symlink(target, "$trap.new")?
+        write(trap, file)?
+        assert std.sys.Fs.read_text(target)? == "keep"
+    }
+}
+
+test "a read error does not show the path" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/fax-setup.faxsetup")?
+        assert (try read("/missing-name.faxsetup")) == .Err(problem(NOT_READ))
+        assert (try read("/fax-setup.faxsetup")) == .Err(problem(NOT_READ))
+        assert (try read("/fax-setup")) == .Err(problem("Choose the JSON file of Google Cloud or a .faxsetup file."))
+    }
+}
+
+test "a file URL gives its path" {
+    assert file_path("file:///Users/ann/Team%20Setup.faxsetup") == .Some("/Users/ann/Team Setup.faxsetup")
+    assert file_path("file://localhost/tmp/a+b.faxsetup") == .Some("/tmp/a+b.faxsetup")
+    assert file_path("https://example.com/a.faxsetup") == .None
+    assert file_path("file://host/a.faxsetup") == .None
+}

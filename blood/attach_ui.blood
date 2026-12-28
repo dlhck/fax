@@ -1,0 +1,109 @@
+/// The files of a new message: the chips of the composer and of the reply box.
+namespace fax.attach_ui
+
+const CHIP: f32 = 28.0
+const GAP: f32 = 6.0
+const MAX_W: f32 = 400.0
+const CROSS: f32 = 19.5
+
+/// The text of a chip, its detail and its width.
+struct Chip { name: str, detail: str, w: f32 }
+
+fn detail(f: fax.attach.Attached) -> str {
+    match f.source {
+        .Loading { .. } => "Loading…"
+        .Failed(_) => "Not loaded"
+        _ => fax.attachments.size(f.size)
+    }
+}
+
+fn plain() -> fax.draw.Ink { fax.draw.Ink { color: ui.Color.clear() } }
+
+fn chips(files: Vec<fax.attach.Attached>, width: f32, mut v: ui.View<fax.app.Msg>) -> Vec<Chip> {
+    let out: Vec<Chip> = []
+    for f in files {
+        let detail = detail(f)
+        // The paddings, the edges, the icon, the cross and the three gaps.
+        let fixed = 6.5 + 2.0 + 2.0 + fax.draw.ICON + CROSS + 3.0 * GAP + v.measure_text(detail, fax.draw.font(plain()))
+        let name = fax.draw.fit(mut v, fax.attachments.short_name(f.name, 32), plain(), std.num.min(MAX_W, width) - fixed)
+        let w = fixed + v.measure_text(name, fax.draw.font(plain()))
+        out.push(Chip { name, detail, w })
+    }
+    out
+}
+
+fn total(files: Vec<fax.attach.Attached>) -> str {
+    "${if files.len() == 1 { "1 file" } else { "${files.len()} files" }}, ${fax.attachments.size(fax.attach.total(files))}"
+}
+
+/// The items of each line, when items of these widths flow into lines of `width`.
+pub fn flow(widths: Vec<f32>, width: f32, gap: f32) -> Vec<Vec<u64>> {
+    let lines: Vec<Vec<u64>> = [[]]
+    let x: f32 = 0.0
+    for i in 0..widths.len() {
+        let last = lines.len() - 1
+        if !lines[last].is_empty() && x + widths[i] > width { lines.push([i]); x = 0.0 } else { lines[last].push(i) }
+        x += widths[i] + gap
+    }
+    lines
+}
+
+fn lines(files: Vec<fax.attach.Attached>, found: Vec<Chip>, width: f32, mut v: ui.View<fax.app.Msg>) -> Vec<Vec<u64>> {
+    let widths: Vec<f32> = []
+    for c in found { widths.push(c.w) }
+    widths.push(v.measure_text(total(files), fax.draw.font(fax.draw.Ink { pt: 12.0, ..plain() })))
+    flow(widths, width, GAP)
+}
+
+pub fn height(files: Vec<fax.attach.Attached>, width: f32, mut v: ui.View<fax.app.Msg>) -> f32 {
+    let n = lines(files, chips(files, width, mut v), width, mut v).len().to_f32()
+    n * CHIP + (n - 1.0) * GAP
+}
+
+/// The chips and the total size. `focus` is the chip with the keys. `remove` and `preview` get the index of a file.
+pub fn draw(mut v: ui.View<fax.app.Msg>, p: fax.theme.Palette, files: Vec<fax.attach.Attached>, width: f32, focus: Option<u64>
+    remove: (u64) -> fax.app.Msg, preview: (u64) -> fax.app.Msg) {
+    let found = chips(files, width, mut v)
+    let lines = lines(files, found, width, mut v)
+    v.col("files", ui.Box { w: .Fixed(width), h: .Hug, gap: GAP }) { mut v =>
+        for n in 0..lines.len() {
+            v.row("line $n", ui.Box { w: .Fill, h: .Fixed(CHIP), gap: GAP, align: .Center }) { mut v =>
+                for i in lines[n] {
+                    if i < files.len() {
+                        chip(mut v, p, i, files[i], found[i], focus == .Some(i), remove(i), preview(i))
+                        continue
+                    }
+                    let over = fax.attach.total(files) > fax.attach.MAX_FILES
+                    fax.draw.text(mut v, "total", total(files), fax.draw.Ink { color: if over { p.destructive_text } else { p.text_tertiary }, pt: 12.0 })
+                }
+            }
+        }
+    }
+}
+
+fn chip(mut v: ui.View<fax.app.Msg>, p: fax.theme.Palette, i: u64, f: fax.attach.Attached, c: Chip, focused: bool, remove: fax.app.Msg, preview: fax.app.Msg) {
+    let shows = f.source is .Path { .. } || f.source is .Bytes(_)
+    let style = v.style(ui.Style {
+        bg: .Some(p.selected), hover_bg: if shows { .Some(p.hover) } else { .None }, border: .Some(if focused { p.brand } else { p.border }), border_w: 1.0
+        radius: fax.theme.RADIUS_6
+    })
+    v.row("chip $i", ui.Box { w: .Fixed(c.w), h: .Fixed(CHIP), gap: GAP, align: .Center, pad: ui.Insets { left: 7.5, right: 3.0 }, style }) { mut v =>
+        v.on_click(preview.clone())
+        v.describe_click_label(f.name)
+        fax.draw.icon(mut v, "icon", fax.attachments.icon_for(f.mime_type, f.name), fax.draw.ICON, p.text_tertiary)
+        fax.draw.text(mut v, "name", c.name, fax.draw.Ink { color: p.text_secondary })
+        fax.draw.text(mut v, "detail", c.detail, fax.draw.Ink { color: if f.source is .Failed(_) { p.destructive_text } else { p.text_tertiary } })
+        let cross = v.style(ui.Style { hover_bg: .Some(p.hover), pressed_bg: .Some(p.accent), radius: fax.theme.RADIUS_6 })
+        v.row("remove", ui.Box { style: cross, ..fax.draw.slot(CROSS, CROSS) }) { mut v =>
+            v.on_click(remove.clone())
+            v.describe_click_label("Remove ${f.name}")
+            fax.draw.icon(mut v, "icon", "x", fax.draw.ICON, p.text_tertiary)
+        }
+    }
+}
+
+test "chips flow into lines" {
+    assert flow([100.0, 100.0, 100.0], 206.0, 6.0) == [[0, 1], [2]]
+    // A chip that is wider than the line has a line of its own.
+    assert flow([300.0, 10.0], 206.0, 6.0) == [[0], [1]]
+}

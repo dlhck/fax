@@ -1,0 +1,157 @@
+namespace fax.poll
+
+
+fn checks(mut s: fax.app.State) -> u64 {
+    let n: u64 = 0
+    for w in std.mem.take(mut s.work) { if w is .Check { n += 1 } }
+    n
+}
+
+/// One account whose timers run.
+fn ready() -> fax.app.State needs { fax.app.World, std.sys.Env.TestControl } {
+    let s = fax.account_ui.several(1)
+    // The sync of the start ended.
+    fax.app.play(mut s, [.Nothing])
+    s.notify.poll.started = true
+    let _ = checks(mut s)
+    s
+}
+
+fn tell(mut s: fax.app.State, e: fax.jobs.Event) needs { fax.app.World } { fax.app.play(mut s, [.Answer(e.clone())]) }
+fn fails() -> fax.jobs.Event { .Checked { id: .None, error: .Some(.Other("No network")) } }
+fn found(id: str) -> fax.jobs.Event { .Checked { id: .Some(id.clone()), error: .None } }
+
+test "the pace follows the window, the failures and the signal" {
+    let b = Poll {}
+    assert b.every(false, true) == 1 && b.every(false, false) == 5
+    let backoff: Vec<u32> = []
+    for n in 1u32..7 { b.failures = n; backoff.push(b.every(false, true)) }
+    assert backoff == [2, 4, 8, 16, 16, 16]
+    b.failures = 0
+    assert b.every(true, true) == 10 && b.every(true, false) == 10
+}
+
+test "an idle window checks at each fifth tick and at once after a wake" {
+    let b = Poll {}
+    let due: Vec<bool> = []
+    for n in 1i64..6 { due.push(b.tick(n * 60, false, false)) }
+    assert due == [false, false, false, false, true]
+    b.ticks = 0
+    // The Mac slept for an hour.
+    assert b.tick(65 * 60, false, false)
+}
+
+test "an activation checks only after a tick" {
+    assert !Poll { started: true }.due()
+    assert Poll { started: true, ticks: 1 }.due()
+    assert !Poll { started: true, ticks: 1, checking: true }.due()
+    assert !Poll { ticks: 1 }.due()
+}
+
+test "a check runs at each tick and waits longer after a failure" {
+    provide { fax.app.Fake } {
+        let s = ready()
+        let id = s.session.number
+        fax.app.play(mut s, [.Notify(.Active(true)), .Notify(.Tick(id))])
+        assert checks(mut s) == 1 && s.notify.poll.checking
+        // No second check while one runs.
+        fax.app.play(mut s, [.Notify(.Tick(id))])
+        assert checks(mut s) == 0
+        tell(mut s, fails())
+        fax.app.play(mut s, [.Notify(.Active(false)), .Notify(.Active(true))])
+        assert s.notify.poll.failures == 1 && s.mail.run is .None && !s.mail.status.contains("network")
+        assert checks(mut s) == 1
+        tell(mut s, fails())
+        let counts: Vec<u64> = []
+        for _i in 0..4 { fax.app.play(mut s, [.Notify(.Tick(id))]); counts.push(checks(mut s)) }
+        assert counts == [0, 0, 0, 1]
+        // The timer of an old session does nothing.
+        tell(mut s, fails())
+        fax.app.play(mut s, [.Notify(.Tick(99)), .Notify(.Due(99))])
+        assert s.notify.poll.ticks == 0
+    }
+}
+
+test "a new history id starts one sync and the same one none" {
+    provide { fax.app.Fake } {
+        let s = ready()
+        assert s.mail.run is .None
+        tell(mut s, found("5"))
+        assert s.mail.run is .Some(_) && s.notify.poll.history_id == "5"
+        // The next check finds the change again.
+        tell(mut s, found("6"))
+        assert s.notify.poll.history_id == "5"
+        fax.account_ui.list(mut s, [])
+        assert s.mail.run is .None
+        tell(mut s, found("5"))
+        assert s.mail.run is .None
+        tell(mut s, found("6"))
+        assert s.mail.run is .Some(_) && s.notify.poll.history_id == "6"
+    }
+}
+
+test "a check that Google refuses ends the session" {
+    provide { fax.app.Fake } {
+        let s = ready()
+        tell(mut s, .Checked { id: .None, error: .Some(.Other("Sign in again")) })
+        assert !s.session.on && s.mail.status == "Sign in again" && !s.notify.poll.started
+    }
+}
+
+test "ten changes start one check after the debounce" {
+    provide { fax.app.Fake } {
+        let s = ready()
+        let id = s.session.number
+        for _i in 0..10 { tell(mut s, .Instant(.Change)) }
+        assert checks(mut s) == 0 && s.notify.instant.timer
+        fax.app.play(mut s, [.Notify(.Due(id))])
+        assert checks(mut s) == 1 && !s.notify.instant.timer
+        fax.app.play(mut s, [.Notify(.Due(id))])
+        assert checks(mut s) == 0
+        // While a check or a sync runs, the change waits once more.
+        tell(mut s, .Instant(.Change))
+        fax.app.play(mut s, [.Notify(.Due(id))])
+        assert checks(mut s) == 0 && s.notify.instant.timer
+        tell(mut s, found("5"))
+        fax.app.play(mut s, [.Notify(.Due(id))])
+        assert checks(mut s) == 0 && s.notify.instant.timer
+        fax.account_ui.list(mut s, [])
+        fax.app.play(mut s, [.Notify(.Due(id))])
+        assert checks(mut s) == 1
+    }
+}
+
+test "the state on slows the check and checks once" {
+    provide { fax.app.Fake } {
+        let s = ready()
+        assert s.notify.instant.state == .Some(.Connecting) && s.notify.instant.asks
+        tell(mut s, .Instant(.State(.On)))
+        fax.app.play(mut s, [.Notify(.Due(s.session.number))])
+        assert is_on(s.notify.instant) && checks(mut s) == 1
+        tell(mut s, .Instant(.State(.SignInAgain)))
+        assert !is_on(s.notify.instant)
+        fax.session.end(mut s, .SignOut)
+        assert s.notify.instant.state is .None && !s.notify.instant.waiting
+    }
+}
+
+test "demo mode starts no timer and no connection" {
+    provide { fax.app.Fake } {
+        let s = fax.app.State.demo()
+        fax.app.play(mut s, [.Sync, .Notify(.Active(true)), .Notify(.Active(false))])
+        assert !s.notify.poll.started && !s.notify.instant.asks && s.notify.instant.state is .None && s.work.is_empty()
+        assert !needs_activity(s)
+    }
+}
+
+test "the change of an account that does not show starts its own check" {
+    provide { fax.app.Fake } {
+        let s = fax.account_ui.several(2)
+        fax.app.play(mut s, [.Nothing])
+        let other = s.accounts.hub.others[0].session.number
+        assert s.accounts.hub.others[0].notify.poll.started && s.accounts.hub.others[0].notify.instant.asks
+        fax.app.play(mut s, [.Accounts(.Elsewhere { session: other, event: .Instant(.Change) }), .Notify(.Due(other))])
+        assert checks(mut s) == 0 && checks(mut s.accounts.hub.others[0]) == 1
+        assert needs_activity(s)
+    }
+}

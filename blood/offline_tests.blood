@@ -1,0 +1,385 @@
+namespace fax.offline
+
+const ME: str = "me@example.com"
+
+bundle Memory = { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Stdio.Null }
+
+fn sample(id: str) -> fax.gmail.Thread {
+    fax.gmail.Thread { id: id.clone(), messages: [fax.gmail.Message {
+        id: "$id-1", from_name: "Ann Lee", from_email: "ann@example.com", to: ME, subject: "Subject $id"
+        date: 1_700_000_000_000, body: "First line\nSecond line", label_ids: ["INBOX"]
+    }] }
+}
+
+fn fetched(id: str, history_id: str, full: bool) -> fax.gmail.Fetched {
+    let thread = sample(id)
+    if !full { thread.messages[0].body = "" }
+    fax.gmail.Fetched { thread, history_id: history_id.clone(), full }
+}
+
+fn listed(id: str, history_id: str) -> fax.gmail.ThreadRef { fax.gmail.ThreadRef { id: id.clone(), history_id: history_id.clone() } }
+
+/// The data of the thread `i` of the list.
+fn at(b: fax.mailbox.Mailbox, i: u64) -> fax.gmail.Thread {
+    let ids = b.ids()
+    if b.data.get_cloned(ids[i]) is .Some(x) { x.thread } else { sample("none") }
+}
+
+/// Changes the data of a thread.
+fn touch(mut b: fax.mailbox.Mailbox, id: str, change: (mut fax.gmail.Thread) -> ()) { let _ = b.data.modify(id) { mut x => change(mut x.thread) } }
+
+fn show(mut b: fax.mailbox.Mailbox, listed: Vec<fax.gmail.ThreadRef>, fetched: Vec<fax.gmail.Fetched>) {
+    b.set_listed(listed)
+    b.place(fetched)
+}
+
+fn rows(v: fax.mailbox.Mailbox) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in v.listed { out.push(r.id.clone()) }
+    out
+}
+
+/// The inbox with the threads "a", "b" and "c".
+fn inbox() -> fax.mailbox.Mailbox {
+    let v = fax.mailbox.Mailbox {}
+    show(mut v, [listed("a", "1"), listed("b", "1"), listed("c", "1")], [fetched("a", "1", true), fetched("b", "1", true), fetched("c", "1", true)])
+    v
+}
+
+const ARCHIVE: fax.gmail.Op = .Labels { add: [], remove: ["INBOX"] }
+const MOVE_TO_INBOX: fax.gmail.Op = .Labels { add: ["INBOX"], remove: [] }
+const STAR: fax.gmail.Op = .Labels { add: ["STARRED"], remove: [] }
+const UNSTAR: fax.gmail.Op = .Labels { add: [], remove: ["STARRED"] }
+
+/// A post that did not reach Gmail.
+fn lost() -> fax.net.Error { .Unsure { text: "host not found", network: true } }
+
+fn refused() -> fax.net.Error { .Unsure { text: "HTTP 503", network: false } }
+
+/// Does `op` on `id`, and lets its request fail without a connection.
+fn act_offline(mut o: Offline, mut s: fax.mail_store.MailStore, mut v: fax.mailbox.Mailbox, id: str, op: fax.gmail.Op) -> i64
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let before: Option<fax.gmail.Thread> = .None
+    if v.data.get_view(id) is .Some(x) { before = .Some(x.thread.clone()) }
+    v.changed(id, op)
+    let _ = leave_view(mut v, id)
+    let action = o.queue_failed(lost(), id, [op.clone()], before) ?? 0
+    o.flush(mut s)
+    action
+}
+
+/// The threads of the queue. The store must have the same rows.
+fn queued(mut o: Offline, mut s: fax.mail_store.MailStore) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio } {
+    o.flush(mut s)
+    assert s.queue(ME) == o.queue
+    let out: Vec<str> = []
+    for q in o.queue { out.push(q.thread.clone()) }
+    out
+}
+
+/// The list of the inbox as a sync gives it: Gmail does not have the changes yet.
+fn sync_inbox(o: Offline, mut s: fax.mail_store.MailStore, mut v: fax.mailbox.Mailbox) needs { std.sys.Fs } {
+    show(mut v, [listed("a", "2"), listed("b", "2"), listed("c", "2")], [fetched("a", "2", false), fetched("b", "2", false), fetched("c", "2", false)])
+    o.overlay(mut s, mut v)
+}
+
+/// The thread "z" is in All Mail, with no label. It is not in the inbox list of Gmail.
+fn with_z(mut v: fax.mailbox.Mailbox) {
+    let z = sample("z")
+    z.messages[0].label_ids = []
+    v.store.insert("z", fax.mailbox.Stored { thread: z, history_id: "1", bodies: true })
+}
+
+fn starred(v: fax.mailbox.Mailbox, id: str) -> bool {
+    if v.data.get_view(id) is .Some(x) { x.thread.starred() } else { false }
+}
+
+test "an action without a connection waits" {
+    provide { Memory } {
+        let s = fax.mail_store.MailStore.memory()?
+        defer fax.mail_store.MailStore.close(move s)
+        let o = Offline { account: ME }
+        let v = inbox()
+        assert o.line() is .None
+        assert act_offline(mut o, mut s, mut v, "b", ARCHIVE) == 1
+        assert v.ids() == ["a", "c"] && queued(mut o, mut s) == ["b"]
+        assert o.queue[0].ops == [ARCHIVE]
+        assert o.line() == .Some("Offline. 1 change waits")
+        // An answer of Gmail does not queue.
+        assert o.queue_failed(.Other("HTTP 400"), "c", [ARCHIVE], .None) is .None
+        assert o.queue.len() == 1
+        let _ = act_offline(mut o, mut s, mut v, "c", STAR)
+        assert o.line() == .Some("Offline. 2 changes wait")
+        assert o.start() && !o.start()
+        assert o.line() == .Some("Sending 2 changes to Gmail…")
+        // Without an account there is no queue.
+        let empty = Offline {}
+        assert empty.enqueue("a", [STAR], .None) is .None
+    }
+}
+
+test "a sync and a restart do not show the old state" {
+    provide { Memory } {
+        let s = fax.mail_store.MailStore.memory()?
+        defer fax.mail_store.MailStore.close(move s)
+        let o = Offline { account: ME }
+        let v = inbox()
+        let _ = act_offline(mut o, mut s, mut v, "b", ARCHIVE)
+        let _ = act_offline(mut o, mut s, mut v, "c", STAR)
+        // Gmail still lists "b" in the inbox, and "c" without its star.
+        sync_inbox(o, mut s, mut v)
+        assert v.ids() == ["a", "c"] && rows(v) == ["a", "c"] && starred(v, "c")
+        // A restart: the queue comes from the store, and shows on the stored list.
+        let again = Offline {}
+        sync_inbox(again, mut s, mut v)
+        assert v.ids() == ["a", "b", "c"]
+        assert again.load(mut s, ME) && !again.load(mut s, ME)
+        again.overlay(mut s, mut v)
+        assert v.ids() == ["a", "c"] && starred(v, "c") && queued(mut again, mut s) == ["b", "c"]
+        // A sync while the replay sends the first action keeps both changes.
+        let .Some(first) = again.next_queued() else { assert false; return }
+        assert first.thread == "b"
+        sync_inbox(again, mut s, mut v)
+        assert v.ids() == ["a", "c"] && starred(v, "c")
+        // A new action gets a new id.
+        assert act_offline(mut again, mut s, mut v, "a", STAR) == 3
+    }
+}
+
+test "actions that cancel each other send nothing" {
+    provide { Memory } {
+        let s = fax.mail_store.MailStore.memory()?
+        defer fax.mail_store.MailStore.close(move s)
+        let o = Offline { account: ME }
+        let v = inbox()
+        v.loaded = .All
+        let _ = act_offline(mut o, mut s, mut v, "b", STAR)
+        let _ = act_offline(mut o, mut s, mut v, "b", UNSTAR)
+        assert queued(mut o, mut s).is_empty() && !starred(v, "b")
+        // Gmail gives the labels in any order. Move to inbox puts INBOX at the end.
+        touch(mut v, "a") { mut x => x.messages[0].label_ids = ["INBOX", "Label_1"] }
+        let _ = act_offline(mut o, mut s, mut v, "a", ARCHIVE)
+        let _ = act_offline(mut o, mut s, mut v, "a", MOVE_TO_INBOX)
+        assert queued(mut o, mut s).is_empty()
+        // Archive and star do not cancel.
+        let _ = act_offline(mut o, mut s, mut v, "c", ARCHIVE)
+        let _ = act_offline(mut o, mut s, mut v, "c", STAR)
+        assert queued(mut o, mut s) == ["c", "c"]
+        // A restart: the state before each action comes from the store.
+        let again = Offline {}
+        assert again.load(mut s, ME)
+        let _ = act_offline(mut again, mut s, mut v, "c", UNSTAR)
+        assert queued(mut again, mut s) == ["c"]
+        // An action whose requests go now does not cancel.
+        let _ = again.next_queued()
+        let _ = act_offline(mut again, mut s, mut v, "c", MOVE_TO_INBOX)
+        assert queued(mut again, mut s) == ["c", "c"]
+    }
+}
+
+test "label sets change as the labels of a thread" {
+    let t = sample("a")
+    t.messages.push(sample("b").messages[0].clone())
+    let sets = labels_of(t)
+    let ops: Vec<fax.gmail.Op> = [
+        .Labels { add: ["L2", "INBOX"], remove: [] }, .Message { id: "b-1", add: ["L1"], remove: ["INBOX"] }, .Trash, .Labels { add: [], remove: ["L2"] }
+    ]
+    for op in ops {
+        apply_labels(mut sets, op)
+        t.apply(op)
+        assert sets == labels_of(t)
+    }
+    assert sets[1].labels == ["L1", "TRASH"]
+    apply_labels(mut sets, .Untrash)
+    assert sets[1].labels == ["L1"]
+}
+
+test "undo of a queued action takes it out and sends nothing" {
+    provide { Memory } {
+        let s = fax.mail_store.MailStore.memory()?
+        defer fax.mail_store.MailStore.close(move s)
+        let o = Offline { account: ME }
+        let v = inbox()
+        let action = act_offline(mut o, mut s, mut v, "b", ARCHIVE)
+        assert o.unqueue(action)
+        assert queued(mut o, mut s).is_empty()
+        // Gmail has the action: its undo must send the inverse.
+        assert !o.unqueue(action)
+    }
+}
+
+test "a queued move to the inbox shows in the inbox and a sync keeps it" {
+    provide { Memory } {
+        let s = fax.mail_store.MailStore.memory()?
+        defer fax.mail_store.MailStore.close(move s)
+        let o = Offline { account: ME }
+        let v = inbox()
+        with_z(mut v)
+        let action = act_offline(mut o, mut s, mut v, "z", MOVE_TO_INBOX)
+        // A sync lists the inbox without it. It stays while its row is in the queue.
+        sync_inbox(o, mut s, mut v)
+        assert v.ids() == ["a", "b", "c", "z"] && rows(v) == ["a", "b", "c", "z"] && at(v, 3).has_label("INBOX")
+        sync_inbox(o, mut s, mut v)
+        assert v.ids() == ["a", "b", "c", "z"]
+        // A thread that a sync lists again does not show twice.
+        show(mut v, [listed("a", "2"), listed("z", "2"), listed("b", "2"), listed("c", "2")], [])
+        o.overlay(mut s, mut v)
+        assert v.ids() == ["a", "z", "b", "c"]
+        // The undo takes it out of the inbox.
+        assert o.unqueue(action)
+        v.changed("z", ARCHIVE)
+        assert leave_view(mut v, "z") && !leave_view(mut v, "a")
+        sync_inbox(o, mut s, mut v)
+        assert rows(v) == ["a", "b", "c"]
+    }
+}
+
+test "a queued move to the inbox takes the place of its date" {
+    provide { Memory } {
+        let s = fax.mail_store.MailStore.memory()?
+        defer fax.mail_store.MailStore.close(move s)
+        let o = Offline { account: ME }
+        let v = inbox()
+        touch(mut v, "b") { mut x => x.messages[0].date -= 10 }
+        touch(mut v, "c") { mut x => x.messages[0].date -= 20 }
+        with_z(mut v)
+        let .Some(h) = v.store.remove("z") else { assert false; return }
+        let z = h.thread.clone()
+        z.messages[0].date -= 5
+        v.store.insert("z", fax.mailbox.Stored { thread: z, history_id: "", bodies: true })
+        let _ = act_offline(mut o, mut s, mut v, "z", MOVE_TO_INBOX)
+        o.overlay(mut s, mut v)
+        assert v.ids() == ["a", "z", "b", "c"] && rows(v) == ["a", "z", "b", "c"]
+    }
+}
+
+test "a queued move to the inbox shows after a restart" {
+    provide { Memory } {
+        let s = fax.mail_store.MailStore.memory()?
+        defer fax.mail_store.MailStore.close(move s)
+        let o = Offline { account: ME }
+        let v = inbox()
+        with_z(mut v)
+        let _ = act_offline(mut o, mut s, mut v, "z", MOVE_TO_INBOX)
+        // A restart: the app has no data of "z" in memory, only the stored headers.
+        let z = sample("z")
+        z.messages[0].label_ids = []
+        s.put_heads(ME, [fax.mail_store.Versioned { thread: z, history_id: "1" }])
+        let started = inbox()
+        let again = Offline {}
+        assert again.load(mut s, ME)
+        again.overlay(mut s, mut started)
+        assert started.ids() == ["a", "b", "c", "z"] && at(started, 3).has_label("INBOX") && started.partial("z")
+    }
+}
+
+test "a refused move to the inbox leaves the inbox" {
+    provide { Memory } {
+        let s = fax.mail_store.MailStore.memory()?
+        defer fax.mail_store.MailStore.close(move s)
+        let o = Offline { account: ME }
+        let v = inbox()
+        with_z(mut v)
+        let _ = act_offline(mut o, mut s, mut v, "z", MOVE_TO_INBOX)
+        o.overlay(mut s, mut v)
+        assert v.ids() == ["a", "b", "c", "z"]
+        let .Some(z) = o.next_queued() else { assert false; return }
+        assert o.replayed(mut s, mut v, z, .Err(refused())) == Replayed { go: true }
+        assert v.ids() == ["a", "b", "c"] && rows(v) == ["a", "b", "c"]
+    }
+}
+
+test "the replay drops each row that Gmail answered" {
+    provide { Memory } {
+        let s = fax.mail_store.MailStore.memory()?
+        defer fax.mail_store.MailStore.close(move s)
+        let o = Offline { account: ME }
+        let v = inbox()
+        for id in ["a", "b", "c"] { let _ = act_offline(mut o, mut s, mut v, id, ARCHIVE) }
+        assert v.data.len() == 0 && o.start()
+        // Accepted: the row goes.
+        let .Some(a) = o.next_queued() else { assert false; return }
+        assert o.replayed(mut s, mut v, a, .Ok(())).go
+        // Still no connection: the row stays, and the replay stops.
+        let .Some(b) = o.next_queued() else { assert false; return }
+        assert !o.replayed(mut s, mut v, b, .Err(lost())).go
+        // The session ended: the row stays for the next sign-in.
+        assert !o.replayed(mut s, mut v, b, .Err(.Other(fax.net.REVOKED))).go
+        assert queued(mut o, mut s) == ["b", "c"]
+        // HTTP 404: the row goes, and the replay goes on.
+        assert o.replayed(mut s, mut v, b, .Err(.NotFound("HTTP 404"))) == Replayed { go: true }
+        // Another answer of Gmail: the row goes, and the change goes back.
+        let .Some(c) = o.next_queued() else { assert false; return }
+        assert o.replayed(mut s, mut v, c, .Err(refused())) == Replayed { go: true, back: true }
+        assert queued(mut o, mut s).is_empty()
+        // "c" is back in the inbox. Gmail did the archive of "a".
+        assert v.ids() == ["c"] && at(v, 0).has_label("INBOX")
+        let .Some(kept) = v.store.get_view("a") else { assert false; return }
+        assert !kept.thread.has_label("INBOX")
+        assert o.replay_end() == .Some("1 change refused by Gmail: HTTP 503")
+        assert !o.sending && o.line() is .None && o.replay_end() is .None
+    }
+}
+
+test "an accepted move to Trash leaves the local mail store" {
+    provide { Memory } {
+        let s = fax.mail_store.MailStore.memory()?
+        defer fax.mail_store.MailStore.close(move s)
+        let o = Offline { account: ME }
+        let v = inbox()
+        let _ = fax.local_mail.keep_on_disk(v.tickets, mut s, ME, [fetched("b", "1", true)], v.tickets.tick)
+        let _ = act_offline(mut o, mut s, mut v, "b", .Trash)
+        let .Some(b) = o.next_queued() else { assert false; return }
+        assert o.replayed(mut s, mut v, b, .Ok(())).go
+        assert s.get(ME, "b") is .None && v.tickets.tick == 1
+    }
+}
+
+test "an undo while the queue sends the action sends the inverse" {
+    provide { Memory } {
+        let s = fax.mail_store.MailStore.memory()?
+        defer fax.mail_store.MailStore.close(move s)
+        let o = Offline { account: ME }
+        let v = inbox()
+        let action = act_offline(mut o, mut s, mut v, "b", ARCHIVE)
+        let .Some(b) = o.next_queued() else { assert false; return }
+        assert o.unqueue(action) && o.queue.len() == 1
+        assert o.replayed(mut s, mut v, b, .Ok(())) == Replayed { go: true, inverse: [MOVE_TO_INBOX] }
+        assert queued(mut o, mut s).is_empty()
+        // Without a connection, an action that the user undid leaves the queue.
+        let next = act_offline(mut o, mut s, mut v, "a", ARCHIVE)
+        let .Some(a) = o.next_queued() else { assert false; return }
+        assert o.unqueue(next)
+        assert !o.replayed(mut s, mut v, a, .Err(lost())).go
+        assert queued(mut o, mut s).is_empty()
+    }
+}
+
+test "a drop warns once and clear keeps the queue" {
+    provide { Memory } {
+        let s = fax.mail_store.MailStore.memory()?
+        defer fax.mail_store.MailStore.close(move s)
+        let new = fax.mail_store.MailStore.memory()?
+        defer fax.mail_store.MailStore.close(move new)
+        let o = Offline { account: ME }
+        let v = inbox()
+        let _ = act_offline(mut o, mut s, mut v, "b", ARCHIVE)
+        // "Clear local mail" makes a new store. The queue has no mail content and stays.
+        o.keep_queue(mut new)
+        assert queued(mut o, mut new) == ["b"]
+        let w = Waiting { changes: 1, messages: 0 }
+        assert o.drop_warning(w) is .None
+        assert o.confirm_drop(w) == .Some("1 change not in Gmail yet. Import again to drop them")
+        assert o.drop_warning(w) == .Some("1 change not in Gmail yet. Import again to drop them.")
+        // Another count warns again.
+        let more = Waiting { changes: 2, messages: 1 }
+        assert o.confirm_drop(more) == .Some("2 changes and 1 message not in Gmail yet. Import again to drop them")
+        assert o.confirm_drop(more) is .None
+        // The warning ends.
+        assert o.confirm_drop(w) is .Some(_)
+        o.end_warning()
+        assert o.confirm_drop(w) is .Some(_)
+        assert o.confirm_drop(Waiting { changes: 0, messages: 0 }) is .None
+        assert Waiting { changes: 0, messages: 2 }.line() == .Some("2 messages not sent")
+    }
+}

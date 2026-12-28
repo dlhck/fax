@@ -1,0 +1,131 @@
+namespace fax.sweep
+
+fn set(ids: str) -> std.Set<str> { let out: std.Set<str> = []; for x in ids.split(" ") { let _ = out.insert(x.clone()) }; out }
+
+fn messages(pairs: str) -> Vec<fax.gmail.MessageRef> {
+    let out: Vec<fax.gmail.MessageRef> = []
+    for p in pairs.split(" ") { if fax.text.split_once(p, ":") is .Some((id, thread)) { out.push(fax.gmail.MessageRef { id: id.clone(), thread: thread.clone() }) } }
+    out
+}
+
+test "finds the messages of the view and the inbox messages of its threads" {
+    // "a2" is a new inbox message without the label. "d" is a draft. "x" is not in the view.
+    let view = messages("a1:a b1:b d:b e:e")
+    let inbox = messages("a2:a a1:a x1:x")
+    let all = found(view, inbox, set("d e"), false)
+    assert all == Found { threads: set("a b"), messages: ["a2", "a1", "b1"], inbox: set("a1 a2"), in_inbox: set("a") }
+    let category = found(view, inbox, set("d e"), true)
+    assert category.threads == set("a") && category.messages == ["a2", "a1"]
+}
+
+fn asks(mut s: fax.app.State) -> Vec<fax.bulk.Ask> {
+    let out: Vec<fax.bulk.Ask> = []
+    for w in move std.mem.take(mut s.work) { if w is .Bulk(ask) { if !(ask.what is .Busy || ask.what is .Idle) { out.push(ask.clone()) } } }
+    out
+}
+
+fn answer(mut s: fax.app.State, outcome: fax.bulk.Outcome) needs { fax.app.World } {
+    let waiting = asks(mut s)
+    if waiting.is_empty() { return }
+    fax.session.take(mut s, .Bulk(fax.bulk.Answer { ask: waiting[0].clone(), outcome: outcome.clone() }))
+}
+
+/// The inbox with "a", "b" and "c" loaded, and `count` more conversations of one message each. The
+/// whole view is selected.
+fn whole(count: u64) -> fax.app.State needs { fax.app.World, std.sys.Env.TestControl } {
+    let s = fax.session.signed_in(["a", "b", "c"])
+    s.mail.next_page = .Some("p2")
+    let _ = asks(mut s)
+    fax.app.play(mut s, [.Select(.Open), .Select(.Open)])
+    let all = messages("a-1:a b-1:b c-1:c")
+    for n in 0..count { all.push(fax.gmail.MessageRef { id: "m$n-1", thread: "m$n" }) }
+    answer(mut s, .Listed { messages: all, next: .None })
+    answer(mut s, .Listed { messages: [], next: .None })
+    s
+}
+
+test "a second command-a selects the whole view" {
+    provide { fax.app.Fake } {
+        let s = fax.session.signed_in(["a", "b", "c"])
+        fax.app.play(mut s, [.Select(.Open), .Select(.Open)])
+        // Each conversation is loaded, so there is nothing more to select.
+        assert s.select.whole is .None
+        s.mail.next_page = .Some("p2")
+        fax.app.play(mut s, [.Select(.Open)])
+        assert s.select.whole is .Some(.Finding(_))
+        // No action goes to a part of the view while Gmail lists it.
+        fax.app.play(mut s, [.Select(.Act(.Delete))])
+        assert fax.session.ids(s) == "a b c" && s.mail.status == "Fax still finds the conversations"
+        answer(mut s, .Listed { messages: messages("a-1:a"), next: .Some("2") })
+        assert s.select.whole is .Some(.Finding(f)) && f.count == 1
+        fax.app.play(mut s, [.Escape])
+        assert s.select.is_empty()
+        // The answer comes too late.
+        answer(mut s, .Listed { messages: messages("b-1:b"), next: .None })
+        assert s.select.is_empty() && asks(mut s).is_empty()
+    }
+}
+
+test "only views with a list in gmail have a whole" {
+    provide { fax.app.Fake } {
+        let s = fax.session.signed_in(["a"])
+        s.session.fax_labels.insert("Fax/Promotion", "P")
+        s.mail.next_page = .Some("p2")
+        let yes: Vec<fax.views.View> = [.Inbox, .All, .Label("0"), .Category(.Promotion), .Search("from:shop")]
+        for v in yes { s.view = v.clone(); assert source(s) is .Some(_) }
+        let no: Vec<fax.views.View> = [.Label("TRASH"), .Label("SPAM"), .Label("DRAFT"), .Search("in:trash shop"), .Search("in:anywhere shop"), .Action, .Category(.Newsletter)]
+        for v in no { s.view = v.clone(); assert source(s) is .None }
+        s.view = .Category(.Promotion)
+        assert source(s) == .Some(.Label("P"))
+    }
+}
+
+test "a delete goes in steps, and undo reverses those that went" {
+    provide { fax.app.Fake } {
+        let s = whole(2497)
+        fax.app.play(mut s, [.Select(.Act(.Delete))])
+        assert s.mail.listed.is_empty() && s.select.is_empty() && s.mail.next_page is .None
+        assert s.notice is .Some(n) && n.text == "2500 conversations moved to Trash" && n.time == NOTICE_TIME
+        assert s.select.sweeps[0].steps.len() == 3 && s.mail.status == "Delete: 0 of 2500 messages done"
+        // Gmail still lists the threads: one that was loaded and one that was not.
+        assert holds_out(s, "a") && holds_out(s, "m7") && !holds_out(s, "new")
+        answer(mut s, .Done)
+        assert s.mail.status == "Delete: 1000 of 2500 messages done"
+        // The user undoes it in the second step. Only two steps are reversed.
+        fax.app.play(mut s, [.Undo])
+        assert s.notice is .Some(n) && n.text == "Undoing…"
+        answer(mut s, .Done)
+        let x = s.select.sweeps[0].clone()
+        assert x.reverses && x.back.len() == 2 && x.back[0].add == ["INBOX"] && x.back[1].remove == ["TRASH"]
+        assert !holds_out(s, "a") && !s.session.removed.contains("m7")
+        answer(mut s, .Done)
+        answer(mut s, .Done)
+        assert s.select.sweeps.is_empty() && s.notice is .Some(n) && n.text == "Action undone"
+        assert s.mail.run is .Some(_)
+    }
+}
+
+test "an archive that fails brings the rows back" {
+    provide { fax.app.Fake } {
+        let s = whole(2)
+        fax.app.play(mut s, [.Select(.Act(.Archive))])
+        assert s.notice is .Some(n) && n.text == "5 conversations archived"
+        answer(mut s, .Failed(.Other("no network")))
+        assert s.notice is .Some(n) && n.text == "Archive stopped: no network"
+        fax.session.list(mut s, ["a", "b", "c"])
+        assert fax.session.ids(s) == "a b c" && s.mail.data.get_view("a") is .Some(x) && x.thread.has_label("INBOX")
+    }
+}
+
+test "a whole view takes archive and delete only, and a toggle ends it" {
+    provide { fax.app.Fake } {
+        let s = whole(10)
+        fax.app.press(mut s, "l s !")
+        assert s.select.sweeps.is_empty() && s.select.bulks.is_empty() && !fax.label_ui.covers(s)
+        assert s.mail.status == "On the whole view, Fax can only archive or delete"
+        // A row that loads later shows as selected.
+        assert s.select.checked("m1")
+        fax.app.play(mut s, [.Select(.Toggle(.Some("a")))])
+        assert s.select.whole is .None
+    }
+}
