@@ -15,6 +15,14 @@ fn real() -> fax.app.State needs { fax.app.World, std.sys.Env.TestControl } {
     std.sys.Env.Test.set("HOME", "/home")
     let s = fax.app.State.new()
     s.session.on = true
+    s.config.preview_updates = .Some(false)
+    s
+}
+
+/// Demo mode on the channel Stable. The default channel of a preview build is Preview.
+fn demo() -> fax.app.State needs { fax.app.World } {
+    let s = fax.app.State.demo()
+    s.config.preview_updates = .Some(false)
     s
 }
 
@@ -40,7 +48,7 @@ fn answer(mut s: fax.app.State, found: Option<fax.update.Update>, failed: Option
 
 test "demo mode offers a demo update and sends no request" {
     provide { fax.app.Fake } {
-        let s = fax.app.State.demo()
+        let s = demo()
         fax.app.play(mut s, [.Updates(.Tick)])
         assert stage(s) == "idle"
         fax.app.play(mut s, [.Updates(.Key)])
@@ -55,7 +63,7 @@ test "demo mode offers a demo update and sends no request" {
 
 test "the channel changes the update on offer and not a running install" {
     provide { fax.app.Fake } {
-        let s = fax.app.State.demo()
+        let s = demo()
         fax.app.play(mut s, [.Updates(.Check), .Updates(.Channel(.Preview))])
         assert stage(s) == "available ${preview()} ok"
         fax.app.play(mut s, [.Updates(.Key), .Updates(.Channel(.Stable))])
@@ -66,7 +74,7 @@ test "the channel changes the update on offer and not a running install" {
 
 test "the install waits for the user and a check does not interrupt it" {
     provide { fax.app.Fake } {
-        let s = fax.app.State.demo()
+        let s = demo()
         fax.app.play(mut s, [.Updates(.Check), .Updates(.Key), .Updates(.Check), .Updates(.Key)])
         assert stage(s) == "installing ${next()}"
     }
@@ -74,7 +82,7 @@ test "the install waits for the user and a check does not interrupt it" {
 
 test "a message with content blocks the restart" {
     provide { fax.app.Fake } {
-        let s = fax.app.State.demo()
+        let s = demo()
         fax.app.play(mut s, [.Updates(.Demo("installed"))])
         assert fax.composer_ui.open_new(mut s)
         fax.app.play(mut s, [.Updates(.Key)])
@@ -169,7 +177,7 @@ test "each account can block the restart" {
 
 test "a restart waits for a scheduled send and for the answer about a late message" {
     provide { fax.app.Fake } {
-        let s = fax.app.State.demo()
+        let s = demo()
         fax.app.play(mut s, [.Later(.Demo([.Clock(0), .Scheduled]))])
         assert restart_block(s) is .None
         s.later.schedule.sending("r-later-2")
