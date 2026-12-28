@@ -9,9 +9,13 @@ A release is a Git tag `v<version>` and a GitHub Release with four files:
 
 The workflow "Release" (`.github/workflows/release.yml`) makes the release when you push the tag. The app finds the release with its update check, verifies the signature with the public key in the app, and installs it after the user clicks Install. See `docs/updates.md`.
 
-A release has no Google client. Each user creates a client and types it on the setup screen of the app (see "Google setup" in `docs/setup.md`). The workflow gets no Google secret, and it stops when the binary contains a Google client ID or client secret.
+A release has no Google client. Each user creates a client and types it on the setup screen of the app (see "Google setup" in `docs/setup.md`). The workflow gets no Google secret, and it stops when the app contains a Google client ID or client secret.
 
 A release has a Developer ID signature, and Apple notarizes it. The workflow stops when a credential is missing or when Apple does not accept the app. 0.10.1 and older versions have an ad-hoc signature.
+
+## The first release with Blood
+
+Fax 0.12.0 and older are a Rust app for macOS 13 and later. The Blood app needs macOS 15. The update of a Rust version does not look at the macOS version: on macOS 13 or 14 it installs an app that does not start. So make the first Blood version a preview, and say in the release notes that it needs macOS 15. Before the first full Blood release, decide how the users on macOS 13 and 14 stay on 0.12.0.
 
 ## Set up the release key once
 
@@ -20,7 +24,7 @@ The release key is an Ed25519 key pair. The private key signs each release. The 
 1. On your Mac, in the repository, make the key pair in a folder outside the repository:
 
    ```sh
-   cargo run --example update-key -- new ~/fax-release-key.txt
+   scripts/update-key new ~/fax-release-key.txt
    ```
 
    The command writes the private key to the new file `~/fax-release-key.txt` (mode 0600) and prints only the public key: 64 hex characters.
@@ -64,7 +68,7 @@ When the certificate expires, make a new one for the same Apple team and replace
 
 ## Make a release
 
-1. Set the new version in `Cargo.toml` (`version = "0.2.0"`), run `cargo build` to update `Cargo.lock`, and merge the change into `main` with a pull request.
+1. Set the new version in `src/update.blood` (`pub const VERSION: str = "0.2.0"`), and merge the change into `main` with a pull request.
 2. Tag the merge commit on `main` and push the tag:
 
    ```sh
@@ -75,9 +79,9 @@ When the certificate expires, make a new one for the same Apple team and replace
 
 3. Approve the job of the environment `release` in the Actions tab, if it has a reviewer.
 4. The workflow:
-   - stops when the tag is not `v` and the version in `Cargo.toml`, when the version is not `MAJOR.MINOR.PATCH` or `MAJOR.MINOR.PATCH-preview.N`, or when a secret or a variable is not set;
+   - stops when the tag is not `v` and the version in `src/update.blood`, when the version is not `MAJOR.MINOR.PATCH` or `MAJOR.MINOR.PATCH-preview.N`, or when a secret or a variable is not set;
    - builds `Fax.app` with `scripts/build-app` and the public key, and without a Google client;
-   - stops when the binary contains a Google client ID (`.apps.googleusercontent.com`) or client secret (`GOCSPX-`);
+   - stops when the app contains a Google client ID (`.apps.googleusercontent.com`) or client secret (`GOCSPX-`);
    - adds the share extension, signs it and `Fax.app` with the Developer ID, sends it to Apple, waits for the answer and puts the ticket into the app (`scripts/sign-app`). This usually takes a few minutes. The step stops after 45 minutes, or when Apple does not accept the app, and prints the log of Apple;
    - makes `Fax.tar.gz` and signs it with the release key;
    - reads the archive back with the code of the app: the signature, the extract, the version and the bundle id in `Info.plist`, and then the code signature and the ticket of Apple in the result. An archive that the app would refuse stops the release here, not on the Mac of a user. A link or a special file in the bundle stops it with "The archive has a link or a special file";
@@ -88,7 +92,7 @@ When the certificate expires, make a new one for the same Apple team and replace
 
 ## Make a preview
 
-A preview is a release for the users on the update channel Preview. Its version is the next full version with `-preview.N`, and N starts at 1: `0.10.0-preview.1`, `0.10.0-preview.2`, then `0.10.0`. Do the steps of "Make a release" with this version in `Cargo.toml` and in the tag. The workflow marks the release as a pre-release, so the latest release on GitHub and the channel Stable do not change.
+A preview is a release for the users on the update channel Preview. Its version is the next full version with `-preview.N`, and N starts at 1: `0.10.0-preview.1`, `0.10.0-preview.2`, then `0.10.0`. Do the steps of "Make a release" with this version in `src/update.blood` and in the tag. The workflow marks the release as a pre-release, so the latest release on GitHub and the channel Stable do not change.
 
 - The workflow stops at another pre-release part, such as `-rc.1`, because the app cannot read it.
 - The first full version with the channels is 0.10.0. An older version never offers a preview: install the first preview from its release page by hand.

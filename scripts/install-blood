@@ -1,0 +1,22 @@
+#!/bin/sh
+# Install the Blood toolchain that Fax uses, for CI.
+#
+#   scripts/install-blood <dir>
+#
+# The script checks the SHA-256 of the archive. Add <dir> to PATH after it.
+# On your Mac, `blood toolchain install <version>` does the same.
+set -eu
+version=0.0.25
+sha256=d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566
+[ $# -eq 1 ] || { echo "usage: scripts/install-blood <dir>" >&2; exit 2; }
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+name="blood-$version-macos-arm64.tar.gz"
+curl -fsSL --proto '=https' --retry 3 -o "$work/$name" \
+    "https://github.com/anomalyco/blood/releases/download/v$version/$name"
+echo "$sha256  $work/$name" | shasum -a 256 -c -
+mkdir "$work/blood" "$1"
+tar -xzf "$work/$name" -C "$work/blood"
+blood=$(find "$work/blood" -type f -name blood -perm +111 | head -n 1)
+cp -Rp "$(dirname "$blood")/." "$1"
+"$1/blood" --version

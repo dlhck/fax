@@ -2,8 +2,8 @@
 
 ## Requirements
 
-- macOS 13 or later.
-- Rust stable with edition 2024 (`rustup`).
+- macOS 15 or later on a Mac with Apple silicon.
+- The Blood toolchain in the version of `scripts/install-blood`. Install Blood as [blood-lang.org](https://blood-lang.org/) says, then run `blood toolchain install 0.0.25` and `blood toolchain default 0.0.25`.
 - Xcode Command Line Tools (`xcode-select --install`).
 - A Gmail or Google Workspace account, and a Google Cloud project for the OAuth client. See [Google setup](#google-setup).
 - Optional: a TypeSafe API key for Jev. See [Jev](#jev).
@@ -13,7 +13,8 @@
 ```sh
 git clone https://github.com/dlhck/fax.git
 cd fax
-cargo run --release
+blood pkg fetch
+blood run --release
 ```
 
 A build from source has no Google client. At the first start, Fax shows a setup screen. Do the steps of [Google setup](#google-setup) and import the JSON file of Google. You can also click **Paste the client ID and the secret instead**, paste both and click **Save**. Or import a setup file of your organization (see [Setup file](#setup-file)). Fax saves the client secret in the macOS keychain and the client ID in `~/Library/Application Support/fax/config.json` with mode 0600. Then click **Continue with Google** and sign in in your browser.
@@ -35,7 +36,7 @@ This is for one Google account, personal or Workspace. The client is in "Persona
 3. Fax now shows links to the Gmail API and the Google Calendar API in the project of your client. Open both and click **Enable** on each page. Fax uses the Calendar API only for the answers to invites.
 4. Click **Continue with Google** and sign in with the account that made the client. When Google shows boxes for the permissions, select all of them.
 
-An AI agent on your Mac, such as Claude Code, Codex or Antigravity, can guide you through these steps. The setup screen shows the prompt. Click **Copy agent prompt** and paste the prompt into the agent. The agent opens the pages of Google, can turn on the APIs with `gcloud` if you use it, and gives the file to Fax. You still sign in yourself, and Fax asks before it imports the file. The prompt tells the agent not to read the client secret. The text is in [`setup_prompt.md`](../src/ui/setup_prompt.md).
+An AI agent on your Mac, such as Claude Code, Codex or Antigravity, can guide you through these steps. The setup screen shows the prompt. Click **Copy agent prompt** and paste the prompt into the agent. The agent opens the pages of Google, can turn on the APIs with `gcloud` if you use it, and gives the file to Fax. You still sign in yourself, and Fax asks before it imports the file. The prompt tells the agent not to read the client secret. The text is in [`agents.blood`](../src/agents.blood).
 
 If the Gmail API is off, the list says so and has a link that turns it on. Fax tries again when you come back to its window. Google can need a few minutes until the change applies.
 
@@ -146,7 +147,7 @@ A release of GitHub has no Google client, and each user does the Google setup ab
 FAX_GOOGLE_CLIENT_ID=… FAX_GOOGLE_CLIENT_SECRET=… scripts/build-app
 ```
 
-`cargo build` reads the two variables at compile time and puts the values into the binary. Cargo builds again when they change. The script prints only "set" or "not set" for each value. The binary contains the values, and `strings` shows them. Give such a build only to the people that the client is for. For an Internal client, that is the users of the organization. Never put the two values into a secret of the repository: the repository is public, so each person can download a release, and each signed-in GitHub user can download the artifacts of a run.
+The script puts the two values into the `Info.plist` of the app. It prints only "set" or "not set" for each value. Each person with the app can read the values. Give such a build only to the people that the client is for. For an Internal client, that is the users of the organization. Never put the two values into a secret of the repository: the repository is public, so each person can download a release, and each signed-in GitHub user can download the artifacts of a run.
 
 `scripts/build-app` writes `dist/Fax.app` with an `Info.plist` and the license files, and signs it. Its variables:
 
@@ -155,14 +156,14 @@ FAX_GOOGLE_CLIENT_ID=… FAX_GOOGLE_CLIENT_SECRET=… scripts/build-app
 | `FAX_GOOGLE_CLIENT_ID`, `FAX_GOOGLE_CLIENT_SECRET` | The client of a private build. Set both or neither. |
 | `FAX_UPDATE_PUBLIC_KEY` | The public key of the release key, 64 hex characters. Without it, the app offers no install, only the release page. A malformed key fails the build. See [RELEASING.md](../RELEASING.md). |
 | `FAX_BUNDLE_ID` | The bundle identifier. Default `io.github.dlhck.fax`. |
-| `FAX_VERSION` | The version in `Info.plist`. Default: the version in `Cargo.toml`. |
+| `FAX_VERSION` | The version in `Info.plist`. Default: the version in `src/update.blood`. |
 | `FAX_SIGN_IDENTITY` | A "Developer ID Application" identity in your keychain. Without it, the signature is ad hoc, and Gatekeeper blocks the app on other Macs. |
 | `FAX_NOTARY_PROFILE` | A profile of `xcrun notarytool store-credentials`. With `FAX_SIGN_IDENTITY`, the script notarizes the app and staples the ticket. |
 | `FAX_NOTARY_KEY`, `FAX_NOTARY_KEY_ID`, `FAX_NOTARY_ISSUER_ID` | In place of the profile: the path of an App Store Connect API key (`.p8`), its Key ID and its Issuer ID. |
 
 With `FAX_SIGN_IDENTITY`, the script calls `scripts/sign-app`, which signs and notarizes. You can also run `scripts/sign-app <app>` on an app that you built before. It also adds the [share extension](writing.md#share-from-another-app) (`scripts/add-share-extension`, source in `share-extension/`), which needs the Swift compiler of Xcode. An app with an ad-hoc signature has no share extension, because macOS gives an App Group only to code of a signing team.
 
-The workflow "Release" (`.github/workflows/release.yml`) runs the script for a tag `v<version>` and publishes the app on a GitHub Release. See [RELEASING.md](../RELEASING.md). The workflow "Build app" (`.github/workflows/build-app.yml`) is for a test build of any branch without a release. It uploads `Fax.zip` for 1 day. Both workflows build without a Google client, and both stop when the binary contains one.
+The workflow "Release" (`.github/workflows/release.yml`) runs the script for a tag `v<version>` and publishes the app on a GitHub Release. See [RELEASING.md](../RELEASING.md). The workflow "Build app" (`.github/workflows/build-app.yml`) is for a test build of any branch without a release. It uploads `Fax.zip` for 1 day. Both workflows build without a Google client, and both stop when the app contains one.
 
 The app needs no file next to the binary. The fonts, the icons and the editor script are part of the binary. `scripts/build-app` puts the app icon `assets/icon/Fax.icns` into the bundle.
 

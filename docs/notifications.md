@@ -50,7 +50,7 @@ The row **Sounds** below it has two controls: **New mail** and **Sent**. Both ar
 
 ## Limits
 
-- Only an app bundle with a bundle identifier, such as `Fax.app`, can show notifications. `cargo run`, demo mode, a test build and a screenshot capture show no notification, ask for no permission and set no badge.
+- Only an app bundle with a bundle identifier, such as `Fax.app`, can show notifications. `blood run`, demo mode, a test build and a screenshot capture show no notification, ask for no permission and set no badge.
 - Without **Only for Action required**, Jev triage does not filter the notifications. With it, a notification waits for Jev (see above).
 - When several threads wait for Jev, each one shows its own notification and plays its own sound when Jev answers.
 - A notification has no actions. To archive or reply, open the thread.

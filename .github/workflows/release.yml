@@ -1,5 +1,5 @@
 # Release Fax for a tag `v<version>`. See RELEASING.md.
-# The tag must be the version in Cargo.toml. The workflow builds Fax.app with
+# The tag must be the version in src/update.blood. The workflow builds Fax.app with
 # scripts/build-app, without a Google client and with the public release key.
 # scripts/sign-app signs the app with the Developer ID, and Apple notarizes it.
 # The workflow makes Fax.tar.gz (for the update of the app), signs it with the release
@@ -11,7 +11,7 @@
 #
 # A release never contains a Google client. Each user adds a client on the
 # setup screen of the app. The workflow gets no Google secret, and it stops
-# when the binary contains a Google client ID or client secret.
+# when the app contains a Google client ID or client secret.
 #
 # The job runs in the environment "release". Its secret FAX_UPDATE_PRIVATE_KEY
 # goes only to the step "Sign the archive". The certificate and the key for
@@ -42,12 +42,12 @@ jobs:
           persist-credentials: false
       - name: Check the tag
         run: |
-          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          version=$(sed -n 's/^pub const VERSION: str = "\(.*\)"/\1/p' src/update.blood)
           if [ "$GITHUB_REF_NAME" != "v$version" ]; then
-              echo "The tag $GITHUB_REF_NAME is not v$version, the version in Cargo.toml." >&2
+              echo "The tag $GITHUB_REF_NAME is not v$version, the version in src/update.blood." >&2
               exit 1
           fi
-          # The app reads only these versions (`Version::parse` in src/update.rs).
+          # The app reads only these versions (`Version.parse` in src/update.blood).
           n='(0|[1-9][0-9]*)'
           if ! echo "$version" | grep -Eq "^$n\.$n\.$n(-preview\.$n)?\$"; then
               echo "The version $version is not MAJOR.MINOR.PATCH or MAJOR.MINOR.PATCH-preview.N." >&2
@@ -71,10 +71,11 @@ jobs:
               echo "$missing" >&2
               exit 1
           fi
-      - name: Install Rust
+      - name: Install Blood
         run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
+          scripts/install-blood "$RUNNER_TEMP/blood"
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/blood/blood" pkg fetch
       - name: Build Fax.app
         env:
           FAX_UPDATE_PUBLIC_KEY: ${{ vars.FAX_UPDATE_PUBLIC_KEY }}
@@ -83,8 +84,8 @@ jobs:
         # A Google client ID ends with .apps.googleusercontent.com. A client
         # secret starts with GOCSPX-. The source has neither outside the tests.
         run: |
-          if grep -a -F -q -e '.apps.googleusercontent.com' -e 'GOCSPX-' dist/Fax.app/Contents/MacOS/Fax; then
-              echo "The binary contains a Google client. A release must not contain one." >&2
+          if grep -r -a -F -q -e '.apps.googleusercontent.com' -e 'GOCSPX-' dist/Fax.app/Contents; then
+              echo "The app contains a Google client. A release must not contain one." >&2
               exit 1
           fi
       - name: Sign and notarize the app
@@ -128,8 +129,7 @@ jobs:
         env:
           FAX_UPDATE_PRIVATE_KEY: ${{ secrets.FAX_UPDATE_PRIVATE_KEY }}
         run: |
-          cargo run --release --locked --example update-key -- \
-              sign "${GITHUB_REF_NAME#v}" dist/Fax.tar.gz > dist/Fax.tar.gz.sig
+          scripts/update-key sign "${GITHUB_REF_NAME#v}" dist/Fax.tar.gz > dist/Fax.tar.gz.sig
       - name: Check the release as the app does
         # The signature with the public key of the build, the reader of the app,
         # the version and the bundle id in Info.plist, and the code signature
@@ -138,7 +138,7 @@ jobs:
           FAX_UPDATE_PUBLIC_KEY: ${{ vars.FAX_UPDATE_PUBLIC_KEY }}
         run: |
           mkdir "$RUNNER_TEMP/check"
-          app=$(cargo run --release --locked --example update-key -- check \
+          app=$(scripts/update-key check \
               "${GITHUB_REF_NAME#v}" dist/Fax.tar.gz dist/Fax.tar.gz.sig \
               "$FAX_UPDATE_PUBLIC_KEY" "$RUNNER_TEMP/check")
           codesign --verify --strict --deep --verbose=2 -R=notarized --check-notarization "$app"

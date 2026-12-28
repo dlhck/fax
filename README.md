@@ -8,7 +8,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-00aaff" alt="License: Apache-2.0" /></a>
 </p>
 
-Fax is a keyboard-first Gmail client for macOS. It is written in Rust and draws its interface on the GPU with [GPUI](https://www.gpui.rs/), the UI framework of the Zed editor. HTML mail and the editor use the WebKit view of macOS. There is no Electron and no server between you and Gmail.
+Fax is a keyboard-first Gmail client for macOS. It is written in [Blood](https://blood-lang.org/) and draws its interface on the GPU. HTML mail and the editor use the WebKit view of macOS. There is no Electron and no server between you and Gmail.
 
 <p align="center">
   <picture>
@@ -50,7 +50,7 @@ Fax is a keyboard-first Gmail client for macOS. It is written in Rust and draws 
 
 ## Install a release
 
-You need macOS 13 or later and a Mac with Apple silicon.
+You need macOS 15 or later and a Mac with Apple silicon. Fax 0.12.0 is the last version for macOS 13 and 14.
 
 1. Download `Fax-<version>.dmg` from the [latest release](https://github.com/dlhck/fax/releases/latest). `SHA256SUMS` has its SHA-256.
 2. Open the disk image and drag `Fax.app` to `Applications`.
@@ -65,12 +65,13 @@ Fax looks for new versions and [updates itself](docs/updates.md) when you click 
 
 In versions after 0.10.1, click **Try with demo mail** on the first screen. Fax then shows invented mail. It sends nothing and saves nothing. **Connect Gmail** in the sidebar goes back to the setup.
 
-You can also start the demo from the source code. You need Rust stable and the Xcode Command Line Tools.
+You can also start the demo from the source code. You need the [Blood toolchain](docs/setup.md#requirements) and the Xcode Command Line Tools.
 
 ```sh
 git clone https://github.com/dlhck/fax.git
 cd fax
-cargo run --release -- --demo inbox
+blood pkg fetch
+FAX_DEMO=1 blood run --release
 ```
 
 ## Connect Gmail
@@ -96,6 +97,6 @@ Report a bug or an idea in the [issues](https://github.com/dlhck/fax/issues), or
 
 ## License
 
-[Apache License 2.0](LICENSE). Copyright David Höck. [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) lists the licenses of the crates, the fonts and the icons.
+[Apache License 2.0](LICENSE). Copyright David Höck. [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) lists the licenses of the libraries, the fonts and the icons.
 
 Fax is not affiliated with Google. Gmail is a trademark of Google LLC.

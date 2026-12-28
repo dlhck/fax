@@ -1,4 +1,4 @@
-# Tests, lints and a release build on each pull request and push.
+# The type check, the tests and a release build on each pull request and push.
 # The checks run in one job, because GitHub has too few macOS runners: a job
 # that gets no runner fails the run, so each more job makes a failure more
 # probable. retry.yml starts a run again that got no runner.
@@ -25,34 +25,36 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install Rust
+      - name: Install Blood
         run: |
-          rustup toolchain install stable --profile minimal --component clippy
-          rustup default stable
-      # The cargo registry and the compiled dependencies in target/. The key
-      # contains the job, the rustc version and a hash of Cargo.lock.
-      # Only a push to main saves the cache. A pull request only restores it,
-      # so a pull request from a fork cannot write a cache that main reads.
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-      - name: Fetch crates
-        run: cargo fetch --locked
+          scripts/install-blood "$RUNNER_TEMP/blood"
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/blood/blood" pkg fetch
+      - name: check
+        run: blood check --all-errors
       # Each check runs also when a check before it failed.
-      - name: clippy
-        id: clippy
-        run: cargo clippy --locked --offline --all-targets -- -D warnings
       - name: test
-        if: ${{ !cancelled() && steps.clippy.outcome != 'skipped' }}
-        run: cargo test --locked --offline
+        if: ${{ !cancelled() }}
+        run: scripts/test
       - name: release-build
-        if: ${{ !cancelled() && steps.clippy.outcome != 'skipped' }}
-        run: cargo build --locked --offline --release
+        id: build
+        if: ${{ !cancelled() }}
+        run: scripts/build-app
       # A release adds the share extension when it signs the app. Build it here
       # too, so that an error shows in the pull request.
       - name: share-extension
-        if: ${{ !cancelled() && steps.clippy.outcome != 'skipped' }}
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
-          scripts/build-app
           mkdir "$RUNNER_TEMP/share"
           scripts/add-share-extension dist/Fax.app TESTTEAM00 "$RUNNER_TEMP/share"
+      # The update key tool signs a release and reads it back. An error must show before a tag.
+      - name: update-key
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          cd "$RUNNER_TEMP" && mkdir extracted
+          tool="$GITHUB_WORKSPACE/scripts/update-key"
+          version=$(plutil -extract CFBundleShortVersionString raw "$GITHUB_WORKSPACE/dist/Fax.app/Contents/Info.plist")
+          public=$("$tool" new test-key)
+          COPYFILE_DISABLE=1 tar --format ustar -czf Fax.tar.gz -C "$GITHUB_WORKSPACE/dist" Fax.app
+          FAX_UPDATE_PRIVATE_KEY=$(cat test-key) "$tool" sign "$version" Fax.tar.gz > Fax.tar.gz.sig
+          "$tool" check "$version" Fax.tar.gz Fax.tar.gz.sig "$public" extracted

@@ -2,17 +2,18 @@
 
 ## Build and test
 
-You need macOS 13 or later, Rust stable (`rustup`) and the Xcode Command Line Tools.
+You need macOS 15 or later on a Mac with Apple silicon, the Blood toolchain (see [Requirements](docs/setup.md#requirements)) and the Xcode Command Line Tools.
 
 ```sh
-cargo test
-cargo clippy --all-targets -- -D warnings
-cargo build --release
+blood pkg fetch             # once: the packages of package.lock
+blood check --all-errors    # the types
+scripts/test                # all tests
+blood build --release       # the app, without a bundle
 ```
 
-CI runs these three commands on each pull request and each push to `main`, as the steps `clippy`, `test` and `release-build` of one job (`.github/workflows/ci.yml`). The step `release-build` only builds. It is not the workflow "Release", which runs for a tag `v*`. If GitHub has no free macOS runner, the workflow "Retry" (`.github/workflows/retry.yml`) starts the run again, up to 5 attempts. The job caches the cargo registry and the compiled dependencies. Only a push to `main` saves the cache. A pull request only restores it. The tests include headless UI tests of the inbox, the keyboard and the composer. A test build never reads or writes your configuration, your keychain or your cache files.
+CI does the check, the tests, a build of `Fax.app` with the share extension, and a test of the release key tool on each pull request and each push to `main`, as the steps of one job (`.github/workflows/ci.yml`). It is not the workflow "Release", which runs for a tag `v*`. If GitHub has no free macOS runner, the workflow "Retry" (`.github/workflows/retry.yml`) starts the run again, up to 5 attempts. `scripts/install-blood` pins the version of Blood and its SHA-256. To use another version, change both, and run all checks. A test never reads or writes your configuration, your keychain or your cache files.
 
-`cargo run -- --demo inbox` starts the app with invented fixture data and no network. `cargo run -- --scenes` lists the scenes.
+`FAX_DEMO=1 blood run` starts the app with invented fixture data and no network. `FAX_SCENE=<scene> blood run` starts it with a scene. `scripts/screenshot --list` prints the scenes.
 
 ## Look at the UI
 
@@ -26,14 +27,14 @@ Headless tests do not show pixels. When you change the UI:
 
 2. Open each image and look for overlap, clipped text, wrong colors or contrast, bad alignment and wrong spacing.
 3. Fix the defects and render again.
-4. When your change adds a UI state, add a scene for it in `src/ui/scenes.rs`.
+4. When your change adds a UI state, add a scene for it in `src/scenes.blood`.
 5. In the pull request, name the images that you looked at. Do not commit images. Git ignores `screenshots/`.
 
 `AGENTS.md` lists the scenes, their steps and the limits of a capture. A capture opens no visible window and does not take the focus. CI does not run the captures.
 
 ## Editor checks
 
-The composer body and the reply box are one web view with `src/editor.js` and `src/editor.css`. `cargo test` does not test this script. After each change to the editor or to what a message sends, run:
+The composer body and the reply box are one web view with `src/editor.js` and `src/editor.css`. `scripts/test` does not test this script. After each change to the editor or to what a message sends, run:
 
 ```sh
 scripts/check-editor
@@ -43,7 +44,7 @@ It runs each scene whose name starts with `check-` in the real web view and exit
 
 ## Fixtures
 
-The fixture data is in `src/demo.rs`. Use invented names and addresses on `example.com`, `example.org` or `example.net`. Never put real mail, a real name, a real address or a real signature in code, tests or fixtures. Tests use invented keys and client IDs.
+The fixture data is in the files `src/demo*.blood`. Use invented names and addresses on `example.com`, `example.org` or `example.net`. Never put real mail, a real name, a real address or a real signature in code, tests or fixtures. Tests use invented keys and client IDs.
 
 ## Releases
 
@@ -54,7 +55,6 @@ The fixture data is in `src/demo.rs`. Use invented names and addresses on `examp
 - Use [Conventional Commits](https://www.conventionalcommits.org/): `feat:`, `fix:`, `test:`, `docs:`, `build:`, `ci:`, `chore:`.
 - One logical change in each commit. Each commit builds and passes the tests.
 - Write code comments and commit messages in short, plain sentences.
-- Do not run `cargo fmt` on files that your change does not touch.
 
 ## Security
 
