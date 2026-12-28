@@ -1,0 +1,239 @@
+namespace fax.drafts
+
+bundle Fake = { std.sys.Clock.Fixed, std.sys.Random.Live }
+
+const KINDS: [fax.reply.Respond; 3] = [.Reply, .ReplyAll, .Forward]
+
+fn message(html: str) -> fax.gmail.Message {
+    fax.gmail.Message {
+        id: "m", from_email: "alex@example.com", to: "Ann Lee <ann@example.com>", cc: "bo@example.com", subject: "Re: Plan"
+        date: 1700000000000, body: "Hi", html: .Some(html.clone()), label_ids: ["DRAFT"]
+    }
+}
+
+fn opened(html: str, marker: Option<Marker>) -> fax.gmail.Opened {
+    let header: Option<str> = if marker is .Some(m) { .Some(m.header()) } else { .None }
+    fax.gmail.Opened {
+        reference: fax.gmail.DraftRef { id: "r", message_id: "m", thread_id: "t" }
+        message: message(html), bcc: "Cy <cy@example.com>", marker: header, in_reply_to: ""
+    }
+}
+
+/// The HTML part that the composer sends for a body, a signature and a quote.
+fn mail(body: str, signature: Option<str>, quote: Option<fax.reply.Quote>, below: bool) -> str {
+    let parts = fax.editor.Parts { html: body.clone(), below }
+    if quote is .Some(q) { parts.quote = .Some(q.wrap(q.html, q.text)) }
+    if signature is .Some(html) { fax.signature.append(mut parts, "", html) }
+    parts.mail().1
+}
+
+fn original() -> fax.gmail.Message {
+    fax.gmail.Message {
+        from_name: "Maya <Okafor>", from_email: "maya@example.com", to: "alex@example.com", cc: "theo@example.com"
+        subject: "Plan", body: "Can you check?", ..message("<p>Can you check?</p>")
+    }
+}
+
+fn emails(list: Vec<fax.compose.Recipient>) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in list { out.push(r.email.clone()) }
+    out
+}
+
+test "the marker goes into a header and back" {
+    provide { Fake } {
+        let marker = Marker { token: "00ff", kind: .Some(.ReplyAll), quote: .Some(false) }
+        let header = marker.header()
+        assert header == "v=1; token=00ff; kind=reply-all; quote=closed"
+        assert parse_marker(header) == .Some(marker)
+        assert token_of(header) == .Some("00ff")
+        let plain = Marker.new(.None)?
+        assert parse_marker(plain.header()) == .Some(plain.clone())
+        assert plain.token.len() == 16 && plain != Marker.new(.None)?
+        // Another version or no token: not a marker of this Fax.
+        assert parse_marker("v=2; token=00ff") == .None
+        assert parse_marker("v=1; kind=reply") == .None
+        assert token_of("token=00ff") == .None
+    }
+}
+
+test "a draft of Fax comes back in its pieces" {
+    provide { Fake } {
+        let body = "<p style=\"margin:0 0 12px\">Hi <strong>Ann</strong></p>"
+        for kind in KINDS {
+            let quote = fax.reply.Quote.new(original(), kind)
+            let signatures: [Option<str>; 2] = [.Some("<p>Alex <b>Morgan</b></p>"), .None]
+            for signature in signatures {
+                for open in [true, false] {
+                    let html = mail(body, signature, .Some(quote.clone()), false)
+                    let content = content(opened(html, .Some(Marker { token: "1", kind: .Some(kind), quote: .Some(open) })))?
+                    assert !content.foreign && content.body == body && content.signature == signature
+                    let (back, back_open) = content.quote.clone().get()?
+                    assert back_open == open && back.kind == kind
+                    assert back.head_html == quote.head_html && back.head_text == quote.head_text && back.html == quote.html
+                    // The next send writes the same quote again.
+                    assert back.wrap(back.html, "").1 == quote.wrap(quote.html, "").1
+                }
+            }
+        }
+        // Without a quote, and with the quote removed.
+        let removed = content(opened(mail(body, .Some("<p>Alex</p>"), .None, false), .Some(Marker.new(.Some(.Reply))?)))?
+        assert removed.body == body && removed.quote is .None
+        let plain = content(opened(mail(body, .None, .None, false), .Some(Marker.new(.None)?)))?
+        assert plain.body == body && plain.signature is .None
+    }
+}
+
+test "the signature goes below the quote in each part" {
+    provide { Fake } {
+        let quote = fax.reply.Quote.new(original(), .Reply)
+        let parts = fax.editor.Parts {
+            text: "Hi Ann", html: "<p>Hi Ann</p>", quote: .Some(quote.wrap(quote.html, quote.text))
+            signature: .Some(("Alex", "<p>Alex</p>"))
+        }
+        let (text, html) = parts.mail()
+        assert text.starts_with("Hi Ann\n\n-- \nAlex\n\n") && text.ends_with("> Can you check?")
+        assert html.starts_with("<p>Hi Ann</p>$SIGNATURE_START<p>Alex</p></div>$QUOTE_START")
+        parts.below = true
+        let (below_text, below_html) = parts.mail()
+        assert below_text.starts_with("Hi Ann\n\n") && below_text.ends_with("> Can you check?\n\n-- \nAlex")
+        assert below_html.starts_with("<p>Hi Ann</p>$QUOTE_START")
+        assert below_html.ends_with("</blockquote></div>$SIGNATURE_START<p>Alex</p></div>")
+        // Without a quote, the place does not matter.
+        parts.quote = .None
+        let alone = parts.mail()
+        parts.below = false
+        assert alone == parts.mail()
+    }
+}
+
+test "a draft with the signature below the quote comes back in its pieces" {
+    provide { Fake } {
+        let body = "<p style=\"margin:0 0 12px\">Hi</p>"
+        // The HTML of a Fax signature as the editor writes it.
+        let fax_signature = "<p style=\"margin:0 0 12px\">Alex Morgan<br><a href=\"https://example.com\">example.com</a></p>"
+        for kind in KINDS {
+            let quote = fax.reply.Quote.new(original(), kind)
+            for below in [true, false] {
+                let html = mail(body, .Some(fax_signature.clone()), .Some(quote.clone()), below)
+                let content = content(opened(html, .Some(Marker { token: "1", kind: .Some(kind), quote: .Some(true) })))?
+                assert content.body == body && content.signature == .Some(fax_signature.clone()) && content.below == below
+                let (back, _) = content.quote.clone().get()?
+                assert back.html == quote.html
+                // The next save writes the same HTML again.
+                assert mail(content.body, content.signature, .Some(back), content.below) == html
+            }
+        }
+    }
+}
+
+test "a held message comes back in its pieces" {
+    provide { Fake } {
+        let body = "<p>Hi <strong>Ann</strong></p>"
+        let png: Vec<u8> = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x61]
+        for kind in KINDS {
+            let quote = fax.reply.Quote.new(original(), kind)
+            quote.html.push("<img src=\"${fax.mime.cid_url("logo")}\">")
+            let message = fax.compose.Outgoing {
+                to: ["\"Lee, Ann\" <ann@example.com>", "bo@example.com"], cc: ["Cy <cy@example.com>"], subject: "Re: Plan"
+                text: "Hi Ann", html: mail(body, .Some("<p>Alex</p>"), .Some(quote.clone()), false)
+                inline: [fax.mime.File { name: "logo.png", mime_type: "image/png", content_id: .Some("logo"), data: png.clone() }]
+                quote: .Some(true)
+            }
+            let content = of_outgoing(message, Marker.new(.Some(kind))?)
+            assert content.body == body && content.signature == .Some("<p>Alex</p>") && content.subject == "Re: Plan"
+            assert emails(content.to) == ["ann@example.com", "bo@example.com"] && content.to[0].name == "Lee, Ann"
+            assert emails(content.cc) == ["cy@example.com"]
+            let (back, open) = content.quote.clone().get()?
+            assert open && back.kind == kind && back.head_html == quote.head_html
+            let url = fax.attachments.data_url(png).get()?
+            assert back.html.contains(url) && !back.html.contains("cid:logo")
+            assert back.images.len() == 1 && back.images[0].content_id == "logo"
+            // The next send embeds the image again.
+            let (html, files) = back.embed(back.html)
+            assert html.contains("cid:logo") && files[0].data == png
+        }
+        // A new message without a quote.
+        let content = of_outgoing(fax.compose.Outgoing { html: mail(body, .None, .None, false) }, Marker.new(.None)?)
+        assert content.body == body && content.signature is .None && content.quote is .None
+    }
+}
+
+test "a draft keeps its recipients and subject" {
+    provide { Fake } {
+        let content = content(opened("<p>x</p>", .Some(Marker.new(.None)?)))?
+        assert emails(content.to) == ["ann@example.com"] && content.to[0].name == "Ann Lee"
+        assert emails(content.cc) == ["bo@example.com"] && emails(content.bcc) == ["cy@example.com"]
+        assert content.subject == "Re: Plan"
+    }
+}
+
+test "the raw draft keeps the answer headers and the marker" {
+    provide { Fake } {
+        let marker = Marker.new(.Some(.Reply))?.header()
+        let draft = fax.gmail.Draft {
+            marker: .Some(marker.clone()), to: ["ann@example.com"], bcc: ["cy@example.com"], subject: "Re: Plan", body: "Hi"
+            html: .Some("<p>Hi</p>"), reply_id: "<a@example.com>", references: "<z@example.com>"
+        }
+        let opened = fax.gmail.open_raw(fax.gmail.DraftRef { id: "r", message_id: "m", thread_id: "t" }, draft.rfc822())
+        assert opened.marker == .Some(marker) && opened.in_reply_to == "<a@example.com>"
+        assert opened.bcc == "cy@example.com" && opened.message.html == .Some("<p>Hi</p>")
+    }
+}
+
+/// A draft that Gmail web wrote, with formatting that the editor lacks.
+const GMAIL_WEB: str = r##"<div dir="ltr"><div>Hi <b>Ann</b>,</div><div><br></div><div><font color="#ff0000">Red</font> and <u>underlined</u> text.</div><div style="text-align:center">Centered</div><table><tr><td>a</td><td>b</td></tr></table><ul><li>one</li></ul><br clear="all"><div><br></div><span class="gmail_signature_prefix">-- </span><br><div dir="ltr" class="gmail_signature">Alex</div></div>"##
+
+test "a draft of Gmail web opens with a warning" {
+    provide { Fake } {
+        let content = content(opened(GMAIL_WEB, .None))?
+        assert content.foreign && content.body == GMAIL_WEB && content.signature is .None && content.quote is .None
+        assert content.lossy == ["tables", "text colors", "underline", "alignment"]
+        // A plain draft loses nothing.
+        assert lossy("<div>Hi <b>Ann</b></div><ul><li>a</li></ul><blockquote>q</blockquote>").is_empty()
+    }
+}
+
+test "a text draft opens as paragraphs" {
+    provide { Fake } {
+        let opened = opened("", .None)
+        opened.message.html = .None
+        opened.message.body = "Line <1>\nline 2\n\nNext"
+        assert content(opened)?.body == "<p>Line &lt;1&gt;<br>line 2</p><p>Next</p>"
+    }
+}
+
+test "a hostile draft goes to the editor as data" {
+    provide { Fake } {
+        // The editor runs the clean step of a paste on the body, and the page CSP blocks script.
+        // Here, the HTML stays a value: it is never a page.
+        let hostile = "<p onclick=\"x()\">Hi</p><script>alert(1)</script><img src=x onerror=alert(1)><a href=\"javascript:alert(1)\">link</a>"
+        let plain = content(opened(hostile, .None))?
+        assert plain.foreign && plain.body == hostile
+        // A hostile marker does not make it a draft of Fax.
+        let marked = content(opened(hostile, .Some(Marker.new(.Some(.Reply))?)))?
+        assert marked.quote is .None && marked.body == hostile
+    }
+}
+
+fn part(id: str, content_id: Option<str>) -> fax.gmail.Attachment {
+    fax.gmail.Attachment {
+        part_id: id.clone(), name: "$id.png", mime_type: "image/png", size: 10
+        content_id: content_id.clone(), inline: content_id is .Some(_), body: .Id(id.clone())
+    }
+}
+
+test "files of a draft come back and quote images are named" {
+    provide { Fake } {
+        let opened = opened("<p>x</p><img src=\"cid:logo\">", .Some(Marker.new(.None)?))
+        opened.message.attachments = [part("1", .None), part("2", .Some("logo")), part("3", .Some("other"))]
+        let content = content(opened)?
+        assert content.files.len() == 2 && content.files[0].part_id == "1" && content.files[1].part_id == "3"
+        assert content.images_lost
+    }
+}
+
+test "reads the text of an attribution line" {
+    assert html_text("On Mon <b>Maya</b> &lt;<a href=\"mailto:m@x.io\">m@x.io</a>&gt; wrote:<br>A &amp; B")
+        == "On Mon Maya <m@x.io> wrote:\nA & B"
+}

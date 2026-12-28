@@ -1,0 +1,194 @@
+/// Address book built from the recipients of sent mail, for autocomplete.
+namespace fax.contacts
+
+/// A contact is not asked for again sooner than this.
+pub const REFRESH_SECONDS: u64 = 86_400
+
+@derive(Eq, Show)
+pub struct Contact {
+    pub name: str
+    pub email: str
+}
+
+@derive(std.Json)
+struct Entry {
+    name: str
+    email: str
+    /// How often the address occurs in the headers.
+    count: u64
+}
+
+/// The book, and the content of its file.
+@derive(std.Json)
+pub struct Contacts {
+    /// Unix seconds that the book reaches. Mail sent later is not in it.
+    refreshed: Option<u64> = .None
+    /// Unix seconds when the last refresh ran. A refresh that has more to read leaves `refreshed`
+    /// behind this, but it still waits for the next day.
+    checked: Option<u64> = .None
+    entries: Vec<Entry>
+}
+
+priv fn path(a: fax.accounts.Account) -> str needs { std.sys.Env } { std.path.join(a.cache_dir(), "contacts.json") }
+
+/// Splits an address list at the commas that are outside quotes and angle brackets.
+priv fn split_list(list: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let start: u64 = 0
+    let quoted = false
+    let escaped = false
+    let angle = false
+    for i in 0..list.len() {
+        let c = list.byte(i)
+        if escaped {
+            escaped = false
+        } else if c == '\\' && quoted {
+            escaped = true
+        } else if c == '"' {
+            quoted = !quoted
+        } else if c == '<' && !quoted {
+            angle = true
+        } else if c == '>' && !quoted {
+            angle = false
+        } else if c == ',' && !quoted && !angle {
+            parts.push(list[start..i].clone())
+            start = i + 1
+        }
+    }
+    parts.push(list[start..].clone())
+    parts
+}
+
+/// Each header is the raw value of one To, Cc or Bcc header. The address `me` is dropped.
+pub fn Contacts.from_headers(headers: Vec<str>, me: str) -> Contacts {
+    let own = fax.text.lower_all(me.trim())
+    let places: Map<str, u64> = Map.new()
+    let entries: Vec<Entry> = []
+    for header in headers {
+        for part in split_list(header) {
+            let (name, email) = fax.gmail.parse_address(part)
+            let key = fax.text.lower_all(email)
+            if !email.contains("@") || key == own { continue }
+            match places.get_view(key) {
+                .Some(i) => {
+                    entries[i].count += 1
+                    if entries[i].name.is_empty() { entries[i].name = name }
+                }
+                .None => {
+                    places.put(key, entries.len())
+                    entries.push(Entry { name, email, count: 1 })
+                }
+            }
+        }
+    }
+    Contacts { entries }
+}
+
+pub fn Contacts.refreshed(c: Contacts) -> Option<u64> { c.refreshed }
+
+/// The book reaches `refreshed` now, and a refresh ran at `checked`.
+pub fn Contacts.set_refreshed(mut c: Contacts, refreshed: u64, checked: u64) {
+    c.refreshed = .Some(refreshed)
+    c.checked = .Some(checked)
+}
+
+/// The first build, or a refresh, is due once a day.
+pub fn Contacts.due(c: Contacts, now: u64) -> bool {
+    let last = if c.checked is .Some(_) { c.checked } else { c.refreshed }
+    match last {
+        .Some(at) => now.saturating_sub(at) >= REFRESH_SECONDS
+        .None => true
+    }
+}
+
+/// Adds the contacts of newer mail. Counts add up, and a name fills a gap.
+pub fn Contacts.merge(mut c: Contacts, newer: Contacts) {
+    let places: Map<str, u64> = Map.new()
+    for i in 0..c.entries.len() { places.put(fax.text.lower(c.entries[i].email), i) }
+    for new in newer.entries {
+        let key = fax.text.lower(new.email)
+        match places.get_view(key) {
+            .Some(i) => {
+                c.entries[i].count += new.count
+                if c.entries[i].name.is_empty() { c.entries[i].name = new.name.clone() }
+            }
+            .None => {
+                places.put(key, c.entries.len())
+                c.entries.push(new.clone())
+            }
+        }
+    }
+}
+
+pub fn Contacts.load(a: fax.accounts.Account) -> Option<Contacts> needs { std.sys.Fs, std.sys.Env } {
+    let text = fax.os.read(path(a))?
+    let saved: Option<Contacts> = try std.json.decode<Contacts>(text)
+    saved
+}
+
+/// A book that is not on disk is built again, so a failed write is no error.
+pub fn Contacts.save(c: Contacts, a: fax.accounts.Account) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let result = try fax.os.write_private(path(a), std.json.encode(c))
+    if result is .Err(e) { std.sys.Stdio.eprintln("fax: contacts not written: $e") }
+}
+
+pub fn Contacts.delete(a: fax.accounts.Account) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let result = try std.sys.Fs.remove(path(a))
+    if result is .Err(e) {
+        if !(e.kind is .NotFound) { std.sys.Stdio.eprintln("fax: contacts not deleted: $e") }
+    }
+}
+
+priv struct Match { best: bool, entry: Entry, email: str }
+
+/// Contacts whose email, email domain or a word of the name starts with `query`. A match on the
+/// start of the email or the name comes first, then the more frequent address, then the email.
+pub fn Contacts.search(c: Contacts, query: str, limit: u64) -> Vec<Contact> {
+    let out: Vec<Contact> = []
+    let wanted = fax.text.lower_all(query.trim())
+    if wanted.is_empty() { return out }
+    let hits: Vec<Match> = []
+    for entry in c.entries {
+        let email = fax.text.lower_all(entry.email)
+        let name = fax.text.lower_all(entry.name)
+        let best = email.starts_with(wanted) || name.starts_with(wanted)
+        if best || domain_of(email).starts_with(wanted) || word_starts_with(name, wanted) {
+            hits.push(Match { best, entry: entry.clone(), email })
+        }
+    }
+    hits.sort_by { a, b =>
+        if a.best != b.best { return if a.best { .Less } else { .Greater } }
+        if a.entry.count != b.entry.count { return b.entry.count.cmp(a.entry.count) }
+        a.email.cmp(b.email)
+    }
+    for hit in hits {
+        if out.len() == limit { break }
+        out.push(Contact { name: hit.entry.name.clone(), email: hit.entry.email.clone() })
+    }
+    out
+}
+
+priv fn domain_of(email: str) -> str {
+    let (_, domain) = fax.text.split_once(email, "@") ?? ("", "")
+    domain
+}
+
+/// A word of `name` starts with `wanted`. A word is letters and digits.
+priv fn word_starts_with(name: str, wanted: str) -> bool {
+    let inside = false
+    let at: u64 = 0
+    while at < name.len() {
+        let c = std.text.scalar_at(name, at)
+        let word = std.text.is_alphanumeric(std.text.Char(c))
+        // A query with a sign in it is in no word.
+        if word && !inside && name[at..].starts_with(wanted) && one_word(wanted) { return true }
+        inside = word
+        at += std.text.scalar_len(name.byte(at))
+    }
+    false
+}
+
+priv fn one_word(s: str) -> bool {
+    for c in s.chars() { if !std.text.is_alphanumeric(std.text.Char(c)) { return false } }
+    true
+}

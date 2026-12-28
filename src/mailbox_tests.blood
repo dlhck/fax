@@ -1,0 +1,329 @@
+namespace fax.mailbox
+
+fn mail(id: str) -> fax.gmail.Thread {
+    let labels: Vec<str> = ["INBOX"]
+    let m = fax.gmail.Message { id: "$id-1", from_name: "Ann Lee", from_email: "ann@example.com", to: "me@example.com", subject: "Subject $id", date: 1_700_000_000_000, body: "First line\nSecond line", label_ids: labels }
+    fax.gmail.Thread { id: id.clone(), messages: [m] }
+}
+fn listed(id: str, history: str) -> fax.gmail.ThreadRef { fax.gmail.ThreadRef { id: id.clone(), history_id: history.clone() } }
+fn fetched(id: str, history: str, full: bool) -> fax.gmail.Fetched {
+    let t = mail(id)
+    if !full { t.messages[0].body = "" }
+    fax.gmail.Fetched { thread: t, history_id: history.clone(), full }
+}
+fn refs(ids: Vec<str>) -> Vec<fax.gmail.ThreadRef> { ids.map { id => listed(id, "1") } }
+fn words(text: str) -> Vec<str> { let out: Vec<str> = []; for w in text.split(" ") { out.push(w.clone()) }; out }
+fn names(from: u64, to: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for n in from..to { out.push("t${n / 100}${n / 10 % 10}${n % 10}") }
+    out
+}
+fn joined(ids: Vec<str>) -> str { std.text.join(ids, " ") }
+fn listed_ids(b: Mailbox) -> Vec<str> { b.listed.map { r => r.id.clone() } }
+fn run_of(b: Mailbox) -> u64 { if b.run is .Some(r) { r.id } else { 0 } }
+fn wanted(b: Mailbox) -> str {
+    let out: Vec<str> = []
+    if b.run is .Some(r) { if r.wanted is .Some(list) { for w in list { out.push(if w.full { "${w.id}+" } else { w.id.clone() }) } } }
+    joined(out)
+}
+/// The listed threads that have no data.
+fn missing(b: Mailbox) -> u64 { b.listed.len() - b.ids().len() }
+fn label(id: str) -> fax.gmail.Source { .Label(id.clone()) }
+
+/// Give the view a list and data, as after a sync.
+fn fill(mut b: Mailbox, list: Vec<fax.gmail.ThreadRef>, data: Vec<fax.gmail.Fetched>) {
+    b.set_listed(list)
+    b.place(data)
+    b.settle()
+}
+fn give(mut b: Mailbox, ids: Vec<str>) {
+    let data: Vec<fax.gmail.Fetched> = ids.map { id => fetched(id, "1", false) }
+    b.take_piece(run_of(b), ids.len(), data, .None, 0.0)
+}
+/// Give the sync that runs the data of each thread that it wants.
+fn fetch_all(mut b: Mailbox) {
+    while !b.piece().is_empty() { let ids: Vec<str> = b.piece().map { w => w.id.clone() }; give(mut b, ids) }
+}
+fn has(b: Mailbox, from: u64, to: u64) -> bool {
+    for i in from..to { if !b.data.contains(b.listed[i].id) { return false } }
+    true
+}
+
+test "a sync keeps the threads that did not change" {
+    let b = Mailbox {}
+    fill(mut b, refs(words("a b c")), [fetched("a", "1", false), fetched("b", "1", false), fetched("c", "1", false)])
+    assert b.partial("a") && b.partial("b") && b.partial("c")
+    // The bodies of "a" load when the user opens it.
+    assert b.take_thread("a", b.epoch, .Some(fetched("a", "1", true)))
+    assert !b.partial("a")
+    fill(mut b, [listed("a", "1"), listed("b", "1"), listed("c", "2"), listed("d", "1")], [fetched("c", "2", false), fetched("d", "1", false)])
+    assert joined(b.ids()) == "a b c d"
+    assert !b.partial("a") && b.partial("b") && b.partial("c") && b.partial("d")
+    assert b.data.get_view("c") is .Some(c) && c.history_id == "2"
+    // A thread that Gmail does not list any more goes.
+    fill(mut b, refs(words("a")), [])
+    assert b.data.len() == 1
+}
+
+test "a label change loads the thread at the next sync" {
+    let b = Mailbox {}
+    fill(mut b, refs(words("a")), [fetched("a", "1", true)])
+    b.changed("a", .Labels { add: ["L1"], remove: ["INBOX"] })
+    assert b.data.get_view("a") is .Some(s) && s.thread.has_label("L1") && !s.thread.has_label("INBOX")
+    for id in ["1", "2"] {
+        b.sync()
+        b.take_list(run_of(b), [listed("a", id)], .None)
+        assert wanted(b) == "a"
+    }
+}
+
+test "a late body fetch does not replace newer data" {
+    let b = Mailbox {}
+    fill(mut b, refs(words("a")), [fetched("a", "1", false)])
+    let began = b.epoch
+    fill(mut b, [listed("a", "3")], [fetched("a", "3", false)])
+    assert !b.take_thread("a", began, .Some(fetched("a", "2", true)))
+    assert b.partial("a")
+    // An answer that is not older than the list counts.
+    assert b.take_thread("a", began, .Some(fetched("a", "3", true)))
+    assert !b.partial("a")
+}
+
+test "a listed thread without data is fetched and not dropped" {
+    let b = Mailbox {}
+    fill(mut b, refs(words("b")), [fetched("b", "1", true)])
+    b.sync()
+    b.take_list(run_of(b), refs(words("a b")), .None)
+    assert joined(b.ids()) == "b" && missing(b) == 1 && wanted(b) == "a"
+}
+
+test "a view change keeps the stored threads" {
+    let b = Mailbox {}
+    fill(mut b, refs(words("a b c")), [fetched("a", "1", true), fetched("b", "1", false), fetched("c", "1", false)])
+    b.open(label("L1"))
+    assert b.data.is_empty()
+    assert b.run is .Some(r) && r.source == label("L1")
+    // The list shows the threads that the app has at once. It fetches only the new one and the
+    // changed one.
+    b.take_list(run_of(b), [listed("b", "1"), listed("d", "1"), listed("c", "2")], .None)
+    assert joined(b.ids()) == "b c" && missing(b) == 1 && wanted(b) == "d c"
+    // The inbox, seen before, shows its last list at once.
+    b.open(label("INBOX"))
+    assert joined(b.ids()) == "a b c" && !b.partial("a")
+    b.notes.clear()
+    b.take_list(run_of(b), refs(words("a b c")), .None)
+    assert b.run is .None && b.notes == [Note.Synced { first: true }]
+    b.sign_out()
+    assert b.store.is_empty() && b.lists.is_empty() && b.listed.is_empty() && b.loaded == label("INBOX")
+}
+
+test "a view change during a sync starts the new sync at once" {
+    let b = Mailbox {}
+    fill(mut b, refs(words("a")), [fetched("a", "1", true)])
+    b.sync()
+    let old = run_of(b)
+    b.open(label("L1"))
+    let new = run_of(b)
+    assert old != new && b.status == "Syncing…"
+    // The list of the old sync arrives late. It does not change the new view.
+    b.take_list(old, refs(words("a x")), .None)
+    assert b.data.is_empty() && run_of(b) == new
+    // Its data goes into the store, but never over data that the store has.
+    b.take_piece(old, 2, [fetched("x", "1", false)], .None, 0.0)
+    b.take_piece(old, 2, [fetched("a", "0", false)], .None, 0.0)
+    assert b.data.is_empty() && b.store.contains("x")
+    assert b.store.get_view("a") is .Some(a) && a.bodies
+    b.take_list(new, refs(words("x")), .None)
+    assert joined(b.ids()) == "x" && b.run is .None
+}
+
+test "rows show in pieces in the order of Gmail" {
+    let b = Mailbox {}
+    fill(mut b, refs(words("t005")), [fetched("t005", "1", false)])
+    b.open(label("L1"))
+    b.take_list(run_of(b), refs(names(0, 15)), .None)
+    assert joined(b.ids()) == "t005" && missing(b) == 14
+    let piece: Vec<str> = b.piece().map { w => w.id.clone() }
+    let top = names(0, 13)
+    top.retain { id => id != "t005" }
+    assert piece == top && piece.len() == PIECE
+    // The threads of a piece arrive in any order.
+    piece.reverse()
+    give(mut b, piece)
+    assert b.ids() == names(0, 13) && missing(b) == 2 && b.piece().len() == 2
+    fetch_all(mut b)
+    assert b.ids() == names(0, 15) && b.run is .None
+}
+
+test "a rate limit keeps the list and says how long" {
+    let b = Mailbox {}
+    b.open(label("L1"))
+    b.take_list(run_of(b), refs(words("a b")), .None)
+    b.take_piece(run_of(b), 2, [fetched("a", "1", false)], .Some(.Limited(.Some(std.time.seconds(5)))), 0.0)
+    assert joined(b.ids()) == "a" && wanted(b) == "b"
+    assert b.status == "Gmail limits the requests. Next try in 5 s"
+    assert b.jobs.contains(.Resume { run: run_of(b), wait: std.time.seconds(5) })
+    b.jobs.clear()
+    b.resume(run_of(b))
+    assert b.jobs == [Job.Threads { run: run_of(b), wanted: [Wanted { id: "b" }] }]
+}
+
+test "a piece waits for the quota, and an error ends the sync" {
+    let b = Mailbox {}
+    b.sync()
+    b.jobs.clear()
+    // A rate limit of the list asks for the list again.
+    b.failed(run_of(b), .Limited(.None), 0.0)
+    assert b.status == "Gmail limits the requests. Next try in 1 s"
+    b.jobs.clear()
+    b.resume(run_of(b))
+    assert b.jobs == [Job.List { run: run_of(b), source: label("INBOX"), size: 50, page: .None }]
+    b.take_list(run_of(b), refs(words("a")), .None)
+    b.take_wait(run_of(b), std.time.millis(1500))
+    assert b.status == "Waiting for the Gmail quota. Next try in 2 s"
+    b.take_piece(run_of(b), 1, [], .Some(.NotReached("No network")), 0.0)
+    assert b.run is .None && b.status == "No network" && missing(b) == 1
+    assert b.notes == [Note.Failed(.NotReached("No network"))]
+}
+
+test "a thread has one body fetch at a time" {
+    let b = Mailbox {}
+    fill(mut b, refs(words("a b")), [fetched("a", "1", false), fetched("b", "1", false)])
+    assert b.load_thread("a") && b.load_thread("b") && !b.load_thread("a")
+    assert b.take_thread("a", b.epoch, .Some(fetched("a", "1", true)))
+    assert !b.partial("a") && b.load_thread("a")
+}
+
+test "a dropped answer starts a new fetch for the open thread" {
+    let b = Mailbox {}
+    fill(mut b, refs(words("a")), [fetched("a", "1", false)])
+    b.selected = .Some("a")
+    assert b.load_thread("a")
+    let began = b.epoch
+    fill(mut b, [listed("a", "2")], [fetched("a", "2", false)])
+    assert b.loading.contains("a")
+    assert !b.take_thread("a", began, .Some(fetched("a", "1", true)))
+    assert b.partial("a") && b.loading.contains("a")
+}
+
+test "older threads load page by page and a sync keeps them" {
+    let b = Mailbox {}
+    b.open(.All)
+    assert b.run is .Some(r) && r.size == 50
+    b.take_list(run_of(b), refs(names(0, 50)), .Some("p2"))
+    assert b.next_page == .Some("p2")
+    // No next page while the sync runs.
+    let syncing = run_of(b)
+    b.load_more()
+    assert run_of(b) == syncing
+    fetch_all(mut b)
+    assert b.run is .None
+    // At the top, no page loads. Near the end, the next page loads after the list.
+    b.load_more()
+    assert b.run is .None
+    b.scrolled(49)
+    assert b.run is .Some(paging) && paging.page == .Some("p2") && paging.size == 50
+    assert b.status == "Loading older threads…"
+    // The page has a thread that moved from the first page. It keeps its place.
+    let second = names(49, 60)
+    b.take_list(run_of(b), refs(second), .None)
+    assert b.listed.len() == 60 && b.listed[49].id == "t049"
+    assert wanted(b) == joined(names(50, 60))
+    fetch_all(mut b)
+    assert b.ids() == names(0, 60) && b.next_page == .None
+    b.load_more()
+    assert b.run is .None
+    // A sync lists as many threads as the view has, and fetches only what changed.
+    b.scrolled(0)
+    b.sync()
+    assert b.run is .Some(again) && again.size == 60
+    b.take_list(run_of(b), refs(names(0, 60)), .Some("p3"))
+    assert b.run is .None && b.ids() == names(0, 60) && b.next_page == .Some("p3")
+    // A view change drops the token.
+    b.open(label("INBOX"))
+    assert b.next_page == .None
+    b.open(.All)
+    assert b.ids() == names(0, 60) && b.next_page == .None
+    assert b.run is .Some(back) && back.size == 60
+}
+
+test "the inbox pages to its end and keeps its data bounded" {
+    let b = Mailbox {}
+    b.sync()
+    b.take_list(run_of(b), refs(names(0, 50)), .Some("p1"))
+    fetch_all(mut b)
+    // Each page has the last thread of the page before it too, as when a thread moves down.
+    for page in 1..13u64 {
+        b.scrolled(b.listed.len() - 1)
+        assert b.run is .Some(paging) && paging.page == .Some("p$page")
+        let next: Option<str> = if page + 1 < 13 { .Some("p${page + 1}") } else { .None }
+        b.take_list(run_of(b), refs(names(page * 50 - 1, page * 50 + 50)), next)
+        fetch_all(mut b)
+        assert b.data.len() <= LOADED_THREADS
+    }
+    assert b.next_page == .None && b.run is .None
+    assert listed_ids(b) == names(0, 650)
+    assert b.data.len() == LOADED_THREADS && b.store.len() <= STORED_THREADS
+    assert has(b, 0, 50) && has(b, 600, 650) && !has(b, 270, 330)
+    // Back up the list, the rows near the place load again, and only those.
+    b.scrolled(300)
+    assert b.run is .Some(filling) && filling.fill
+    assert b.near_missing().len() == 2 * NEAR
+    fetch_all(mut b)
+    assert has(b, 270, 330) && b.data.len() <= LOADED_THREADS
+    b.scrolled(0)
+    assert b.run is .None && has(b, 0, NEAR)
+    // A sync of the long list lists the most that one call gives. Two threads are new and one
+    // went. The threads after the 500 keep their places.
+    b.scrolled(380)
+    fetch_all(mut b)
+    b.selected = .Some("t400")
+    b.sync()
+    assert b.run is .Some(long) && long.size == fax.gmail.MAX_RESULTS
+    let top = words("n1 n2")
+    for id in names(0, 499) { if id != "t010" { top.push(id.clone()) } }
+    b.take_list(run_of(b), refs(top), .Some("s1"))
+    for id in names(499, 650) { top.push(id.clone()) }
+    assert listed_ids(b) == top && b.next_page == .None
+    // It fetches the new threads, the open thread with its bodies, and a row near the place that
+    // moved into it without data.
+    assert wanted(b) == "n1 n2 t349 t400+"
+    fetch_all(mut b)
+    assert b.selected == .Some("t400")
+    assert b.data.len() <= LOADED_THREADS && b.store.len() <= STORED_THREADS
+}
+
+test "a thread that Gmail deleted leaves the list and closes" {
+    let b = Mailbox {}
+    fill(mut b, refs(words("a b c")), [fetched("a", "1", true), fetched("b", "1", true), fetched("c", "1", true)])
+    b.selected = .Some("a")
+    assert !b.take_thread("a", b.epoch, .None)
+    assert b.selected == .None && joined(b.ids()) == "b c" && joined(listed_ids(b)) == "b c"
+    // A sync piece without data for the open thread.
+    b.selected = .Some("b")
+    b.sync()
+    b.take_list(run_of(b), [listed("b", "2"), listed("c", "2")], .None)
+    assert b.piece().len() == 2
+    b.take_piece(run_of(b), 2, [fetched("c", "2", false)], .None, 0.0)
+    assert joined(b.ids()) == "c" && b.selected == .None
+}
+
+test "a new top without a thread of the old list replaces it" {
+    let b = Mailbox { listed: refs(words("o1 o2 o3 o4 o5")), next_page: .Some("old") }
+    let merged = b.merge_top(refs(words("n1 n2 n3")), 3, .Some("new"))
+    assert joined(merged.map { r => r.id.clone() }) == "n1 n2 n3" && b.next_page == .Some("new")
+    b.next_page = .Some("old")
+    let kept = b.merge_top(refs(words("n1 o1 o2")), 3, .Some("new"))
+    assert joined(kept.map { r => r.id.clone() }) == "n1 o1 o2 o3 o4 o5" && b.next_page == .Some("old")
+}
+
+test "a view shows a thread by its labels" {
+    let t = mail("a")
+    assert in_view(t, label("INBOX")) && in_view(t, .All) && !in_view(t, label("L1"))
+    assert in_view(t, .Search("from:ann in:inbox")) && !in_view(t, .Search("in:spam"))
+    t.apply(.Labels { add: ["SPAM"], remove: ["INBOX"] })
+    assert in_view(t, label("SPAM")) && !in_view(t, .All)
+    assert in_view(t, .Search("in:spam")) && in_view(t, .Search("in:anywhere x")) && !in_view(t, .Search("x"))
+    t.apply(.Labels { add: [], remove: ["SPAM"] })
+    assert !in_view(t, .Search("in:inbox")) && in_view(t, .Search("in:inbox OR from:ann"))
+}

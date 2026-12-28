@@ -1,0 +1,157 @@
+namespace fax.invite_ui
+
+/// The threads "a" and "b" of a session, or of demo mode, with the invite in "b".
+fn with_invite(demo: bool) -> fax.app.State needs { fax.app.World, std.sys.Env.TestControl } {
+    let s = if demo { fax.app.State.demo() } else { fax.session.signed_in(["a", "b"]) }
+    let part = fax.gmail.Attachment { part_id: "9", name: "invite.ics", mime_type: "text/calendar", size: fax.ui_invite.TEXT.len(), body: .Data(std.bytes.of_str(fax.ui_invite.TEXT)) }
+    let id: str = if demo { "contract" } else { "b" }
+    let .Some(x) = s.mail.data.get_cloned(id) else { return s }
+    let last = x.thread.messages.len() - 1
+    x.thread.messages[last].attachments.push(part)
+    s.mail.data.insert(id.clone(), x)
+    s.invite.scope_on = .Some(true)
+    s.invite.events.insert("u1@example.com", fax.ui_invite.event(.NeedsAction) ?? .Looking)
+    fax.app.play(mut s, [.Open(id)])
+    s
+}
+
+fn found(s: fax.app.State) -> fax.calendar.Event {
+    match s.invite.events.get_cloned("u1@example.com") { .Some(.Found(.Event(e))) => e.clone(), _ => fax.calendar.Event { id: "", email: "", answer: .Declined } }
+}
+fn day_of(s: fax.app.State) -> Option<Agenda> { s.invite.agendas.get_cloned("b-1") }
+fn back(mut s: fax.app.State, e: Event) needs { fax.app.World } { fax.app.play(mut s, [.Answer(.Invite(e.clone()))]) }
+fn sent(mut s: fax.app.State) -> Vec<Work> {
+    let out: Vec<Work> = []
+    for w in std.mem.take(mut s.work) { if w is .Invite(x) { out.push(x.clone()) } }
+    out
+}
+fn offline() -> Event { .Answered { answer: .Accepted, error: .Some(.Other("No network")) } }
+
+test "a failed answer shows the answer from before again" {
+    provide { fax.app.Fake } {
+        let s = with_invite(false)
+        let _ = sent(mut s)
+        fax.app.play(mut s, [.Invite(.Answer(.Accepted))])
+        // The card shows the answer at once. An answer while it is on its way sends nothing more.
+        assert found(s).answer == .Accepted && s.invite.busy is .Some(_)
+        fax.app.play(mut s, [.Invite(.Answer(.Declined))])
+        let work = sent(mut s)
+        assert found(s).answer == .Accepted && work.len() == 1 && work[0] is .Answer { answer: .Accepted, .. }
+        back(mut s, offline())
+        assert found(s).answer == .NeedsAction && s.invite.busy is .None && s.mail.status == "Answer not sent: No network"
+        fax.app.play(mut s, [.Invite(.Answer(.Accepted))])
+        back(mut s, .Answered { answer: .Accepted, error: .Some(.Unsure { text: "timeout", network: true }) })
+        assert s.mail.status == "The answer may not have reached Google Calendar: timeout. Check it there."
+        fax.app.play(mut s, [.Invite(.Answer(.Tentative))])
+        back(mut s, .Answered { answer: .Tentative, error: .None })
+        assert found(s).answer == .Tentative && s.mail.status == "Maybe"
+    }
+}
+
+test "a failed search and a failed day run again when the thread opens again" {
+    provide { fax.app.Fake } {
+        let s = with_invite(false)
+        assert day_of(s) is .Some(.Loading) && sent(mut s).any({ w => w is .Day { .. } })
+        back(mut s, .Found { uid: "u1@example.com", lookup: .Failed(.Network) })
+        back(mut s, .Day { message: "b-1", agenda: .Failed })
+        assert sent(mut s).is_empty() && day_of(s) is .Some(.Failed)
+        fax.app.play(mut s, [.Open("a"), .Open("b")])
+        assert sent(mut s).len() == 2 && s.invite.events.get_cloned("u1@example.com") == .Some(.Looking) && day_of(s) is .Some(.Loading)
+        // Without the scope, Fax asks for nothing.
+        s.invite.agendas = []
+        s.invite.events = []
+        s.invite.scope_on = .Some(false)
+        fax.app.play(mut s, [.Open("a"), .Open("b"), .Invite(.Answer(.Accepted))])
+        assert sent(mut s).is_empty() && day_of(s) is .None && s.invite.busy is .None
+        assert s.invite.card is .Some(c) && c.chosen is .None && c.lines.len() > 0
+    }
+}
+
+test "a part without its bytes loads once and again on the next open" {
+    provide { fax.app.Fake } {
+        let s = with_invite(false)
+        let .Some(x) = s.mail.data.get_cloned("a") else { assert false; return }
+        x.thread.messages[0].attachments.push(fax.gmail.Attachment { part_id: "2", name: "invite.ics", mime_type: "text/calendar", size: 900, body: .Id("x") })
+        s.mail.data.insert("a", x)
+        let _ = sent(mut s)
+        fax.app.play(mut s, [.Open("a"), .Nothing])
+        assert sent(mut s).len() == 1 && s.invite.card is .None
+        back(mut s, .Loaded { message: "a-1", read: .Failed })
+        assert sent(mut s).is_empty()
+        fax.app.play(mut s, [.Open("b"), .Open("a")])
+        assert sent(mut s).any({ w => w is .Load { .. } })
+        back(mut s, .Loaded { message: "a-1", read: read(std.bytes.of_str(fax.ui_invite.TEXT)) })
+        assert s.invite.card is .Some(_)
+        // The session ends with all that Fax knows of the invites.
+        fax.session.end(mut s, .SignInAgain)
+        assert s.invite.parts.is_empty() && s.invite.events.is_empty() && s.invite.scope_on is .None
+    }
+}
+
+test "demo mode answers at once and shows the agenda of the fixture" {
+    provide { fax.app.Fake } {
+        let s = with_invite(true)
+        fax.app.play(mut s, [.Invite(.Answer(.Tentative))])
+        assert found(s).answer == .Tentative && s.mail.status == "Maybe (demo)" && s.work.is_empty()
+        assert s.invite.agendas.len() == 1 && s.invite.card is .Some(c) && c.day is .Some(d) && d.rows.len() == 5
+    }
+}
+
+test "the note goes with the answer and the card keeps it" {
+    provide { fax.app.Fake } {
+        let s = with_invite(true)
+        fax.app.play(mut s, [.Invite(.OpenNote), .Invite(.Note("Late by 5 minutes ")), .Invite(.SendNote)])
+        // Without an answer, Enter asks for one and keeps the field.
+        assert s.invite.note is .Some(_) && s.mail.status == "Choose Yes, Maybe or No to send the note." && found(s).answer == .NeedsAction
+        fax.app.play(mut s, [.Invite(.Answer(.Tentative))])
+        assert found(s).answer == .Tentative && found(s).comment == "Late by 5 minutes" && s.invite.note is .None
+        // Enter in the field sends a changed note with the answer from before.
+        fax.app.play(mut s, [.Invite(.OpenNote)])
+        assert s.invite.note is .Some(n) && n.text == "Late by 5 minutes"
+        fax.app.play(mut s, [.Invite(.Note("Late, sorry")), .Invite(.SendNote)])
+        assert found(s).answer == .Tentative && found(s).comment == "Late, sorry"
+        // Escape closes the field and keeps the note. The thread stays open.
+        fax.app.play(mut s, [.Invite(.OpenNote), .Invite(.Note("x")), .Escape])
+        assert s.invite.note is .None && found(s).comment == "Late, sorry" && s.mail.selected is .Some(_)
+    }
+}
+
+test "a failed answer also takes the note back" {
+    provide { fax.app.Fake } {
+        let s = with_invite(false)
+        fax.app.play(mut s, [.Invite(.OpenNote), .Invite(.Note("See you there")), .Invite(.Answer(.Accepted))])
+        assert found(s).comment == "See you there"
+        back(mut s, offline())
+        assert found(s).answer == .NeedsAction && found(s).comment.is_empty()
+    }
+}
+
+test "the height of the card has room for what it shows" {
+    provide { fax.app.Fake } {
+        let s = with_invite(true)
+        let before = height(s)
+        fax.app.play(mut s, [.Invite(.OpenNote)])
+        assert height(s) > before - 40.0
+        fax.app.play(mut s, [.Size { w: 1060.0, h: 800.0 }])
+        // The agenda is below the event.
+        assert height(s) > before + 100.0 && s.invite.card is .Some(c) && !c.beside
+        fax.app.play(mut s, [.Open("roadmap")])
+        assert height(s) == 0.0
+    }
+}
+
+fn file_names(s: fax.app.State) -> str {
+    let .Some(t) = s.thread() else { return "" }
+    std.text.join(fax.attachments.listed(t.last()).map({ a => a.name.clone() }), " ")
+}
+
+/// Two calendar parts do not tell which one is the invite, so there is no card.
+test "an invite with another calendar file lists two files" {
+    provide { fax.app.Fake } {
+        let s = fax.app.State.demo()
+        fax.app.play(mut s, [.Invite(.Demo(.Add)), .Invite(.Demo(.AddWithAgenda)), .Open("invite")])
+        assert file_names(s) == "invite.ics"
+        fax.app.play(mut s, [.Open("invite-agenda")])
+        assert file_names(s) == "invite.ics agenda.ics" && s.invite.card is .None
+    }
+}

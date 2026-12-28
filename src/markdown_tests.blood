@@ -1,0 +1,53 @@
+namespace fax.markdown
+
+const P: str = "<p style=\"margin:0 0 12px\">"
+const LIST: str = " style=\"margin:0 0 12px;padding-left:24px\">"
+
+test "inline formats" {
+    let markdown = "Hi **bold**, *italic*, `a < b` and [docs](https://example.com/?a=1&b=\"2\")."
+    assert to_html(markdown) == "${P}Hi <strong>bold</strong>, <em>italic</em>, <code style=\"font-family:Menlo,Consolas,monospace;font-size:90%;background:#f4f4f5;padding:1px 4px;border-radius:3px\">a &lt; b</code> and <a href=\"https://example.com/?a=1&amp;b=&quot;2&quot;\">docs</a>.</p>"
+    assert to_text(markdown) == "Hi bold, italic, a < b and docs (https://example.com/?a=1&b=\"2\")."
+}
+
+test "a link without a scheme gets one" {
+    assert to_html("[docs](example.com/a) and [Ann](ann@example.com)")
+        == "$P<a href=\"https://example.com/a\">docs</a> and <a href=\"mailto:ann@example.com\">Ann</a></p>"
+    assert to_text("[docs](example.com/a)") == "docs (https://example.com/a)"
+}
+
+test "a link with its URL as text shows once" {
+    assert to_text("<https://example.com>") == "https://example.com"
+    assert to_text("<ann@example.com>") == "ann@example.com"
+}
+
+test "headings" {
+    assert to_html("# One\n\n## Two\n\n### Three")
+        == "<h1 style=\"margin:16px 0 8px;font-size:22px\">One</h1><h2 style=\"margin:16px 0 8px;font-size:18px\">Two</h2><h3 style=\"margin:16px 0 8px;font-size:16px\">Three</h3>"
+    assert to_text("# One\n\n## Two") == "One\n\nTwo"
+}
+
+test "lists" {
+    let markdown = "- one\n- two\n  - nested\n\n3. three\n4. four"
+    assert to_html(markdown)
+        == "<ul$LIST<li>one</li><li>two<ul$LIST<li>nested</li></ul></li></ul><ol start=\"3\"$LIST<li>three</li><li>four</li></ol>"
+    assert to_text(markdown) == "- one\n- two\n  - nested\n\n3. three\n4. four"
+}
+
+test "block quotes" {
+    assert to_html("> quoted\n>\n> more")
+        == "<blockquote style=\"margin:0 0 12px;padding-left:12px;border-left:3px solid #d0d0d0;color:#555555\">${P}quoted</p>${P}more</p></blockquote>"
+    assert to_text("> quoted\n>\n> more") == "> quoted\n>\n> more"
+}
+
+test "code blocks" {
+    let markdown = "```rust\nif a < b {}\n```"
+    assert to_html(markdown)
+        == "<pre style=\"margin:0 0 12px;padding:8px 12px;background:#f4f4f5;border-radius:4px;white-space:pre-wrap\"><code style=\"font-family:Menlo,Consolas,monospace;font-size:90%\">if a &lt; b {}</code></pre>"
+    assert to_text(markdown) == "if a < b {}"
+}
+
+test "raw HTML is escaped" {
+    let markdown = "<script>alert(1)</script>\n\nHi <b onclick=\"x\">there</b>"
+    assert to_html(markdown) == "&lt;script&gt;alert(1)&lt;/script&gt;${P}Hi &lt;b onclick=&quot;x&quot;&gt;there&lt;/b&gt;</p>"
+    assert to_text(markdown) == "<script>alert(1)</script>\n\nHi <b onclick=\"x\">there</b>"
+}

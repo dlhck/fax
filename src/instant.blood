@@ -1,0 +1,82 @@
+/// The IMAP connection of a session on a thread of its own. See `fax.imap_idle` and `fax.poll`.
+namespace fax.jobs
+
+/// The C functions of `tls_mac.m`.
+pub shareable extern service Tls {
+    fn connect(host: [u8], port: u32, seconds: u32) -> u64 = "fax_tls_connect"
+    fn read(h: u64, mut out: [u8], seconds: u32) -> i64 = "fax_tls_read"
+    fn write(h: u64, bytes: [u8], seconds: u32) -> u32 = "fax_tls_write"
+    fn close(h: u64) = "fax_tls_close"
+    /// Each call returns at once from now on.
+    fn end() = "fax_tls_end"
+}
+
+const SECOND: i64 = 1_000_000_000
+
+fn seconds(ns: i64) -> u32 { (ns / SECOND).to_u32() }
+
+/// The connection, the account and the app for `fax.imap_idle`.
+priv layer Listen(session: u64, address: str, auth: std.sync.Shared<std.sync.Mutex<fax.oauth.Auth>>, now: std.sync.Shared<std.sync.Mutex<Now>>, answers: std.sync.Sink<Answer>): fax.imap_idle.Stream, fax.imap_idle.Account, fax.imap_idle.App needs { Tls, Wake, fax.os.Http, std.sys.Clock } {
+    let handle: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+    fn connect() fails { fax.imap_idle.Broken } {
+        let h = Tls.connect(fax.imap_idle.HOST, fax.imap_idle.PORT.to_u32(), seconds(fax.imap_idle.CONNECT_TIMEOUT))
+        if h == 0 { fail fax.imap_idle.Broken {} }
+        std.sync.Shared.with_mutex(handle) { mut x => x = h }
+    }
+    fn read() -> fax.imap_idle.Read fails { fax.imap_idle.Broken } {
+        let h = std.sync.Shared.with_mutex(handle) { mut x => x }
+        let bytes: Vec<u8> = Vec.filled(4096, 0)
+        let n = Tls.read(h, mut bytes.items.slice_mut(0, bytes.len()), seconds(fax.imap_idle.STEP))
+        if n < -1 { fail fax.imap_idle.Broken {} }
+        if n < 0 { return .Timeout }
+        if n == 0 { return .Closed }
+        bytes.truncate(n.to_u64())
+        .Data(bytes)
+    }
+    fn write(bytes: [u8]) fails { fax.imap_idle.Broken } {
+        let h = std.sync.Shared.with_mutex(handle) { mut x => x }
+        if Tls.write(h, bytes, seconds(fax.imap_idle.ANSWER)) == 0 { fail fax.imap_idle.Broken {} }
+    }
+    fn close() { Tls.close(std.sync.Shared.with_mutex(handle) { mut x => std.mem.replace(mut x, 0) }) }
+
+    fn user() -> str { address.clone() }
+    fn permitted() -> bool fails { fax.net.Error } { std.sync.Shared.with_mutex(auth) { mut a => a.permits(fax.oauth.MAIL_SCOPE)? } }
+    fn token() -> str fails { fax.net.Error } { std.sync.Shared.with_mutex(auth) { mut a => a.access_token()? } }
+    fn renew(refused: str) -> str fails { fax.net.Error } { std.sync.Shared.with_mutex(auth) { mut a => a.renew(refused)? } }
+
+    fn stopped() -> bool { std.sync.Shared.with_mutex(now) { mut n => n.ended } }
+    fn event(e: fax.imap_idle.Event) {
+        let _ = answers.send(Answer { session, event: .Instant(e) })
+        Wake.wake()
+    }
+}
+
+linear struct Listener {
+    session: u64
+    user: str
+    auth: std.sync.Shared<std.sync.Mutex<fax.oauth.Auth>>
+    now: std.sync.Shared<std.sync.Mutex<Now>>
+    answers: std.sync.Sink<Answer>
+}
+
+fn stop_listener(move l: Listener) {
+    let Listener { auth, now, answers, .. } = move l
+    std.sync.Shared.release_mutex(move auth)
+    std.sync.Shared.release_mutex(move now)
+    std.sync.Sink.release(move answers)
+}
+
+fn keep(move l: Listener) needs { Tls, Wake, fax.os.Http, std.sys.Clock, std.sys.Stdio } {
+    provide { Listen(l.session, l.user, l.auth, l.now, l.answers) } { fax.imap_idle.run() }
+    stop_listener(move l)
+}
+
+/// Keeps the connection of the session of `l` for the address `user`. It ends after `Line.close`.
+pub fn Pool.listen(mut p: Pool, l: Line, user: str) needs { std.sys.Threads, Tls, Wake, fax.os.Http, std.sys.Clock, std.sys.Stdio } {
+    let one = Listener { session: l.session, user: user.clone(), auth: l.g.access(), now: std.sync.Shared.share(l.now), answers: p.answers.sink() }
+    match move std.sys.Thread.spawn(move one, std.sys.Thread.Options {}, { move l => keep(move l) }) {
+        .Ok(t) => p.listeners.push_linear(move t)
+        // Then the check each minute goes on alone.
+        .Err(e) => { let std.sys.Thread.SpawnError { arg, .. } = move e; stop_listener(move arg) }
+    }
+}

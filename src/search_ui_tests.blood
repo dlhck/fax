@@ -1,0 +1,50 @@
+namespace fax.search_ui
+
+fn field_text(s: fax.app.State) -> str { if s.search.open { s.search.text.clone() } else { "closed" } }
+
+test "a search runs from its field and goes back" {
+    provide { fax.app.Fake } {
+        let s = fax.session.signed_in(["a"])
+        fax.app.play(mut s, [.Show(.Label("1"))])
+        let x = fax.app.Screen.open(s)
+        x.press(mut s, "/")
+        assert field_text(s) == ""
+        assert x.w.focused() == field()
+        x.input(mut s, "from:ann \"open point\"")
+        x.press(mut s, "enter")
+        let query = "from:ann \"open point\""
+        assert s.view == .Search(query.clone()) && s.view.title(s.labels) == "Search: from:ann \"open point\""
+        assert s.mail.run is .Some(run) && run.source == .Search(query.clone())
+        // Gmail refuses the query. The field stays open and says why.
+        let run = if s.mail.run is .Some(r) { r.id } else { 0 }
+        fax.session.take(mut s, .ListFailed { run, error: .Other("HTTP 400: Invalid query") })
+        assert s.mail.status == "HTTP 400: Invalid query" && s.search.open
+        assert empty(s) == ("search-x", "Gmail did not accept this search")
+        // The query is changed and runs again. An empty result is calm.
+        x.input(mut s, " x")
+        x.press(mut s, "enter")
+        assert s.view == .Search("$query x")
+        fax.session.list(mut s, [])
+        assert s.mail.run is .None && empty(s) == ("search", "No conversations match this search")
+        // Escape leaves the field and keeps the results. The next one goes back.
+        x.press(mut s, "escape")
+        assert !s.search.open && s.view is .Search(_)
+        x.press(mut s, "escape")
+        assert s.view == .Label("1")
+    }
+}
+
+test "an open field takes the text of the results, and an empty query does not run" {
+    provide { fax.app.Fake } {
+        let s = fax.app.State.demo()
+        fax.app.play(mut s, [.Search(.Open), .Search(.Run)])
+        assert s.view == .Inbox
+        fax.app.play(mut s, [.Search(.Text(" halden in:inbox ")), .Search(.Run), .Escape, .Open("contract"), .Search(.Open)])
+        assert field_text(s) == "halden in:inbox" && s.view == .Search("halden in:inbox")
+        // Escape closes the field, then the thread, then the results.
+        fax.app.play(mut s, [.Escape, .Escape])
+        assert s.mail.selected is .None && s.view is .Search(_)
+        fax.app.play(mut s, [.Search(.Leave)])
+        assert s.view == .Inbox
+    }
+}

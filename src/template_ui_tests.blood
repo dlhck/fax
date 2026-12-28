@@ -1,0 +1,72 @@
+namespace fax.template_ui
+
+/// Demo mode with a reply and the templates "Away" and "Thanks".
+fn reply() -> fax.app.State needs { fax.app.World } {
+    let s = fax.app.State.demo()
+    s.templates.store = fax.templates.with([
+        fax.templates.Template { name: "Away", body: "I am away until Monday." }
+        fax.templates.Template { name: "Thanks", body: "Thanks, **Ann**." }
+    ])
+    fax.app.play(mut s, [.Open("contract"), .Reply(.Open)])
+    s
+}
+
+fn names(s: fax.app.State) -> str { std.text.join(s.templates.store.items.map({ t => t.name.clone() }), " ") }
+
+/// The last script that the page of the reply got.
+fn last(s: fax.app.State) -> str { let all = s.reply.editor.scripts; if all.is_empty() { "" } else { all[all.len() - 1].clone() } }
+
+fn inserts(s: fax.app.State) -> u64 { s.reply.editor.scripts.count({ x => x.contains("fax.insert(") }) }
+
+test "the picker inserts the highlighted template at the caret" {
+    provide { fax.app.Fake } {
+        let s = reply()
+        let x = fax.app.Screen.open(s)
+        x.play(mut s, [.Templates(.Open)])
+        assert s.templates.open && s.dialog_over()
+        x.input(mut s, "tha")
+        x.press(mut s, "enter")
+        assert !s.templates.open && s.editors.keys == .Some(.Reply) && last(s).contains("Thanks, \\u003cstrong>Ann")
+        // Escape closes and gives the focus back.
+        let count = inserts(s)
+        x.play(mut s, [.Templates(.Open)])
+        x.press(mut s, "down escape")
+        assert !s.templates.open && s.editors.keys == .Some(.Reply) && inserts(s) == count
+        // The first row is "Away", in the order of the names.
+        x.play(mut s, [.Templates(.Open)])
+        x.press(mut s, "enter")
+        assert last(s).contains("I am away until Monday.")
+    }
+}
+
+test "saves, renames and deletes a template" {
+    provide { fax.app.Fake } {
+        let s = reply()
+        let x = fax.app.Screen.open(s)
+        x.play(mut s, [.Templates(.Open)])
+        // Up from the first row goes to the last row, which saves.
+        x.press(mut s, "up enter")
+        assert s.templates.picker.mode == .Save
+        let cmds = ui.Cmds.new<fax.app.Msg>()
+        fax.composer_ui.answer(mut s, .Reply, "See you **soon**", mut cmds)
+        // A taken name stays in the prompt with its reason.
+        x.play(mut s, [.Templates(.Text("thanks")), .Templates(.Enter)])
+        assert s.templates.picker.mode == .Save && s.templates.picker.note is .Some(_)
+        x.play(mut s, [.Templates(.Text("Bye")), .Templates(.Enter)])
+        assert s.templates.picker.mode == .Pick && names(s) == "Away Bye Thanks"
+        // The subject of the thread is not a subject of the user.
+        assert s.templates.store.items[1].body == "See you **soon**" && s.templates.store.items[1].subject == ""
+        // The saved template is highlighted.
+        x.press(mut s, "⌘r")
+        assert s.templates.picker.mode == .Rename(1)
+        x.play(mut s, [.Templates(.Text("Later")), .Templates(.Enter)])
+        assert names(s) == "Away Later Thanks"
+        // `⌘D` asks first. Escape keeps the template and the picker.
+        x.press(mut s, "⌘d")
+        assert s.templates.picker.mode == .Delete(1)
+        x.press(mut s, "escape")
+        assert s.templates.picker.mode == .Pick && s.templates.open && s.templates.store.items.len() == 3
+        x.press(mut s, "down ⌘d enter")
+        assert names(s) == "Away Thanks" && s.templates.picker.mode == .Pick
+    }
+}

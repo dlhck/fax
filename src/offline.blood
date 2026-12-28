@@ -1,0 +1,427 @@
+namespace fax.offline
+
+/// How long the second click of a click that drops the queue can come.
+pub const WARNING_SECONDS: u64 = 10
+
+/// The action whose requests go now.
+@derive(Copy)
+priv struct Flight {
+    action: i64
+    /// The user undid the action meanwhile.
+    undone: bool = false
+}
+
+/// The counts of one replay, for the status line and the log.
+priv struct Report { sent: u64 = 0, gone: u64 = 0, failed: u64 = 0, error: Option<str> = .None }
+
+/// The offline queue. When the request of an action fails without an answer of Gmail, the change
+/// stays in the app and its requests wait here and in the local mail store. A later action on a
+/// thread that waits goes into the queue too, so that Gmail gets the changes in their order.
+/// Until Gmail has them, `overlay` gives the changes to each list and each thread that loads.
+pub struct Offline {
+    /// The account of `queue`. Empty while no queue is loaded.
+    pub account: str = ""
+    /// The actions that wait for Gmail, in their order. The store has the same rows.
+    pub queue: Vec<fax.mail_store.Queued> = []
+    /// The id of the next action.
+    next: i64 = 0
+    /// The queue goes to Gmail now.
+    pub sending: bool = false
+    flight: Option<Flight> = .None
+    /// The size of the queue and the outbox when the last click that drops them warned about them.
+    warned: Option<u64> = .None
+    report: Report = Report {}
+    /// The queue must go to Gmail after the message. See `fax.storage`.
+    pub wake: bool = false
+    /// The changes of the queue that the store does not have yet. See `flush`.
+    writes: Vec<Write> = []
+}
+
+priv enum Write { Put(fax.mail_store.Queued), Drop(i64) }
+
+/// The thread has actions in the queue.
+pub fn Offline.waits(o: Offline, thread: str) -> bool {
+    for q in o.queue { if q.thread == thread { return true } }
+    false
+}
+
+/// Gives the thread the changes of its queued actions.
+pub fn Offline.overlay_one(o: Offline, mut t: fax.gmail.Thread) {
+    for q in o.queue {
+        if q.thread != t.id { continue }
+        for op in q.ops { t.apply(op) }
+    }
+}
+
+/// The label ids of each message of the thread, sorted. Gmail gives the labels in any order, so
+/// two actions that cancel each other compare these sets.
+fn labels_of(t: fax.gmail.Thread) -> Vec<fax.mail_store.MessageLabels> {
+    let out: Vec<fax.mail_store.MessageLabels> = []
+    for m in t.messages {
+        let labels = m.label_ids.clone()
+        labels.sort_unstable()
+        out.push(fax.mail_store.MessageLabels { id: m.id.clone(), labels })
+    }
+    out
+}
+
+/// Does `op` on the label sets of `labels_of`, as `Thread.apply` does on a thread.
+fn apply_labels(mut sets: Vec<fax.mail_store.MessageLabels>, op: fax.gmail.Op) {
+    for i in 0..sets.len() {
+        let add: Vec<str> = []
+        let remove: Vec<str> = []
+        match op {
+            .Labels { add: a, remove: r } => { add = a.clone(); remove = r.clone() }
+            .Message { id, add: a, remove: r } => {
+                if id != sets[i].id { continue }
+                add = a.clone()
+                remove = r.clone()
+            }
+            .Trash => { add = [fax.gmail.TRASH] }
+            .Untrash => { remove = [fax.gmail.TRASH] }
+        }
+        sets[i].labels.retain { l => !fax.gmail.contains(remove, l) }
+        for l in add { if !fax.gmail.contains(sets[i].labels, l) { sets[i].labels.push(l.clone()) } }
+        sets[i].labels.sort_unstable()
+    }
+}
+
+/// The request puts the label INBOX on a thread or a message.
+priv fn adds_inbox(op: fax.gmail.Op) -> bool {
+    match op {
+        .Labels { add, .. } | .Message { add, .. } => fax.gmail.contains(add, fax.gmail.INBOX),
+        .Trash | .Untrash => false,
+    }
+}
+
+/// "1 change" or "3 changes".
+priv fn changes(count: u64) -> str { if count == 1 { "1 change" } else { "$count changes" } }
+
+/// The changes in the queue and the messages in the outbox that a sign-out would drop.
+@derive(Copy, Eq, Show)
+pub struct Waiting { pub changes: u64, pub messages: u64 }
+
+/// The changes and the messages that wait in the file of an account that is signed out.
+pub fn in_files(a: fax.accounts.Account) -> Waiting needs { std.sys.Fs, std.sys.Env } {
+    Waiting { changes: fax.mail_store.queued_in_file(a), messages: fax.mail_store.unsent_in_file(a) }
+}
+
+/// What a sign-out would drop: "2 changes not in Gmail yet", "1 message not sent" or both counts.
+/// `.None` when nothing waits.
+pub fn Waiting.line(w: Waiting) -> Option<str> {
+    if w.changes + w.messages == 0 { return .None }
+    let messages = if w.messages == 1 { "1 message" } else { "${w.messages} messages" }
+    if w.messages == 0 { return .Some("${changes(w.changes)} not in Gmail yet") }
+    if w.changes == 0 { return .Some("$messages not sent") }
+    .Some("${changes(w.changes)} and $messages not in Gmail yet")
+}
+
+/// Loads the queue of the account from the store. True when it has changes that the caller must
+/// show with `overlay`.
+pub fn Offline.load(mut o: Offline, mut store: fax.mail_store.MailStore, account: str) -> bool needs { std.sys.Fs } {
+    if account.is_empty() || account == o.account { return false }
+    let queue = store.queue(account)
+    let next: i64 = 0
+    for q in queue { next = std.num.max(next, q.action + 1) }
+    o = Offline { account: account.clone(), queue, next }
+    !o.queue.is_empty()
+}
+
+/// Gives the store the changes of the queue.
+pub fn Offline.flush(mut o: Offline, mut store: fax.mail_store.MailStore) needs { std.sys.Fs, std.sys.Stdio } {
+    for w in std.mem.take(mut o.writes) {
+        match w {
+            .Put(q) => { let _ = store.enqueue(o.account, q) }
+            .Drop(action) => store.dequeue(o.account, action)
+        }
+    }
+}
+
+/// Puts the requests `ops` of the thread `id` at the end of the queue. `before` is the thread
+/// before the action. When the action reverses the last queued action of the thread, that action
+/// leaves the queue and nothing goes to Gmail. The result is the id of the action, or `.None`
+/// when the app has no account for the queue.
+pub fn Offline.enqueue(mut o: Offline, id: str, ops: Vec<fax.gmail.Op>, before: Option<fax.gmail.Thread>) -> Option<i64> needs { std.sys.Clock } {
+    if o.account.is_empty() { return .None }
+    let action = std.num.max(o.next, 1)
+    o.next = action + 1
+    if o.cancelled(id, ops) is .Some(last) {
+        o.drop_queued(last)
+        return .Some(action)
+    }
+    let labels: Vec<fax.mail_store.MessageLabels> = match before { .Some(t) => labels_of(t), .None => [] }
+    let q = fax.mail_store.Queued { action, thread: id.clone(), ops: ops.clone(), at: fax.mail_store.now(), before: labels }
+    o.writes.push(.Put(q.clone()))
+    o.queue.push(q)
+    .Some(action)
+}
+
+/// The last queued action of the thread, when `ops` reverse it and its requests do not go now.
+priv fn Offline.cancelled(o: Offline, id: str, ops: Vec<fax.gmail.Op>) -> Option<i64> {
+    let i = o.queue.len()
+    while i > 0 {
+        i -= 1
+        if o.queue[i].thread != id { continue }
+        if o.queue[i].before.is_empty() { return .None }
+        if o.flight is .Some(f) { if f.action == o.queue[i].action { return .None } }
+        let after = o.queue[i].before.clone()
+        for op in o.queue[i].ops { apply_labels(mut after, op) }
+        for op in ops { apply_labels(mut after, op) }
+        return if after == o.queue[i].before { .Some(o.queue[i].action) } else { .None }
+    }
+    .None
+}
+
+/// Queues the requests of an action whose request failed with `error`, when Gmail was not
+/// reached. The result is the id of the action in the queue.
+pub fn Offline.queue_failed(mut o: Offline, error: fax.net.Error, id: str, ops: Vec<fax.gmail.Op>, before: Option<fax.gmail.Thread>) -> Option<i64>
+    needs { std.sys.Clock, std.sys.Stdio } {
+    if !error.not_reached() { return .None }
+    let action = o.enqueue(id, ops, before)?
+    std.sys.Stdio.eprintln("fax: offline queued actions=${o.queue.len()}")
+    .Some(action)
+}
+
+/// Takes an action out of the queue for an undo. True when its requests did not go: nothing must
+/// go to Gmail then. An action whose requests go now sends its inverse when Gmail accepted them.
+pub fn Offline.unqueue(mut o: Offline, action: i64) -> bool {
+    if o.flight is .Some(f) {
+        if f.action == action { o.flight = .Some(Flight { action, undone: true }); return true }
+    }
+    for q in o.queue {
+        if q.action != action { continue }
+        o.drop_queued(action)
+        return true
+    }
+    false
+}
+
+priv fn Offline.drop_queued(mut o: Offline, action: i64) {
+    o.queue.retain { q => q.action != action }
+    o.writes.push(.Drop(action))
+}
+
+/// Writes the queue into a new store after "Clear local mail". It has no mail content.
+pub fn Offline.keep_queue(o: Offline, mut store: fax.mail_store.MailStore) needs { std.sys.Fs, std.sys.Stdio } {
+    for q in o.queue { let _ = store.enqueue(o.account, q) }
+}
+
+// ---- a click that drops the queue ----
+
+/// An import of a setup file that would drop what waits. The first import only says so: the
+/// result is the text to show, and the warning ends after `WARNING_SECONDS` (`end_warning`).
+/// `.None` when the import can go on.
+pub fn Offline.confirm_drop(mut o: Offline, w: Waiting) -> Option<str> {
+    let count = w.changes + w.messages
+    let warned = o.warned == .Some(count)
+    o.warned = .None
+    if warned { return .None }
+    // The count comes first: the status line cuts a long text.
+    let line = w.line()?
+    o.warned = .Some(count)
+    .Some("$line. Import again to drop them")
+}
+
+pub fn Offline.end_warning(mut o: Offline) { o.warned = .None }
+
+/// The warning in the dialog of the import, while the second import can come.
+pub fn Offline.drop_warning(o: Offline, w: Waiting) -> Option<str> {
+    if o.warned is .None { return .None }
+    .Some("${w.line()?}. Import again to drop them.")
+}
+
+// ---- the open view ----
+
+/// Gives the threads of the view the changes of the queue. A thread that a queued change took out
+/// of the view leaves the list.
+pub fn Offline.overlay(o: Offline, mut store: fax.mail_store.MailStore, mut b: fax.mailbox.Mailbox) needs { std.sys.Fs } {
+    if o.queue.is_empty() { return }
+    let waiting: std.Set<str> = []
+    for q in o.queue { waiting.insert(q.thread.clone()) }
+    for id in b.ids() {
+        if !waiting.contains(id) { continue }
+        let _ = b.data.modify(id) { mut x => o.overlay_one(mut x.thread) }
+        let _ = leave_view(mut b, id)
+    }
+    o.list_moved_in(mut store, mut b)
+}
+
+/// Shows in the inbox list each thread that a queued action moves there. Gmail does not list it
+/// until it has the change, and a sync would remove it.
+priv fn Offline.list_moved_in(o: Offline, mut store: fax.mail_store.MailStore, mut b: fax.mailbox.Mailbox) needs { std.sys.Fs } {
+    if !fax.local_mail.is_label(b.loaded, fax.gmail.INBOX) { return }
+    for q in o.queue {
+        if !q.ops.any({ op => adds_inbox(op) }) || b.listed.any({ r => r.id == q.thread }) { continue }
+        let held: Option<fax.mailbox.Stored> = b.store.get_cloned(q.thread)
+        if held is .None {
+            for h in store.heads(o.account, [fax.gmail.ThreadRef { id: q.thread.clone() }]) {
+                held = .Some(fax.mailbox.Stored { thread: h.thread.clone(), history_id: h.history_id.clone(), bodies: false })
+            }
+        }
+        let .Some(x) = held else { continue }
+        o.overlay_one(mut x.thread)
+        if !fax.mailbox.in_view(x.thread, b.loaded) { continue }
+        let _ = b.store.remove(q.thread)
+        let listed = x.history_id.clone()
+        insert_by_date(mut b, x, listed)
+    }
+}
+
+/// Puts a thread into the view above the first thread with an older newest message. The next full
+/// sync gives the order of Gmail.
+priv fn insert_by_date(mut b: fax.mailbox.Mailbox, x: fax.mailbox.Stored, listed: str) {
+    let (id, date) = (x.thread.id.clone(), x.thread.last().date)
+    let at = b.listed.find_index({ r => if b.data.get_view(r.id) is .Some(old) { old.thread.last().date < date } else { false } }) ?? b.listed.len()
+    let _put: Option<()> = try b.listed.insert(at, fax.gmail.ThreadRef { id: id.clone(), history_id: listed.clone() })
+    b.data.insert(id, x.clone())
+}
+
+/// A thread of the open view that does not belong there any more leaves it, into the store: the
+/// undo or the refusal of a queued move to the inbox. True when it left.
+pub fn leave_view(mut b: fax.mailbox.Mailbox, id: str) -> bool {
+    let .Some(x) = b.data.get_view(id) else { return false }
+    if fax.mailbox.in_view(x.thread, b.loaded) { return false }
+    b.take_out(id)
+    if b.selected == .Some(id.clone()) { b.selected = .None }
+    true
+}
+
+/// A thread whose queued change Gmail refused goes back into the open view when it belongs there
+/// again.
+priv fn put_back(mut b: fax.mailbox.Mailbox, id: str) {
+    if b.listed.any({ r => r.id == id }) { return }
+    let .Some(x) = b.store.remove(id) else { return }
+    if fax.mailbox.in_view(x.thread, b.loaded) { insert_by_date(mut b, x, "") } else { b.store.insert(id.clone(), x) }
+}
+
+// ---- the replay ----
+
+/// The wait after a rate limit that has no time.
+const LIMIT_WAIT: std.time.Duration = std.time.Duration { ns: 5_000_000_000 }
+
+/// Sends the requests of a queued action. It waits for the quota, and other background work waits
+/// for it. Gmail did not do a request that it limited, so that one goes again.
+pub fn send(g: fax.gmail.Gmail, q: fax.mail_store.Queued) needs { fax.gmail.Web } fails { fax.net.Error } {
+    g.busy()
+    defer g.idle()
+    loop {
+        if g.bulk_wait(fax.gmail.Op.cost(q.ops)) is .Some(ns) { std.sys.Clock.sleep(std.time.Duration { ns: ns.to_i64() }); continue }
+        let .Err(e) = try send_checked(g, q.thread, q.ops) else { return }
+        let .Limited(after) = e else { fail e.clone() }
+        std.sys.Clock.sleep(after ?? LIMIT_WAIT)
+    }
+}
+
+/// Sends the requests of one thread. When Gmail may have done them and the answer does not say so,
+/// a fresh read of the thread tells it. Nothing goes again blindly.
+fn send_checked(g: fax.gmail.Gmail, id: str, ops: Vec<fax.gmail.Op>) needs { fax.gmail.Web } fails { fax.net.Error } {
+    let .Err(e) = try g.change_bulk(id, ops) else { return }
+    if e is .Unsure { .. } {
+        let tally = fax.net.Tally {}
+        if (try g.thread(id, false, mut tally)) is .Ok(.Some(f)) && applied(f.thread, ops) { return }
+    }
+    fail e.clone()
+}
+
+/// Gmail has the change of `ops` on the thread: they change nothing more.
+fn applied(t: fax.gmail.Thread, ops: Vec<fax.gmail.Op>) -> bool {
+    let after = t.clone()
+    for op in ops { after.apply(op) }
+    after == t
+}
+
+/// Starts a replay. False when one runs or nothing waits.
+pub fn Offline.start(mut o: Offline) -> bool {
+    if o.sending || o.queue.is_empty() { return false }
+    o.sending = true
+    o.report = Report {}
+    true
+}
+
+/// The first action of the queue. Its requests go to Gmail now.
+pub fn Offline.next_queued(mut o: Offline) -> Option<fax.mail_store.Queued> {
+    if o.queue.is_empty() { return .None }
+    let q = o.queue[0].clone()
+    o.flight = .Some(Flight { action: q.action })
+    .Some(q)
+}
+
+/// What the app does after the requests of one queued action.
+@derive(Eq, Show)
+pub struct Replayed {
+    /// The replay goes on with the next action.
+    pub go: bool
+    /// The requests that must go now, for an action that the user undid while it went.
+    pub inverse: Vec<fax.gmail.Op> = []
+    /// Gmail refused to take the thread out of a list, so the app must not hide it any more.
+    pub back: bool = false
+}
+
+/// The answer ends the session: Google wants a new sign-in.
+pub fn session_ended(e: fax.net.Error) -> bool {
+    let text = e.text()
+    text.contains(fax.net.NEW_PERMISSION) || text.contains("Sign in again")
+}
+
+/// Takes the result of the requests of one queued action.
+pub fn Offline.replayed(mut o: Offline, mut store: fax.mail_store.MailStore, mut b: fax.mailbox.Mailbox, q: fax.mail_store.Queued, result: Result<(), fax.net.Error>) -> Replayed
+    needs { std.sys.Fs, std.sys.Stdio } {
+    let undone = match o.flight { .Some(f) => f.action == q.action && f.undone, .None => false }
+    o.flight = .None
+    let .Err(e) = result else {
+        o.drop_queued(q.action)
+        o.report.sent += 1
+        // A sync can have loaded the thread before Gmail made the change.
+        b.changed(q.thread, .Labels { add: [], remove: [] })
+        if fax.local_mail.throws_away(q.ops) { fax.local_mail.thrown_on_disk(mut b.tickets, mut store, o.account, [q.thread.clone()]) }
+        return Replayed { go: true, inverse: if undone { fax.local_mail.undo_of(q.ops) } else { [] } }
+    }
+    // No connection: the action stays in the queue for the next try, unless the user undid it.
+    if e.not_reached() {
+        if undone { o.drop_queued(q.action) }
+        return Replayed { go: false }
+    }
+    // Google ended the session. The queue stays for the next sign-in.
+    if session_ended(e) { return Replayed { go: false } }
+    o.drop_queued(q.action)
+    // Gmail no longer has the thread. The next sync removes it.
+    if e is .NotFound(_) { o.report.gone += 1; return Replayed { go: true } }
+    let back = false
+    if !undone {
+        // Gmail refused the change: the thread shows the state of Gmail again.
+        let undo = fax.local_mail.undo_of(q.ops)
+        for op in undo {
+            match op {
+                .Labels { add, .. } => { if fax.gmail.contains(add, fax.gmail.INBOX) { back = true } }
+                .Untrash => { back = true }
+                _ => {}
+            }
+        }
+        for op in undo { b.changed(q.thread, op) }
+        let _ = leave_view(mut b, q.thread)
+        put_back(mut b, q.thread)
+        o.overlay(mut store, mut b)
+    }
+    o.report.failed += 1
+    if o.report.error is .None { o.report.error = .Some(e.text()) }
+    Replayed { go: true, back }
+}
+
+/// The replay stopped: the queue is empty, the connection is gone, or the session ended. The
+/// result is the text for the status line when Gmail refused a change.
+pub fn Offline.replay_end(mut o: Offline) -> Option<str> needs { std.sys.Stdio } {
+    let r = o.report.clone()
+    o.sending = false
+    o.flight = .None
+    o.report = Report {}
+    std.sys.Stdio.eprintln("fax: offline replay sent=${r.sent} gone=${r.gone} failed=${r.failed} left=${o.queue.len()}")
+    .Some("${changes(r.failed)} refused by Gmail: ${r.error?}")
+}
+
+/// The line in the sidebar while changes wait for Gmail. `.None` when the queue is empty.
+pub fn Offline.line(o: Offline) -> Option<str> {
+    let count = o.queue.len()
+    if count == 0 { return .None }
+    if o.sending { return .Some("Sending ${changes(count)} to Gmail…") }
+    .Some(if count == 1 { "Offline. 1 change waits" } else { "Offline. $count changes wait" })
+}

@@ -1,0 +1,55 @@
+namespace fax.text_area
+
+/// Each letter is 10 points wide.
+fn wide(t: str) -> f32 { t.len().to_f32() * 10.0 }
+
+fn lines(text: str, width: f32) -> Vec<str> { wrap(text, width, wide).map({ l => text[l.0..l.1].clone() }) }
+
+test "a long text wraps between its words" {
+    assert lines("", 100.0) == [""]
+    assert lines("one two three", 80.0) == ["one two ", "three"]
+    assert lines("one\n\ntwo\n", 80.0) == ["one", "", "two", ""]
+    assert lines("a very-very-long word", 60.0) == ["a ", "very-v", "ery-lo", "ng ", "word"]
+}
+
+test "the pointer finds the nearest letter" {
+    let letters: Vec<(u64, f32)> = []
+    for i in 0..7 { letters.push((i, 10.0)) }
+    assert offset_at((0, 4), false, 14.0, letters) == 1 && offset_at((0, 4), false, 16.0, letters) == 2
+    // The end of a wrapped line is the start of the next one.
+    assert offset_at((0, 4), false, 900.0, letters) == 3 && offset_at((4, 7), true, 900.0, letters) == 7
+}
+
+test "typing, selection, deletion and undo" {
+    provide { fax.os.Desktop.None } {
+        let a = new("Flights and hotels")
+        a.apply(.Insert("."))
+        assert a.text == "Flights and hotels." && a.caret == 19
+        a.apply(.Select { from: 7, to: 19 })
+        a.apply(.Insert(" only"))
+        assert a.text == "Flights only"
+        a.apply(.Delete { unit: .Word, right: false })
+        assert a.text == "Flights "
+        a.apply(.Undo)
+        a.apply(.Undo)
+        assert a.text == "Flights and hotels."
+        a.apply(.Redo)
+        assert a.text == "Flights only"
+        a.apply(.Caret { at: 0, extend: false })
+        a.apply(.Delete { unit: .Grapheme, right: false })
+        assert a.text == "Flights only"
+        a.apply(.Insert("One\n"))
+        a.apply(.Delete { unit: .Line, right: true })
+        assert a.text == "One\n"
+    }
+}
+
+test "the pointer selects while its button is down" {
+    provide { fax.os.Desktop.None } {
+        let a = new("Flights")
+        a.apply(.Press { at: 2, extend: false })
+        a.apply(.Caret { at: 5, extend: true })
+        a.apply(.Release)
+        assert a.range() == (2, 5) && !a.held
+    }
+}

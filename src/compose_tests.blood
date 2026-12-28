@@ -1,0 +1,380 @@
+namespace fax.compose
+
+fn recipient(name: str, email: str) -> Recipient { Recipient { name: name.clone(), email: email.clone() } }
+
+test "reads and writes addresses" {
+    assert split_addresses("a@example.com, \"Lee, Ann\" <ann@example.com>; <b,c@example.com>\nrest")
+        == ["a@example.com", " \"Lee, Ann\" <ann@example.com>", " <b,c@example.com>", "rest"]
+    assert parse_address(" a@example.com ") == .Some(recipient("", "a@example.com"))
+    assert parse_address("Ann Lee <ann@example.com>") == .Some(recipient("Ann Lee", "ann@example.com"))
+    assert parse_address("\"Lee, Ann\" <ann@example.com>") == .Some(recipient("Lee, Ann", "ann@example.com"))
+    for bad in ["ann", "ann@x", "a b@example.com", "a@example.com.", "Ann <ann>", "a@@example.com"] {
+        assert parse_address(bad) == .None
+    }
+    assert address(recipient("", "a@example.com")) == "a@example.com"
+    assert address(recipient("Ann Lee", "a@example.com")) == "Ann Lee <a@example.com>"
+    assert address(recipient("Lee, \"Ann\"", "a@example.com")) == "\"Lee, \\\"Ann\\\"\" <a@example.com>"
+}
+
+/// The contacts of the tests.
+fn suggest(query: str) -> Vec<Recipient> {
+    let out: Vec<Recipient> = []
+    for contact in [recipient("Ann Lee", "ann@example.com"), recipient("Anna Berg", "anna@example.com"), recipient("Bob Stone", "bob@example.com")] {
+        if fax.text.lower_all(contact.name).contains(query) || contact.email.contains(query) { out.push(contact.clone()) }
+    }
+    out
+}
+
+fn no_store() -> fax.signatures.Signatures { fax.signatures.Signatures {} }
+
+fn open(signature: Option<str>) -> Composer {
+    let account: Option<fax.signature.Signature> = .None
+    if signature is .Some(html) { account = .Some(fax.signature.Signature.new(html)) }
+    Composer.new(no_store(), account)
+}
+
+/// Type `text` into the field that has the focus.
+fn input(mut c: Composer, text: str) {
+    if c.focus is .Field(field) { c.edit_address(field, "${c.fields[index(field)].text}$text", suggest) }
+}
+
+/// The events without the changes. A change only starts the autosave of the app.
+fn events(c: Composer) -> Vec<ComposerEvent> {
+    let out: Vec<ComposerEvent> = []
+    for event in c.events { if event != .Changed { out.push(event.clone()) } }
+    out
+}
+
+/// The parts that the editor gives for this body.
+fn parts(c: Composer, text: str, html: str) -> fax.editor.Parts {
+    let parts = fax.editor.Parts { text: text.clone(), html: html.clone(), empty: text.is_empty(), below: c.editor.below }
+    if c.editor.quote is .Some(q) { parts.quote = .Some(q.wrap(q.html, q.text)) }
+    if c.editor.signature is .Some(s) { fax.signature.append(mut parts, s.text, s.html) }
+    parts
+}
+
+fn sent(c: Composer) -> Option<Outgoing> {
+    for event in c.events { if event is .Send(message) { return .Some(message.clone()) } }
+    .None
+}
+
+test "turns addresses into chips" {
+    let c = open(.None)
+    // A comma ends a typed address.
+    input(mut c, "ann@example.com,")
+    assert c.fields[0].chips == [recipient("", "ann@example.com")] && c.fields[0].text == ""
+
+    // Enter keeps an invalid address as text and marks it.
+    input(mut c, "zz-not-an-address")
+    c.enter_address(.To)
+    assert c.fields[0].invalid && c.fields[0].text == "zz-not-an-address" && c.fields[0].chips.len() == 1
+
+    // Backspace in the empty input removes the last chip.
+    assert !c.remove_last_chip(.To)
+    c.edit_address(.To, "", suggest)
+    assert c.fields[0].chips.len() == 1
+    assert c.remove_last_chip(.To) && c.fields[0].chips.is_empty()
+    assert !c.remove_last_chip(.To)
+
+    // A list of addresses becomes several chips.
+    input(mut c, "a@example.com; \"Lee, Bo\" <bo@example.org>, ")
+    assert c.fields[0].chips == [recipient("", "a@example.com"), recipient("Lee, Bo", "bo@example.org")]
+
+    // Arrow keys move through the suggestions and Enter accepts one.
+    c.edit_address(.To, "an", suggest)
+    assert c.popup == .Some(Popup { field: .To, items: [recipient("Ann Lee", "ann@example.com"), recipient("Anna Berg", "anna@example.com")] })
+    assert c.move_selection(.To, true) && !c.move_selection(.Cc, true)
+    c.enter_address(.To)
+    assert c.fields[0].chips.len() == 3 && c.fields[0].chips[2] == recipient("Anna Berg", "anna@example.com")
+    assert c.popup is .None && c.fields[0].text == ""
+
+    // Tab accepts the selected suggestion and keeps the focus.
+    c.edit_address(.To, "bob", suggest)
+    assert c.accept(.To) && !c.accept(.To)
+    assert c.fields[0].chips[3] == recipient("Bob Stone", "bob@example.com") && c.focus == .Field(.To)
+
+    // The selection goes around at both ends.
+    c.edit_address(.To, "an", suggest)
+    assert c.move_selection(.To, false) && c.popup is .Some(Popup { selected: 1, .. })
+    assert c.move_selection(.To, true) && c.popup is .Some(Popup { selected: 0, .. })
+
+    // Escape closes the popup and not the dialog.
+    c.escape()
+    assert c.popup is .None && events(c).is_empty()
+}
+
+test "sends the message with the signature" {
+    let c = open(.Some("<p>Ann Lee</p>"))
+    // Without a recipient, Send does nothing.
+    assert !c.send_at(.None) && c.blocked() == .Some("Add a recipient to send") && events(c).is_empty()
+
+    // Tab takes the suggestion for the typed address. The next Tab goes to the subject, and the
+    // one after it to the body.
+    input(mut c, "ann@example.com")
+    assert c.accept(.To)
+    c.tab(false)
+    assert c.focus == .Subject
+    c.edit_subject("Hello")
+    c.tab(false)
+    assert c.focus == .Body
+    c.editor.empty = false
+
+    // Cc and Bcc show on request.
+    c.show(.Cc)
+    assert c.fields[1].shown && !c.fields[2].shown && c.focus == .Field(.Cc)
+    input(mut c, "Cc Person <cc@example.com>,")
+    c.show(.Bcc)
+    input(mut c, "bcc@example.com")
+    assert c.fields[2].shown
+
+    assert c.send_at(.None)
+    c.output(parts(c, "Hi there", "<p style=\"margin:0 0 12px\">Hi there</p>"))
+    assert events(c) == [.Send(Outgoing {
+        to: ["Ann Lee <ann@example.com>"], cc: ["Cc Person <cc@example.com>"], bcc: ["bcc@example.com"], subject: "Hello"
+        text: "Hi there\n\n-- \nAnn Lee"
+        html: "<p style=\"margin:0 0 12px\">Hi there</p><br><div class=\"gmail_signature\"><p>Ann Lee</p></div>"
+    })]
+}
+
+test "an invalid address and a file that loads keep the message" {
+    let c = open(.None)
+    input(mut c, "ann@example.com, nobody")
+    assert !c.send_at(.None) && c.fields[0].invalid
+    c.edit_address(.To, "", suggest)
+    c.add_files([fax.attach.Attached { name: "plan.pdf", mime_type: "application/pdf", size: 9, source: .Loading { message: "m", part: "2" } }])
+    assert !c.send_at(.None) && c.footer_note() == .Some(("Loading 1 attachment…", .Tertiary))
+    fax.attach.loaded(mut c.files, "m", "2", .Err("offline"))
+    assert !c.send_at(.None) && c.footer_note() == .Some(("plan.pdf did not load. Remove it to send", .Error))
+    c.remove_file(0)
+    assert c.focus == .Body && c.send_at(.Some(1700000000))
+    c.output(parts(c, "Hi", "<p>Hi</p>"))
+    assert events(c).len() == 1 && events(c)[0] is .Schedule(_, 1700000000)
+}
+
+test "Tab goes around, also over the files" {
+    let c = open(.None)
+    let file = fax.attach.in_memory("a.txt", "text/plain", [1])
+    c.add_files([file.clone(), file])
+    c.tab(true)
+    assert c.focus == .File(1)
+    c.preview_files()
+    assert events(c) == [.Preview(1)]
+    c.remove_file(1)
+    assert c.focus == .File(0)
+    c.tab(true)
+    assert c.focus == .Body
+    c.tab(false)
+    c.tab(false)
+    assert c.focus == .Field(.To)
+}
+
+test "Escape closes and a discard asks first" {
+    let c = open(.None)
+    input(mut c, "zz")
+    // Escape closes the dialog. The app saves the draft first.
+    c.escape()
+    assert events(c) == [.Close]
+    c.events.clear()
+    // The discard asks, and says that Gmail deletes a saved draft permanently.
+    c.discard()
+    assert c.confirm is .Some(Confirm { ask: .Discard { saved: false }, .. }) && c.focus == .Question && events(c).is_empty()
+    c.escape()
+    assert c.confirm is .None && c.focus == .Field(.To)
+    c.set_saved(.Some("Saved"), true)
+    assert c.footer_note() == .Some(("Saved", .Tertiary))
+    c.discard()
+    assert c.confirm is .Some(Confirm { ask: .Discard { saved: true }, .. })
+    assert question(.Discard { saved: true }).0 == "Discard this draft? Gmail deletes it permanently."
+    c.confirm()
+    assert events(c) == [.Discard]
+}
+
+test "a conflict asks and gives the choice" {
+    let c = open(.None)
+    c.ask_soon(.Changed)
+    // Escape does not answer the question.
+    c.escape()
+    assert events(c).is_empty()
+    c.confirm()
+    c.ask_soon(.Changed)
+    c.decline()
+    c.ask_soon(.Gone)
+    c.confirm()
+    c.ask_soon(.Gone)
+    c.decline()
+    assert events(c) == [.Resolve(.Mine), .Resolve(.Theirs), .Resolve(.New), .Discard]
+}
+
+test "an empty message closes and goes away without a question" {
+    let c = open(.None)
+    c.escape()
+    c.discard()
+    assert events(c) == [.Close, .Discard]
+}
+
+test "a key removes the signature" {
+    let c = open(.Some("<p>Ann Lee</p>"))
+    assert c.editor.signature is .Some(_)
+    c.editor.toggle_signature()
+    assert c.editor.signature is .None && c.editor.key is .None
+}
+
+test "a late signature goes in until the user removes it" {
+    let c = open(.None)
+    let late: Option<fax.signature.Signature> = .Some(fax.signature.Signature.new("<p>Ann Lee</p>"))
+    c.set_signature(no_store(), late)
+    assert c.editor.signature is .Some(_)
+    c.editor.toggle_signature()
+    // A signature that arrives again does not come back.
+    c.set_signature(no_store(), late)
+    assert c.editor.signature is .None
+}
+
+test "a template fills an empty subject and keeps a typed one" {
+    let c = open(.None)
+    c.toggle_templates()
+    // Escape closes the picker, not the message.
+    c.escape()
+    assert !c.templates && events(c).is_empty()
+    c.toggle_templates()
+    c.insert_template("Invoice 2318 is due")
+    assert c.subject == "Invoice 2318 is due" && !c.templates && c.focus == .Body
+    c.edit_subject("My subject ")
+    c.insert_template("Invoice 2318 is due")
+    assert c.subject == "My subject " && c.template_subject() == "My subject"
+}
+
+test "an answer gives no subject to a template" {
+    let c = open(.None)
+    c.respond(no_store(), [recipient("Ann Lee", "ann@example.com")], [], "Re: Hello")
+    assert c.template_subject() == ""
+    c.insert_template("Invoice 2318 is due")
+    assert c.subject == "Re: Hello"
+}
+
+test "an answer waits for its original" {
+    provide { std.sys.Clock.Fixed } {
+        let c = open(.None)
+        c.respond(no_store(), [recipient("Ann Lee", "ann@example.com")], [], "Re: Hello")
+        assert c.focus == .Body && !c.fields[1].shown && !c.has_content()
+        assert !c.send_at(.None) && c.blocked() == .Some("Fax loads the original message")
+        assert c.footer_note() == .Some(("Loading the original…", .Tertiary))
+        let quote = fax.reply.Quote.new(fax.gmail.Message { from_email: "ann@example.com", body: "Hello" }, .Reply)
+        c.set_quote(quote, [])
+        assert c.send_at(.None)
+        let parts = parts(c, "Hi", "<p>Hi</p>")
+        parts.open = true
+        c.output(parts)
+        let message = sent(c).get()?
+        assert message.quote == .Some(true) && message.text.ends_with("> Hello") && message.html.contains("gmail_quote")
+        // A forward starts in To.
+        let forward = open(.None)
+        forward.respond(no_store(), [], [], "Fwd: Hello")
+        assert forward.focus == .Field(.To)
+    }
+}
+
+test "a draft opens with its warnings" {
+    let c = open(.Some("<p>Account</p>"))
+    let content = fax.drafts.Content {
+        to: [recipient("Ann Lee", "ann@example.com")], bcc: [recipient("", "cy@example.com")], subject: "Plan", signature: .Some("<p>Draft</p>")
+        marker: fax.drafts.Marker { token: "1", kind: .None, quote: .None }, lossy: ["tables", "text colors", "underline"], images_lost: true
+    }
+    c.open_draft(no_store(), content, [], false)
+    assert c.fields[0].chips.len() == 1 && !c.fields[1].shown && c.fields[2].shown && c.subject == "Plan" && c.has_draft
+    assert c.footer_note() == .Some(("A save loses the tables, text colors and underline of this draft. A save loses the images in the text of this draft.", .Secondary))
+    // The draft keeps its signature. The default of the account comes back only with the key.
+    c.set_signature(no_store(), .Some(fax.signature.Signature.new("<p>Account</p>")))
+    assert c.editor.signature is .Some(fax.signature.Signature { text: "Draft", .. })
+    c.editor.toggle_signature()
+    c.editor.toggle_signature()
+    assert c.editor.signature is .Some(fax.signature.Signature { text: "Account", .. })
+}
+
+fn alias(email: str, name: str, signature: Option<str>) -> fax.gmail.Alias {
+    let main = email == "me@example.com"
+    let reply_to: Option<str> = if email == "team@example.com" { .Some("help@example.com") } else { .None }
+    fax.gmail.Alias { email: email.clone(), name: name.clone(), reply_to, signature: signature.clone(), default: main, primary: main }
+}
+
+fn from(c: Composer) -> str { if c.alias() is .Some(alias) { alias.email.clone() } else { "" } }
+
+test "the From address and its signature" {
+    let c = open(.Some("<p>Me</p>"))
+    let me = alias("me@example.com", "Ann Lee", .Some("<p>Me</p>"))
+    c.set_aliases(no_store(), [me.clone()])
+    // One address: no list.
+    c.toggle_from()
+    assert c.from_picker is .None
+    c.set_aliases(no_store(), [me, alias("team@example.com", "Halden Team", .Some("<p>Team</p>")), alias("billing@example.com", "", .None)])
+    assert from(c) == "me@example.com"
+
+    // The key opens the list, the arrows move, Enter chooses.
+    c.toggle_from()
+    c.key_in_from_list(no_store(), "down")
+    c.key_in_from_list(no_store(), "enter")
+    assert c.from_picker is .None && from(c) == "team@example.com"
+    // Escape closes the list and not the dialog.
+    c.toggle_from()
+    c.escape()
+    assert c.from_picker is .None && events(c).is_empty()
+
+    input(mut c, "zed@example.com")
+    assert c.send_at(.None)
+    c.output(parts(c, "", ""))
+    let message = sent(c).get()?
+    assert message.from == .Some("Halden Team <team@example.com>") && message.reply_address == .Some("help@example.com")
+    assert message.html.contains("<p>Team</p>") && !message.html.contains("<p>Me</p>")
+
+    // An address without a signature, then a signature that the user removed.
+    c.set_from(no_store(), "billing@example.com", true)
+    assert c.editor.signature is .None
+    c.set_from(no_store(), "me@example.com", true)
+    assert c.editor.signature is .Some(_)
+    c.editor.toggle_signature()
+    c.set_from(no_store(), "team@example.com", true)
+    assert c.editor.signature is .None
+}
+
+fn two_addresses() -> Vec<fax.gmail.Alias> {
+    [alias("me@example.com", "Ann Lee", .Some("<p>Me</p>")), alias("team@example.com", "Halden Team", .Some("<p>Team</p>"))]
+}
+
+fn fax_signatures() -> fax.signatures.Signatures {
+    fax.signatures.with([fax.signatures.FaxSignature { id: "short", name: "Short", html: "<p>Ann · Example Ltd.</p>" }])
+}
+
+test "the menu chooses the signature and a new From address keeps it" {
+    let c = open(.Some("<p>Me</p>"))
+    let store = fax_signatures()
+    c.set_aliases(store, two_addresses())
+    assert c.editor.key == .Some("gmail:me@example.com")
+    // The rows: no signature, the two Gmail signatures, "Short". The check is at the signature
+    // of the message.
+    c.toggle_signatures(store)
+    assert c.signature_menu is .Some(fax.from.Picker { selected: 1, .. })
+    for key in ["down", "down", "enter"] { c.key_in_signature_menu(store, key) }
+    assert c.signature_menu is .None && c.editor.key == .Some("fax:short")
+    // A chosen signature stays after a change of the From address.
+    c.set_from(store, "team@example.com", true)
+    assert c.editor.key == .Some("fax:short")
+    // "No signature", then the key puts back the default of the address.
+    c.toggle_signatures(store)
+    for key in ["up", "up", "up", "enter"] { c.key_in_signature_menu(store, key) }
+    assert c.editor.signature is .None
+    c.editor.toggle_signature()
+    assert c.editor.key == .Some("gmail:team@example.com")
+}
+
+test "a new message gets the New default of its address" {
+    provide { std.sys.MemFs } {
+        let c = open(.Some("<p>Me</p>"))
+        let store = fax_signatures()
+        store.set_default("me@example.com", .New, .Fax("short"))?
+        c.set_aliases(store, two_addresses())
+        assert c.editor.key == .Some("fax:short")
+        // The other address has no default, so it gets its Gmail signature.
+        c.set_from(store, "team@example.com", true)
+        assert c.editor.key == .Some("gmail:team@example.com")
+    }
+}

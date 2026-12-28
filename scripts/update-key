@@ -1,0 +1,19 @@
+#!/bin/sh
+# The release key of Fax updates. See RELEASING.md.
+#
+#   scripts/update-key new <file>
+#       Make a key pair. Write the private key to the new file <file> (mode
+#       0600) and print only the public key. Never commit <file>.
+#   scripts/update-key sign <version> <archive>
+#       Print the signature of <archive> for <version>. The private key comes
+#       from the variable FAX_UPDATE_PRIVATE_KEY and is never printed.
+#   scripts/update-key check <version> <archive> <signature> <public-key> <dir> [<bundle-id>]
+#       Do the checks of the app: verify the signature, extract the archive into
+#       the empty directory <dir> with the reader of the app, and compare the
+#       version and the bundle id in Info.plist. Print the path of the app.
+set -eu
+root=$(cd "$(dirname "$0")/.." && pwd)
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+(cd "$root" && env -u FAX_UPDATE_PRIVATE_KEY blood build --release fax.update_key.main -o "$work/update-key" >&2)
+"$work/update-key" "$@"

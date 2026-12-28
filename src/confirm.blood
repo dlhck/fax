@@ -1,0 +1,71 @@
+/// The question before an action that the user cannot undo.
+namespace fax.confirm
+
+@derive(Copy, Eq, Show)
+pub enum Question { SignOut, RemoveClient, RemoveJevKey, ClearLocalMail }
+
+@derive(Copy)
+pub enum Msg { Ask(Question), Cancel, Confirm }
+
+/// The title, the text and the name of the action.
+fn texts(s: fax.app.State, q: Question) -> (str, str, str) {
+    let others = fax.account_ui.has_others(s)
+    match q {
+        .SignOut => {
+            if others && s.accounts.hub.directory.get(s.session.account) is .Some(e) {
+                ("Remove ${e.title()} from Fax?", "Fax signs out the account and deletes its mail, its smart filters and its Fax signatures on this Mac. Your mail stays in Gmail. The other accounts stay in Fax.", "Remove account")
+            } else { ("Sign out of Fax?", "Fax deletes the mail that it keeps on this Mac. Your mail stays in Gmail.", "Sign out") }
+        }
+        .RemoveClient => {
+            let body = if !others { "Fax signs you out and deletes the mail that it keeps on this Mac. You need the client ID and its secret to sign in again." }
+                else if fax.account_ui.own_client(s) { "Fax signs out this account and deletes its mail on this Mac. Your mail stays in Gmail. The other accounts stay in Fax." }
+                else { "Fax signs out all accounts without their own client and deletes their mail on this Mac. You need the client ID and its secret to sign in again." }
+            ("Remove the Google client?", body, "Remove client")
+        }
+        .RemoveJevKey => ("Remove the Jev key?", "Fax deletes the key from the keychain, and Jev sorts no more mail. You need the key to turn Jev on again.", "Remove key")
+        .ClearLocalMail => ("Clear the local mail?", "Fax deletes the mail that it keeps on this Mac. Your mail stays in Gmail, and Fax loads it again when you need it.", "Clear")
+    }
+}
+
+pub fn update(mut s: fax.app.State, m: Msg) needs { fax.app.World } {
+    match m {
+        .Ask(q) => {
+            // Clear keeps the queue of a session, but not that of a file.
+            let drops = q == .SignOut || (q == .ClearLocalMail && !s.signed_in())
+            s.storage.lost = if q == .RemoveClient { fax.storage.waiting_everywhere(s).line() } else if drops { fax.storage.waiting(s).line() } else { .None }
+            s.question = .Some(q)
+        }
+        .Cancel => s.question = .None
+        .Confirm => {
+            let .Some(q) = s.question.take() else { return }
+            match q {
+                .SignOut => fax.account_ui.sign_out(mut s)
+                .RemoveClient => fax.setup.remove_client(mut s)
+                .RemoveJevKey => fax.setup.remove_jev(mut s)
+                .ClearLocalMail => fax.storage.clear(mut s)
+            }
+        }
+    }
+}
+
+/// The width of the texts.
+const TEXT: f32 = 406.0
+
+pub fn draw(s: fax.app.State, q: Question, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    let (title, body, action) = texts(s, q)
+    let lost = s.storage.lost
+    fax.control.dialog(mut v, p, "question", title, fax.control.Frame {}, .Question(.Cancel), { mut v, p =>
+        v.key(.Enter, ui.Mods {}, .Question(.Confirm))
+        v.col("text", ui.Box { w: .Fill, h: .Hug, gap: 12.0, pad: ui.Insets { left: 16.0, right: 16.0, top: 14.0, bottom: 12.0 } }) { mut v =>
+            fax.draw.text(mut v, "title", title, fax.draw.Ink { color: p.text, face: ui.FACE_SEMIBOLD })
+            v.col("body", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                fax.control.paragraph(mut v, "text", body, p.text_secondary, 14.0, ui.FACE_REGULAR, TEXT)
+                if lost is .Some(line) { fax.control.paragraph(mut v, "lost", "$line. Fax drops them.", p.destructive_text, 14.0, ui.FACE_REGULAR, TEXT) }
+            }
+        }
+        fax.control.footer(mut v, p, { mut v =>
+            fax.control.button(mut v, p, "cancel", fax.control.Button { label: "Cancel", look: .Ghost }, .Question(.Cancel))
+            fax.control.button(mut v, p, "confirm", fax.control.Button { label: action.clone(), look: .Destructive }, .Question(.Confirm))
+        })
+    })
+}

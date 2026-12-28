@@ -1,0 +1,156 @@
+namespace fax.ui_invite
+
+/// Berlin in winter.
+priv layer Berlin: std.sys.Clock {
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 1_799_000_000_000_000_000 } }
+    fn zone_offset(_at: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 3600 }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+const TEXT: str = "BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:u1@example.com\r\nSUMMARY:Planning\r\nDTSTART:20270312T090000Z\r\nORGANIZER;CN=Theo Brandt:mailto:theo@example.com\r\nATTENDEE;CN=Theo Brandt;PARTSTAT=ACCEPTED:mailto:theo@example.com\r\nATTENDEE;CN=Alex Morgan;PARTSTAT=NEEDS-ACTION:mailto:alex@example.com\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+
+fn invite(method: str) -> fax.ics.Invite {
+    match try fax.ics.parse(std.bytes.of_str(TEXT.replace("METHOD:REQUEST", method))) { .Ok(i) => i.clone(), .Err(_) => fax.ics.Invite {} }
+}
+
+fn event(answer: fax.ics.Answer) -> Option<Lookup> { .Some(.Found(.Event(fax.calendar.Event { id: "e", email: "alex@example.com", answer }))) }
+
+fn day(d: u8) -> std.time.Date { std.time.Date { year: 2027, month: std.time.Month(1), day: std.time.Day(d) } }
+fn wall(d: u8, h: u8, m: u8) -> std.time.DateTime { fax.ics.clock(day(d), h, m, 0) }
+/// 14 January 2027 in Berlin.
+fn at(h: u8, m: u8) -> i64 { fax.ics.seconds(wall(14, h, m)) - 3600 }
+
+fn item(uid: str, title: str, span: fax.calendar.Span) -> fax.calendar.Item { fax.calendar.Item { uid: uid.clone(), title: title.clone(), span, free: false } }
+fn timed(title: str, from: i64, to: i64) -> fax.calendar.Item { item("$title@example.com", title, .Time(from, to)) }
+fn kind(all: Vec<Row>, title: str) -> Option<Kind> {
+    for r in all { if r.title == title { return .Some(r.kind) } }
+    .None
+}
+fn shown(all: Vec<Row>) -> Vec<str> { all.map({ r => "${r.time} ${r.title}" }) }
+
+test "the invite span uses the instant and a floating time is local" {
+    provide { Berlin } {
+        let utc: fax.ics.When = .Utc(at(10, 0))
+        let end: fax.ics.When = .Zoned { at: at(11, 30), wall: wall(14, 10, 0), zone: "Europe/Berlin" }
+        assert invite_span(.Some(utc.clone()), .Some(end.clone())) == .Some(.Time(at(10, 0), at(11, 30)))
+        assert invite_span(.Some(.Local { wall: wall(14, 10, 0), zone: .None }), .None) == .Some(.Time(at(10, 0), at(10, 0)))
+        // A zone without an offset has no instant.
+        assert invite_span(.Some(.Local { wall: wall(14, 10, 0), zone: .Some("Somewhere") }), .None) is .None
+        // An end before the start is the start.
+        assert invite_span(.Some(end), .Some(utc)) == .Some(.Time(at(11, 30), at(11, 30)))
+        // Whole days: the end date is the day after the last day.
+        assert invite_span(.Some(.Date(day(14))), .None) == .Some(.Days(day(14), day(15)))
+        assert invite_span(.Some(.Date(day(14))), .Some(.Date(day(16)))) == .Some(.Days(day(14), day(16)))
+        assert invite_span(.None, .None) is .None
+    }
+}
+
+test "the day of the agenda is the local day of the start" {
+    provide { Berlin } {
+        let late = fax.ics.seconds(wall(14, 23, 30)) - 3600
+        assert agenda_day(.Time(late, late)) == day(14) && agenda_day(.Time(late + 3600, late + 3600)) == day(15)
+        assert agenda_day(.Days(day(14), day(16))) == day(14)
+        assert day_bounds(day(14)) == (at(0, 0), at(0, 0) + DAY)
+    }
+}
+
+test "the agenda is in order with whole days first and the invite marked" {
+    provide { Berlin } {
+        let items: Vec<fax.calendar.Item> = [
+            timed("Daily standup", at(8, 30), at(8, 45))
+            item("freeze@example.com", "Release freeze", .Days(day(13), day(16)))
+            timed("Retro", at(15, 0), at(16, 0))
+            // The event of the invite itself shows once, as the invite.
+            item("u1@example.com", "Planning (calendar copy)", .Time(at(10, 0), at(11, 30)))
+            // Events of other days do not show.
+            item("y@example.com", "Yesterday", .Days(day(13), day(14)))
+            timed("Tomorrow", at(0, 0) + DAY, at(1, 0) + DAY)
+        ]
+        let agenda = rows(items, "u1@example.com", "Planning", .Time(at(10, 0), at(11, 30)))
+        assert shown(agenda) == ["All day Release freeze", "08:30 Daily standup", "10:00 Planning", "15:00 Retro"]
+        assert agenda.map({ r => r.kind }) == [.Other, .Other, .Invite, .Other]
+    }
+}
+
+test "an overlap is a conflict and an event that ends at the start is not" {
+    provide { Berlin } {
+        let free = item("free@example.com", "Free and inside", .Time(at(10, 0), at(11, 0)))
+        free.free = true
+        let items: Vec<fax.calendar.Item> = [
+            timed("Ends at the start", at(9, 0), at(10, 0)), timed("Starts at the end", at(11, 30), at(12, 0))
+            timed("Overlaps the end", at(11, 0), at(12, 0)), timed("Inside", at(10, 15), at(10, 45))
+            timed("Around", at(9, 0), at(13, 0)), free, timed("No length inside", at(10, 30), at(10, 30))
+        ]
+        let agenda = rows(items, "u1@example.com", "Planning", .Time(at(10, 0), at(11, 30)))
+        for title in ["Ends at the start", "Starts at the end", "Free and inside"] { assert kind(agenda, title) == .Some(.Other) }
+        for title in ["Overlaps the end", "Inside", "Around", "No length inside"] { assert kind(agenda, title) == .Some(.Conflict) }
+        // An invite without an end is one instant: an event that holds it is a conflict.
+        let point = rows(items, "u1@example.com", "Planning", .Time(at(10, 0), at(10, 0)))
+        assert kind(point, "Ends at the start") == .Some(.Other) && kind(point, "Around") == .Some(.Conflict) && kind(point, "Inside") == .Some(.Other)
+    }
+}
+
+test "an event from the day before starts at midnight and a whole day invite has no conflict" {
+    provide { Berlin } {
+        let night = item("n@example.com", "Night shift", .Time(at(0, 0) - 7200, at(9, 0)))
+        let agenda = rows([night.clone()], "u1@example.com", "Planning", .Time(at(8, 0), at(9, 0)))
+        assert agenda[0] == Row { time: "00:00", title: "Night shift", kind: .Conflict }
+        let whole = rows([night.clone()], "u1@example.com", "Offsite", .Days(day(14), day(15)))
+        assert shown(whole) == ["All day Offsite", "00:00 Night shift"] && whole[1].kind == .Other
+    }
+}
+
+test "the times of google calendar place a zone without rules" {
+    let local: Option<fax.ics.When> = .Some(.Local { wall: wall(14, 8, 30), zone: .Some("Eastern Standard Time") })
+    assert placed(local, .Some(7)) == .Some(.Zoned { at: 7, wall: wall(14, 8, 30), zone: "Eastern Standard Time" })
+    // Without the event in the calendar, the time stays as it is.
+    assert placed(local, .None) == local
+    let floating: Option<fax.ics.When> = .Some(.Local { wall: wall(14, 8, 30), zone: .None })
+    assert placed(floating, .Some(7)) == floating && placed(.None, .Some(7)) is .None
+}
+
+test "only a request has buttons and a cancel has a note" {
+    let found = event(.NeedsAction)
+    assert answering(invite("METHOD:REQUEST"), .Some(true), found) == .Some(.Buttons(.NeedsAction))
+    assert answering(invite("METHOD:CANCEL"), .Some(true), found) == .Some(.Note(CANCELLED.clone()))
+    for method in ["METHOD:REPLY", "METHOD:PUBLISH", "X-NONE:1"] { assert answering(invite(method), .Some(true), found) is .None }
+}
+
+fn note(on: bool, l: Option<Lookup>) -> Option<Answering> { answering(invite("METHOD:REQUEST"), .Some(on), l) }
+
+test "a card without the answer control says why" {
+    let request = invite("METHOD:REQUEST")
+    assert note(false, event(.Accepted)) == .Some(.Note(SIGN_IN.clone())) && note(false, .None) == .Some(.Note(SIGN_IN.clone()))
+    assert note(true, .Some(.Found(.Missing))) == .Some(.Note(MISSING.clone()))
+    assert note(true, .Some(.Looking)) == note(true, .None)
+    assert note(true, .Some(.Failed(.Http(403, "accessNotConfigured")))) == .Some(.Note(API_OFF.clone()))
+    let failures: Vec<fax.calendar.Failure> = [.Network, .Http(403, "insufficientPermissions"), .Auth, .Parse("eof")]
+    for f in failures { assert note(true, .Some(.Failed(f.clone()))) == .Some(.Note(NOT_REACHED.clone())) }
+    assert answering(fax.ics.Invite { instance: true, ..request.clone() }, .Some(true), event(.Accepted)) is .Some(.Note(_))
+    assert answering(fax.ics.Invite { uid: "", ..request.clone() }, .Some(true), event(.Accepted)) is .Some(.Note(_))
+}
+
+test "the guests have the organizer once first and the answer of the user from the calendar" {
+    let request = invite("METHOD:REQUEST")
+    assert guests(request, "alex@example.com", .None) == ([Guest { name: "Theo Brandt", answer: .Accepted, organizer: true }, Guest { name: "Alex Morgan", answer: .NeedsAction }], 0)
+    assert guests(request, "ALEX@example.com", .Some(.Tentative)).0[1].answer == .Tentative
+    request.more = 2
+    for n in 0..7 { request.attendees.push(fax.ics.Person { name: "Guest $n", email: "", answer: .Declined }) }
+    let (people, more) = guests(request, "alex@example.com", .None)
+    assert people.len() == 1 + GUESTS_SHOWN && people[6].name == "Guest 4" && more == 4
+}
+
+fn part(id: str, mime: str) -> fax.gmail.Attachment { fax.gmail.Attachment { part_id: id.clone(), name: "invite.ics", mime_type: mime.clone(), size: 1, body: .Data([]) } }
+
+test "a text calendar part comes before an ics file" {
+    let m = fax.gmail.parse_rfc822("Subject: x\n\nHi")
+    let t = fax.gmail.Thread { id: "t", messages: [m] }
+    assert invite_part(t) is .None
+    t.messages[0].attachments = [part("1", "application/ics"), part("2", "text/calendar")]
+    let .Some((_, a)) = invite_part(t) else { assert false; return }
+    assert a.part_id == "2"
+    t.messages[0].attachments = [part("1", "application/ics")]
+    let .Some((_, a)) = invite_part(t) else { assert false; return }
+    assert a.part_id == "1"
+}

@@ -1,0 +1,382 @@
+/// Updates. Fax asks the GitHub Releases API of its repository for the newest release of the
+/// channel, and offers it when it is newer than the running version. See `docs/updates.md` and
+/// `RELEASING.md`.
+namespace fax.update
+
+/// The version of this app.
+pub const VERSION: str = "0.12.0"
+
+/// The latest release that is not a draft and not a pre-release.
+const LATEST: str = "https://api.github.com/repos/dlhck/fax/releases/latest"
+/// The last releases, with the pre-releases. GitHub gives the new ones first. The list has more
+/// than one entry, because the first one can be a draft or a fix of an old version.
+const RECENT: str = "https://api.github.com/repos/dlhck/fax/releases?per_page=20"
+/// The release page of a version. The app opens only links with this prefix.
+const PAGES: str = "https://github.com/dlhck/fax/releases/tag/"
+/// The files of a release. The app downloads only from this prefix.
+const DOWNLOADS: str = "https://github.com/dlhck/fax/releases/download/"
+pub const ARCHIVE: str = "Fax.tar.gz"
+pub const SIGNATURE: str = "Fax.tar.gz.sig"
+/// The maximum size of a download.
+const ARCHIVE_LIMIT: u64 = 157_286_400
+const SIGNATURE_LIMIT: u64 = 1024
+/// The seconds that one check can take.
+const TIMEOUT: u32 = 15
+/// The seconds that one download can take.
+const DOWNLOAD_TIMEOUT: u32 = 300
+/// The public key of the release key, as 64 hex characters. A build without it offers no install.
+const PUBLIC_KEY: str = ""
+/// The automatic check runs at the start and then after this time, in seconds.
+pub const EVERY: i64 = 86_400
+
+/// Why an install did not work. The text goes to the user.
+@derive(Eq, Show)
+pub struct Problem { pub text: str }
+
+/// The check failed in a way that the user must not see: the repository is private or has no
+/// release (GitHub answers 404).
+@derive(Eq, Show, Copy)
+pub struct Quiet {}
+
+/// What macOS says about a path and `std.sys.Fs` does not.
+pub shareable service Access {
+    /// True when this process can write to `path` (`access` with `W_OK`).
+    fn writable(path: str) -> bool
+    /// True when the user of this process owns `path`. It must not follow a link.
+    fn own(path: str) -> bool
+}
+
+/// The user owns nothing, and Fax can write nowhere.
+pub layer Access.None: Access { fn writable(_path: str) -> bool { false } fn own(_path: str) -> bool { false } }
+
+pub layer Access.Mac: Access needs { Paths } {
+    fn writable(path: str) -> bool { Paths.writable(path) == 1 }
+    fn own(path: str) -> bool { Paths.own(path) == 1 }
+}
+
+/// The C functions of `native_mac.m`.
+priv shareable extern service Paths {
+    fn writable(path: [u8]) -> i32 = "fax_path_writable"
+    fn own(path: [u8]) -> i32 = "fax_path_own"
+}
+
+/// Which releases the check offers.
+@derive(Eq, Show, Copy)
+pub enum Channel {
+    /// Full releases only.
+    Stable,
+    /// Full releases and previews.
+    Preview,
+}
+
+/// The last part of a version. The order of the variants is the order of the versions:
+/// `1.2.3-preview.4` comes before `1.2.3`.
+@derive(Eq, Ord, Show, Copy)
+enum Stage { Preview(u64), Full }
+
+/// A semantic version: `MAJOR.MINOR.PATCH`, or `MAJOR.MINOR.PATCH-preview.N`.
+@derive(Eq, Ord, Show, Copy)
+pub struct Version { major: u64, minor: u64, patch: u64, stage: Stage }
+
+/// Digits without a leading zero.
+fn number(text: str) -> Option<u64> {
+    if text.is_empty() || text.len > 1 && text.starts_with("0") { return .None }
+    for b in std.bytes.of_str(text) { if !fax.text.is_digit(b) { return .None } }
+    let n: Option<u64> = try std.num.parse_u64(text)
+    n
+}
+
+/// Parses `1.2.3` or `v1.2.3`, with or without `-preview.4`. Build metadata (`+…`) has no effect
+/// on the order, so it goes. Another pre-release part gives `.None`. The release workflow accepts
+/// the same tags.
+pub fn Version.parse(text: str) -> Option<Version> {
+    let core = fax.text.strip_prefix(text, "v") ?? text.clone()
+    if fax.text.split_once(core, "+") is .Some((before, build)) {
+        if build.is_empty() { return .None }
+        core = before.clone()
+    }
+    let stage: Stage = .Full
+    if fax.text.split_once(core, "-") is .Some((before, after)) {
+        stage = .Preview(number(fax.text.strip_prefix(after, "preview.")?)?)
+        core = before.clone()
+    }
+    let parts: Vec<u64> = []
+    for part in core.split(".") { parts.push(number(part)?) }
+    if parts.len() != 3 { return .None }
+    .Some(Version { major: parts[0], minor: parts[1], patch: parts[2], stage })
+}
+
+/// The next minor version. Demo mode offers it.
+pub fn Version.next_minor(v: Version) -> Version { Version { major: v.major, minor: v.minor + 1, patch: 0, stage: .Full } }
+
+/// The first preview of this version. Demo mode offers it.
+pub fn Version.first_preview(v: Version) -> Version { Version { major: v.major, minor: v.minor, patch: v.patch, stage: .Preview(1) } }
+
+pub fn Version.is_preview(v: Version) -> bool { v.stage != .Full }
+
+pub fn Version.text(v: Version) -> str {
+    let core = "${v.major}.${v.minor}.${v.patch}"
+    match v.stage { .Preview(n) => "$core-preview.$n", .Full => core }
+}
+
+/// The version of this build. A version that Fax does not read is the newest one, so that no
+/// update is newer. A test makes sure that `VERSION` parses.
+pub fn running() -> Version {
+    Version.parse(VERSION) ?? Version { major: std.u64.MAX, minor: 0, patch: 0, stage: .Full }
+}
+
+/// The fields of a release that Fax reads. The text of the release is hostile input, so Fax does
+/// not read it.
+@derive(std.Json)
+pub struct Release {
+    tag_name: str
+    html_url: str
+    draft: bool = false
+    prerelease: bool = false
+    assets: Vec<Asset> = []
+}
+
+@derive(std.Json)
+struct Asset { name: str, browser_download_url: str }
+
+/// A release that is newer than the running version.
+@derive(Eq, Show)
+pub struct Update {
+    pub version: Version
+    /// The tag without its `v`, as the release key signs it.
+    pub signed_version: str
+    /// The release page on GitHub.
+    pub page: str
+    /// The URLs of the archive and of its signature, when the release has both.
+    pub files: Option<(str, str)>
+}
+
+/// The URL of the file `name` of the release, if the release has it at the correct place.
+fn asset_url(release: Release, name: str) -> Option<str> {
+    let url = "$DOWNLOADS${release.tag_name}/$name"
+    for a in release.assets { if a.name == name && a.browser_download_url == url { return .Some(url) } }
+    .None
+}
+
+/// The update in `release`, if `channel` has it and it is newer than `current`.
+pub fn offer(release: Release, channel: Channel, current: Version) -> Option<Update> {
+    let version = Version.parse(release.tag_name)?
+    // The mark of GitHub must agree with the tag. So a full release that is marked as a pre-release
+    // later is on no channel.
+    if release.draft || release.prerelease != version.is_preview() { return .None }
+    if version.is_preview() && channel == .Stable { return .None }
+    // The link opens in the browser, so it must be the page of this tag.
+    if release.html_url != "$PAGES${release.tag_name}" { return .None }
+    if version <= current { return .None }
+    let files: Option<(str, str)> = .None
+    if asset_url(release, ARCHIVE) is .Some(a) && asset_url(release, SIGNATURE) is .Some(s) { files = .Some((a.clone(), s.clone())) }
+    let signed_version = fax.text.strip_prefix(release.tag_name, "v") ?? release.tag_name.clone()
+    .Some(Update { version, signed_version, page: release.html_url.clone(), files })
+}
+
+/// The newest update in `releases`.
+fn newest(releases: [Release], channel: Channel, current: Version) -> Option<Update> {
+    let best: Option<Update> = .None
+    for r in releases {
+        if offer(r, channel, current) is .Some(u) && !(best is .Some(b) && b.version > u.version) { best = .Some(u.clone()) }
+    }
+    best
+}
+
+/// The `User-Agent` of each update request: the app name and the version only.
+fn user_agent() -> str { "Fax/$VERSION" }
+
+/// Asks GitHub for the newest release of `channel`. Blocks. The request has no token, no account
+/// data and no identifier of the user or the Mac.
+pub fn check(channel: Channel) -> Option<Update> needs { fax.os.Http, std.sys.Clock } fails { fax.net.Error, Quiet } {
+    let headers: Vec<(str, str)> = [("User-Agent", user_agent()), ("Accept", "application/vnd.github+json"), ("X-GitHub-Api-Version", "2022-11-28")]
+    let url = if channel == .Stable { LATEST } else { RECENT }
+    let reply = fax.net.send(fax.os.Request { url, headers, timeout_s: TIMEOUT })?
+    if reply.status == 404 { fail Quiet {} }
+    if reply.status < 200 || reply.status > 299 { fail fax.net.Error.Other("HTTP ${reply.status}: ${reply.body.trim()}") }
+    let releases: Option<Vec<Release>> = .None
+    if channel == .Stable {
+        let one: Option<Release> = try std.json.decode<Release>(reply.body)
+        if one is .Some(r) { releases = .Some([r.clone()]) }
+    } else {
+        releases = try std.json.decode<Vec<Release>>(reply.body)
+    }
+    let .Some(list) = releases else { fail fax.net.Error.Parse }
+    newest(list, channel, running())
+}
+
+/// The public key of this build, or `.None` without a key.
+pub fn public_key() -> Option<[u8; 32]> { parse_key(PUBLIC_KEY) }
+
+/// The app bundle of an executable at `Fax.app/Contents/MacOS/Fax`.
+fn bundle_of(exe: str) -> Option<str> {
+    let end = fax.text.rfind(exe, "/")?
+    let app = fax.text.strip_suffix(exe[0..end], "/Contents/MacOS")?
+    // A name that is only `.app` has no extension.
+    if !app.ends_with(".app") || app.ends_with("/.app") || app == ".app" { return .None }
+    .Some(app)
+}
+
+/// The bundle that an update replaces, or the reason why Fax cannot replace it. Then the notice
+/// offers the release page only.
+pub fn target() -> str needs { std.sys.Process, Access } fails { Problem } {
+    if public_key() is .None { fail Problem { text: "This build has no update key." } }
+    let exe: Option<str> = try std.sys.Process.self_path()
+    let .Some(path) = exe else { fail Problem { text: "Fax cannot find its app." } }
+    replaceable(path)?
+}
+
+fn replaceable(exe: str) -> str needs { Access } fails { Problem } {
+    let .Some(app) = bundle_of(exe) else { fail Problem { text: "Fax does not run from an app bundle." } }
+    // App Translocation runs a downloaded app from a read-only copy.
+    if app.contains("/AppTranslocation/") { fail Problem { text: "Fax runs from a read-only place. Move it to Applications." } }
+    let folder: Option<str> = try std.path.parent(app)
+    let .Some(parent) = folder else { fail Problem { text: "Fax cannot find its folder." } }
+    if !Access.writable(parent) || !Access.writable(app) { fail Problem { text: "Fax cannot write to its folder." } }
+    app
+}
+
+/// Downloads, verifies and puts in the new version. Blocks. Returns the path of the app for the
+/// restart. Each failure keeps the running version in place.
+///
+/// Fax writes the new app itself, so it gets no `com.apple.quarantine` attribute. Fax never sets
+/// or removes that attribute on a file.
+pub fn install(update: Update) -> str needs { fax.os.LimitedHttp, std.sys.Fs, std.sys.Process, std.sys.Random, Access } fails { Problem } {
+    if update.version <= running() { fail Problem { text: "Fax ${update.version.text()} is not newer than this version" } }
+    let .Some(key) = public_key() else { fail Problem { text: "This build has no update key" } }
+    let app = target()?
+    install_at(app, key, update)?
+    app
+}
+
+fn install_at(app: str, key: [u8; 32], update: Update) needs { fax.os.LimitedHttp, std.sys.Fs, std.sys.Process, std.sys.Random, Access } fails { Problem } {
+    let .Some((archive_url, signature_url)) = update.files else { fail Problem { text: "The release has no signed archive" } }
+    let archive = fetch(archive_url, ARCHIVE_LIMIT)?
+    let signature: Option<str> = try std.text.from_utf8_slice(fetch(signature_url, SIGNATURE_LIMIT)?)
+    if !verify(key, update.signed_version, archive, signature ?? "") { fail Problem { text: "The signature of the update is not valid" } }
+    let folder: Option<str> = try std.path.parent(app)
+    let .Some(parent) = folder else { fail Problem { text: "Fax cannot find its folder" } }
+    remove_stale(parent)
+    let staging = private_dir(parent)?
+    let result = try put_in(app, staging, archive, update.signed_version)
+    let _done: Option<()> = try std.sys.Fs.remove_tree(staging)
+    if result is .Err(e) { fail Problem { text: e.text.clone() } }
+}
+
+/// Extracts `archive` into `staging`, checks the new app and replaces `app` with it.
+fn put_in(app: str, staging: str, archive: [u8], version: str) needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    let new = extract(archive, staging)?
+    let (new_version, new_id) = bundle_info(new)?
+    let (_, id) = bundle_info(app)?
+    if new_version != version { fail Problem { text: "The update has version $new_version, not $version" } }
+    if new_id != id { fail Problem { text: "The update has another bundle id" } }
+    check_code_signature(app, new)?
+    replace(app, new)?
+}
+
+/// A new directory with a random name and mode 0700. It fails if the name exists.
+fn private_dir(parent: str) -> str needs { std.sys.Fs, std.sys.Random } fails { Problem } {
+    let random: Option<Vec<u8>> = try std.sys.Random.bytes(8)
+    let .Some(bytes) = random else { fail Problem { text: "Fax cannot make a random name" } }
+    let dir = std.path.join(parent, ".fax-update-${hex(bytes)}")
+    let made = try std.sys.Fs.create_dir_mode(dir, 0o700)
+    if made is .Err(_) { fail Problem { text: "Fax cannot write to $parent" } }
+    dir
+}
+
+/// Removes the staging directories of earlier runs: directories, not links, that this user owns.
+fn remove_stale(parent: str) needs { std.sys.Fs, Access } {
+    let list: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(parent)
+    for e in list ?? [] {
+        if !e.name.starts_with(".fax-update-") { continue }
+        let path = std.path.join(parent, e.name)
+        let stat: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+        if stat is .Some(s) && s.kind is .Dir && Access.own(path) { let _done: Option<()> = try std.sys.Fs.remove_tree(path) }
+    }
+}
+
+/// Downloads `url`, at most `limit` bytes.
+fn fetch(url: str, limit: u64) -> Vec<u8> needs { fax.os.LimitedHttp } fails { Problem } {
+    let request = fax.os.Request { url: url.clone(), headers: [("User-Agent", user_agent())], timeout_s: DOWNLOAD_TIMEOUT }
+    let reply = match try fax.os.LimitedHttp.send(request, limit, true) {
+        .Ok(r) => r,
+        .Err(_) => fail Problem { text: "The download failed or is too large" },
+    }
+    if reply.status != 200 { fail Problem { text: "The download failed: HTTP ${reply.status}" } }
+    if reply.body.len() > limit { fail Problem { text: "The download failed or is too large" } }
+    reply.body.clone()
+}
+
+fn codesign(args: [str]) -> std.sys.Output needs { std.sys.Process } fails { Problem } {
+    let command = std.sys.command("/usr/bin/codesign")
+    for a in args { command.args.push(a.clone()) }
+    match try std.sys.Process.run_status(command) {
+        .Ok(output) => output,
+        .Err(_) => fail Problem { text: "Fax cannot check the code signature of the update" },
+    }
+}
+
+/// The macOS check of the new app: an intact bundle with a valid signature. The trust in an update
+/// comes from the release signature, not from this check. A release has a Developer ID signature
+/// with a Team ID, and then the new app must have the same one. 0.10.1 and older have an ad-hoc
+/// signature without it.
+fn check_code_signature(app: str, new: str) needs { std.sys.Process } fails { Problem } {
+    let shown = codesign(["-d", "--verbose=2", app.clone()])?
+    let args: Vec<str> = ["--verify", "--strict", "--deep"]
+    if team_id(shown.stderr) is .Some(team) { args.push("-R=anchor apple generic and certificate leaf[subject.OU] = \"$team\"") }
+    args.push(new.clone())
+    let checked = codesign(args)?
+    if !(checked.status is .Code { code } && code == 0) { fail Problem { text: "macOS does not accept the code signature of the update" } }
+}
+
+/// The Team ID in the output of `codesign -d`. Only 10 letters and digits.
+fn team_id(output: str) -> Option<str> {
+    for line in output.split("\n") {
+        let .Some(value) = fax.text.strip_prefix(line, "TeamIdentifier=") else { continue }
+        let team = value.trim()
+        if team.len != 10 { return .None }
+        for b in std.bytes.of_str(team) { if !fax.text.is_alnum(b) { return .None } }
+        return .Some(team.clone())
+    }
+    .None
+}
+
+/// Puts the bundle at `new` in the place of `app`. Where the volume can, the two swap in one step,
+/// and `new` then holds the old app. Else the old app moves next to `new` and comes back when the
+/// second step fails.
+fn replace(app: str, new: str) needs { std.sys.Fs } fails { Problem } {
+    let swapped = try std.sys.Fs.exchange(new, app)
+    let .Err(e) = swapped else { return }
+    if e.kind is .Invalid || e.kind is .Other { code } && code == std.os.ENOTSUP { return move_in(app, new)? }
+    fail Problem { text: "Fax cannot put in the update: ${e.kind.message()}" }
+}
+
+fn move_in(app: str, new: str) needs { std.sys.Fs } fails { Problem } {
+    let old = std.path.join(std.path.parent(new) ?? "/", "Fax-old.app")
+    let moved = try std.sys.Fs.rename(app, old)
+    if moved is .Err(e) { fail Problem { text: "Fax cannot move the old version: ${e.kind.message()}" } }
+    let placed = try std.sys.Fs.rename(new, app)
+    let .Err(e) = placed else { return }
+    let back = try std.sys.Fs.rename(old, app)
+    if back is .Err(_) { fail Problem { text: "Fax could not put the old version back" } }
+    fail Problem { text: "Fax cannot put in the update: ${e.kind.message()}" }
+}
+
+/// Waits for the end of the process `$1`, or for 30 s.
+const WAIT: str = "i=0; while kill -0 \"$$1\" 2>/dev/null && [ $$i -lt 150 ]; do sleep 0.2; i=$$((i + 1)); done; exec /usr/bin/open \"$$2\""
+
+/// Starts the app at `app` after this process ends, or after 30 s. The pid and the path go to the
+/// shell as arguments, never into the script.
+pub fn relaunch(app: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let command = std.sys.command("/bin/sh")
+    for a in ["-c", WAIT, "sh", "${std.sys.Process.pid()}", app.clone()] { command.args.push(a.clone()) }
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: false })?
+    match child.detach() {
+        .Ok(_) => (),
+        .Err(e) => {
+            let std.sys.IoDetachError { child: left, error } = move e
+            std.sys.IoChild.abort(move left)
+            fail error
+        },
+    }
+}

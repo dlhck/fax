@@ -1,0 +1,157 @@
+namespace fax.reply
+
+const ME: str = "me@example.com"
+
+fn message(from: (str, str), to: str, cc: str) -> fax.gmail.Message {
+    fax.gmail.Message {
+        id: "m", from_name: from.0.clone(), from_email: from.1.clone(), to: to.clone(), cc: cc.clone(), subject: "Plan"
+        body: "Line one\nLine two\n\nLast <b>line</b>", rfc_id: "<m@example.com>"
+    }
+}
+
+fn emails(list: Vec<fax.compose.Recipient>) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in list { out.push(r.email.clone()) }
+    out
+}
+
+test "reply all goes to the sender and the other recipients" {
+    let m = message(("Ann", "ann@example.com"), "Me <ME@example.com>, Bob <bob@example.com>, ann@example.com"
+        "Cy <cy@example.com>, me@example.com, bob@example.com")
+    let (to, cc) = recipients(m, [ME], .ReplyAll)
+    assert emails(to) == ["ann@example.com", "bob@example.com"] && emails(cc) == ["cy@example.com"]
+    assert to[0].name == "Ann"
+}
+
+test "Reply-To replaces the sender" {
+    let m = message(("Ann", "ann@example.com"), ME, "")
+    m.reply_to = "Team <team@example.com>, ops@example.com"
+    let (to, cc) = recipients(m, [ME], .Reply)
+    assert emails(to) == ["team@example.com", "ops@example.com"] && cc.is_empty()
+    assert emails(recipients(m, [ME], .ReplyAll).0) == ["team@example.com", "ops@example.com"]
+}
+
+test "a reply to the own message goes to its recipients" {
+    let m = message(("Me", ME), "Ann <ann@example.com>, bob@example.com", "cy@example.com")
+    let (to, cc) = recipients(m, [ME], .Reply)
+    assert emails(to) == ["ann@example.com", "bob@example.com"] && cc.is_empty()
+    let (all_to, all_cc) = recipients(m, [ME], .ReplyAll)
+    assert emails(all_to) == ["ann@example.com", "bob@example.com"] && emails(all_cc) == ["cy@example.com"]
+    // A note to self.
+    assert emails(recipients(message(("Me", ME), ME, ""), [ME], .ReplyAll).0) == [ME]
+}
+
+test "a reply does not go to the other recipients" {
+    let m = message(("Ann", "ann@example.com"), "me@example.com, bob@example.com", "cy@example.com")
+    let (to, cc) = recipients(m, [ME], .Reply)
+    assert emails(to) == ["ann@example.com"] && cc.is_empty()
+    let (none_to, none_cc) = recipients(m, [ME], .Forward)
+    assert none_to.is_empty() && none_cc.is_empty()
+}
+
+test "subjects get one prefix" {
+    assert subject(.Reply, "Plan") == "Re: Plan"
+    assert subject(.ReplyAll, "RE: Plan") == "RE: Plan"
+    assert subject(.Forward, "Re: Plan") == "Fwd: Re: Plan"
+    assert subject(.Forward, "Fwd: Plan") == "Fwd: Plan"
+    assert subject(.Forward, "FW: Plan") == "FW: Plan"
+}
+
+test "the date is the date of Gmail" {
+    provide { std.sys.Clock.Fixed } {
+        assert date(1796033700000) == "Mon, Nov 30, 2026 at 10:15 AM"
+        assert date(0) == "Thu, Jan 1, 1970 at 12:00 AM"
+        assert date(45240000) == "Thu, Jan 1, 1970 at 12:34 PM"
+    }
+}
+
+test "a reply quotes the original with prefixes" {
+    provide { std.sys.Clock.Fixed } {
+        let quote = Quote.new(message(("Ann <Lee>", "ann@example.com"), ME, ""), .Reply)
+        assert quote.html == "<p>Line one<br>Line two</p><p>Last &lt;b&gt;line&lt;/b&gt;</p>"
+        assert quote.head_text == "On Thu, Jan 1, 1970 at 12:00 AM Ann <Lee> <ann@example.com> wrote:"
+        assert quote.head_html.ends_with(" Ann &lt;Lee&gt; &lt;<a href=\"mailto:ann@example.com\">ann@example.com</a>&gt; wrote:")
+        let (text, html) = quote.wrap("<p>x</p>", "Line one\n\nLine two")
+        assert text == "\n\n${quote.head_text}\n\n> Line one\n>\n> Line two"
+        assert html.starts_with("<br><div class=\"gmail_quote\"><div dir=\"ltr\" class=\"gmail_attr\">On ")
+        assert html.ends_with("wrote:<br></div><blockquote class=\"gmail_quote\" style=\"margin:0px 0px 0px 0.8ex;border-left:1px solid rgb(204,204,204);padding-left:1ex\"><p>x</p></blockquote></div>")
+    }
+}
+
+test "a forward has the header block" {
+    provide { std.sys.Clock.Fixed } {
+        let quote = Quote.new(message(("Ann", "ann@example.com"), "Me <me@example.com>", "bob@example.com"), .Forward)
+        assert quote.head_text.lines() == [
+            "---------- Forwarded message ---------", "From: Ann <ann@example.com>", "Date: Thu, Jan 1, 1970 at 12:00 AM"
+            "Subject: Plan", "To: Me <me@example.com>", "Cc: <bob@example.com>"
+        ]
+        assert quote.head_html.contains("From: <strong class=\"gmail_sendername\" dir=\"auto\">Ann</strong> <span dir=\"auto\">&lt;ann@example.com&gt;</span><br>")
+        let (text, html) = quote.wrap("<p>x</p>", "x")
+        assert text == "\n\n${quote.head_text}\n\n\nx"
+        assert html.ends_with("<br></div><br><br><p>x</p></div>") && !html.contains("blockquote")
+        // Without Cc, the block has no Cc line.
+        assert !Quote.new(message(("Ann", "ann@example.com"), ME, ""), .Forward).head_text.contains("Cc:")
+    }
+}
+
+test "an HTML mail quotes its HTML" {
+    provide { std.sys.Clock.Fixed } {
+        let m = message(("Ann", "ann@example.com"), ME, "")
+        m.html = .Some("<table><tr><td>Hi</td></tr></table>")
+        assert Quote.new(m, .Reply).html == "<table><tr><td>Hi</td></tr></table>"
+    }
+}
+
+fn part(id: str, name: str, mime_type: str, content_id: Option<str>) -> fax.gmail.Attachment {
+    fax.gmail.Attachment {
+        part_id: id.clone(), name: name.clone(), mime_type: mime_type.clone(), size: 2000
+        content_id: content_id.clone(), inline: content_id is .Some(_), body: .Id("x")
+    }
+}
+
+fn names(m: fax.gmail.Message, quote: Quote) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in forwarded_attachments(m, quote) { out.push(a.name.clone()) }
+    out
+}
+
+test "a forward carries the files and the images that the quote does not show" {
+    provide { std.sys.Clock.Fixed } {
+        let m = message(("Ann", "ann@example.com"), ME, "")
+        m.html = .Some("<img src=\"cid:logo@x\"><img src=\"cid:big@x\">")
+        m.attachments = [
+            part("1", "logo.png", "image/png", .Some("logo@x"))
+            part("2", "plan.pdf", "application/pdf", .None)
+            // An inline image that the HTML does not show is a file too.
+            part("3", "chart.png", "image/png", .Some("chart@x"))
+            // An image that did not load for the mail view.
+            part("4", "big.png", "image/png", .Some("big@x"))
+        ]
+        let plain = Quote.new(m, .Forward)
+        assert names(m, plain) == ["logo.png", "plan.pdf", "chart.png", "big.png"]
+        let url = fax.attachments.data_url(std.bytes.of_str("GIF89a....")).get()?
+        let quote = plain.with_images(m) { id =>
+            let found: Option<str> = if id == "logo@x" { .Some(url.clone()) } else { .None }
+            found
+        }
+        assert names(m, quote) == ["plan.pdf", "chart.png", "big.png"]
+        assert quote.html == "<img src=\"$url\"><img src=\"cid:big@x\">"
+    }
+}
+
+test "the images that stay in the quote become parts" {
+    provide { std.sys.Clock.Fixed } {
+        let m = message(("Ann", "ann@example.com"), ME, "")
+        m.html = .Some("<p><img src=\"cid:logo@x\"></p>")
+        let png: Vec<u8> = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x61, 0x62, 0x63]
+        let url = fax.attachments.data_url(png).get()?
+        let quote = Quote.new(m, .Reply).with_images(m) { _id => Option<str>.Some(url.clone()) }
+        let (html, parts) = quote.embed("<p>Hi</p><img src=\"$url\" alt=\"\">")
+        assert html == "<p>Hi</p><img src=\"cid:logo@x\" alt=\"\">"
+        assert parts.len() == 1 && parts[0].content_id == .Some("logo@x")
+        assert parts[0].mime_type == "image/png" && parts[0].data == png
+        // The user removed the quote or the image.
+        let (plain, none) = quote.embed("<p>Hi</p>")
+        assert plain == "<p>Hi</p>" && none.is_empty()
+    }
+}

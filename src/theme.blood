@@ -1,0 +1,643 @@
+/// The colors, sizes and shadows of Fax.
+///
+/// A `Scheme` is a theme that the user can choose. Each one has a light and a dark palette, and
+/// macOS sets which one shows. A palette has one accent (the `brand` colors) that marks the active
+/// and unread items. `Tones` has the colors that differ between the themes. `from_light` and
+/// `from_dark` derive the fills and the edges from them.
+///
+/// The values are OKLCH. `oklch` converts each one to sRGB, as a browser does on an sRGB display:
+/// the channels that are out of gamut are clipped, and each channel is rounded to 8 bits. The
+/// tests check the contrast of each text on each surface.
+namespace fax.theme
+
+/// The system font of macOS, San Francisco. The web views use `-apple-system`.
+pub const FONT: str = ".SystemUIFont"
+/// Only for code.
+pub const MONO: str = "Geist Mono"
+
+/// The base unit of the spacing. It is not a text size, so a change of the text sizes keeps the
+/// spacing. All sizes are in points.
+pub const REM: f32 = 13.0
+
+/// Micro text, such as an initial in an avatar.
+pub const TEXT_MICRO: f32 = 11.0
+/// Small text and keyboard hints.
+pub const TEXT_MINI: f32 = 12.0
+/// The body and UI text.
+pub const TEXT_SMALL: f32 = 14.0
+/// The text of a message, read or written.
+pub const TEXT_REGULAR: f32 = 14.0
+/// The subject of an open thread or a new message.
+pub const TEXT_TITLE: f32 = 22.0
+
+/// The line height of UI text, relative to its size: 14 px text has a 20 px line.
+pub const LINE_RELATIVE: f32 = 20.0 / 14.0
+/// Line height of `TEXT_REGULAR` body text.
+pub const LINE_REGULAR: f32 = 21.0
+
+/// The height of a button and of a text field.
+pub const CONTROL_HEIGHT: f32 = 32.0
+/// The height of a button in a row, a notice or a toolbar, and of an icon button.
+pub const CONTROL_SMALL: f32 = 28.0
+
+/// Rows, icon buttons, tooltips.
+pub const RADIUS_6: f32 = 6.0
+/// Buttons, fields.
+pub const RADIUS_8: f32 = 8.0
+/// Panels, dialogs, popups, notices.
+pub const RADIUS_12: f32 = 12.0
+/// The label picker.
+pub const RADIUS_16: f32 = 16.0
+
+pub const WEIGHT_NORMAL: u32 = 400
+pub const WEIGHT_MEDIUM: u32 = 500
+pub const WEIGHT_SEMIBOLD: u32 = 600
+
+/// The part of the window that its own color covers. The blurred desktop has the rest. The tests
+/// check the text of the sidebar on a black and on a white desktop.
+const WINDOW_TINT: f32 = 0.82
+
+/// A theme.
+@derive(Copy, Eq, Show)
+pub enum Scheme {
+    /// Neutral greys and one blue, from the default theme of T3 Code
+    /// (`packages/shared/src/themePalettes.ts` of `pingdotgg/t3code`, MIT). It is the default.
+    Graphite
+    /// Pink and plum, from the theme "T3 Chat" of the same file.
+    Orchid
+    /// Warm paper, black ink and the blue of the app icon. The neutral colors have the hue of
+    /// paper (85) and little chroma.
+    Paper
+}
+
+pub const SCHEMES: [Scheme; 3] = [.Graphite, .Orchid, .Paper]
+
+/// The name on the settings page.
+pub fn Scheme.label(s: Scheme) -> str {
+    match s { .Graphite => "Graphite", .Orchid => "Orchid", .Paper => "Paper" }
+}
+
+/// The value of `theme` in `config.json`.
+pub fn Scheme.id(s: Scheme) -> str {
+    match s { .Graphite => "graphite", .Orchid => "orchid", .Paper => "paper" }
+}
+
+/// The theme with this id. An unknown id gives the default.
+pub fn scheme_of(id: str) -> Scheme {
+    for s in SCHEMES { if s.id() == id { return s } }
+    .Graphite
+}
+
+/// An OKLCH color: lightness, chroma and hue in degrees.
+@derive(Copy)
+struct Oklch { l: f64, c: f64, h: f64 }
+
+const WHITE: Oklch = Oklch { l: 1.0, c: 0.0, h: 0.0 }
+const BLACK: Oklch = Oklch { l: 0.0, c: 0.0, h: 0.0 }
+
+// The blue of the icon.
+const BRAND_500: Oklch = Oklch { l: 0.71, c: 0.17, h: 243.0 }
+const BRAND_600: Oklch = Oklch { l: 0.6, c: 0.18, h: 247.0 }
+const BRAND_800: Oklch = Oklch { l: 0.46, c: 0.15, h: 250.0 }
+// Ink on paper.
+const NEUTRAL_50: Oklch = Oklch { l: 0.98, c: 0.006, h: 85.0 }
+const NEUTRAL_100: Oklch = Oklch { l: 0.94, c: 0.008, h: 85.0 }
+const NEUTRAL_200: Oklch = Oklch { l: 0.86, c: 0.007, h: 85.0 }
+const NEUTRAL_400: Oklch = Oklch { l: 0.68, c: 0.008, h: 85.0 }
+const NEUTRAL_500: Oklch = Oklch { l: 0.55, c: 0.007, h: 85.0 }
+const NEUTRAL_900: Oklch = Oklch { l: 0.18, c: 0.004, h: 85.0 }
+const NEUTRAL_950: Oklch = Oklch { l: 0.12, c: 0.003, h: 85.0 }
+// The surfaces: paper in light mode, ink in dark mode.
+const PAPER_RAISED: Oklch = Oklch { l: 1.0, c: 0.0, h: 0.0 }
+const PAPER_PANEL: Oklch = Oklch { l: 0.988, c: 0.005, h: 85.0 }
+const PAPER_WINDOW: Oklch = Oklch { l: 0.965, c: 0.008, h: 85.0 }
+const INK_RAISED: Oklch = Oklch { l: 0.24, c: 0.005, h: 85.0 }
+const INK_PANEL: Oklch = Oklch { l: 0.21, c: 0.004, h: 85.0 }
+const DESTRUCTIVE_50: Oklch = Oklch { l: 0.98, c: 0.015, h: 28.0 }
+const DESTRUCTIVE_500: Oklch = Oklch { l: 0.54, c: 0.2, h: 28.0 }
+// The dots of the categories.
+const VIZ_1: Oklch = Oklch { l: 0.6, c: 0.14, h: 262.0 }
+const VIZ_2: Oklch = Oklch { l: 0.66, c: 0.14, h: 155.0 }
+const VIZ_3: Oklch = Oklch { l: 0.57, c: 0.16, h: 300.0 }
+const VIZ_4: Oklch = Oklch { l: 0.73, c: 0.14, h: 75.0 }
+const VIZ_5: Oklch = Oklch { l: 0.61, c: 0.17, h: 18.0 }
+
+/// The color in OKLab: L, a and b.
+fn lab(x: Oklch) -> (f64, f64, f64) {
+    let h = x.h * std.f64.PI / 180.0
+    (x.l, x.c * std.f64.cos(h), x.c * std.f64.sin(h))
+}
+
+/// A channel of linear light in sRGB.
+fn encode(x: f64) -> f64 {
+    if x <= 0.0031308 { 12.92 * x } else { 1.055 * std.f64.pow(x, 1.0 / 2.4) - 0.055 }
+}
+
+/// A channel of sRGB in linear light.
+fn decode(v: f64) -> f64 {
+    if v <= 0.04045 { v / 12.92 } else { std.f64.pow((v + 0.055) / 1.055, 2.4) }
+}
+
+fn channel(linear: f64) -> u8 { std.f64.round(encode(std.f64.clamp(linear, 0.0, 1.0)) * 255.0).to_u8() }
+
+/// The color of a color in OKLab. The matrices are those of CSS Color 4.
+fn of_lab(l: f64, a: f64, b: f64, opacity: f32) -> ui.Color {
+    let l1 = l + 0.3963377774 * a + 0.2158037573 * b
+    let m1 = l - 0.1055613458 * a - 0.0638541728 * b
+    let s1 = l - 0.0894841775 * a - 1.2914855480 * b
+    let l3 = l1 * l1 * l1
+    let m3 = m1 * m1 * m1
+    let s3 = s1 * s1 * s1
+    let r = channel(4.0767416621 * l3 - 3.3077115913 * m3 + 0.2309699292 * s3)
+    let g = channel(-1.2684380046 * l3 + 2.6097574011 * m3 - 0.3413193965 * s3)
+    let bl = channel(-0.0041960863 * l3 - 0.7034186147 * m3 + 1.7076147010 * s3)
+    ui.Color.srgb(r, g, bl, opacity)
+}
+
+/// `color` with alpha.
+fn alpha(color: Oklch, opacity: f32) -> ui.Color {
+    let (l, a, b) = lab(color)
+    of_lab(l, a, b, opacity)
+}
+
+fn solid(color: Oklch) -> ui.Color { alpha(color, 1.0) }
+
+/// `x` with the part `t` of `y`, mixed in OKLab.
+fn mix(x: Oklch, y: Oklch, t: f64) -> ui.Color {
+    let (l1, a1, b1) = lab(x)
+    let (l2, a2, b2) = lab(y)
+    of_lab(l1 + (l2 - l1) * t, a1 + (a2 - a1) * t, b1 + (b2 - b1) * t, 1.0)
+}
+
+pub struct Palette {
+    /// The opaque ground below the panels, and the text of a tooltip.
+    pub bg: ui.Color
+    /// The window and the sidebar: `bg` over the blurred desktop. Text on it needs the
+    /// palette of `on_window`.
+    pub window: ui.Color
+    /// The open row and a checked row of the list: a tint of `brand`.
+    pub row_selected: ui.Color
+    /// Content panel.
+    pub panel: ui.Color
+    /// Dialogs, the composer and the reply box.
+    pub elevated: ui.Color
+    /// Menus, popups, tooltips and notices. It has the fill of `elevated`.
+    /// The edge of `overlay_shadow` lifts it.
+    pub menu: ui.Color
+    /// A hovered row: half of `selected`.
+    pub hover: ui.Color
+    /// A selected row, a chip, a key hint, a skeleton.
+    pub selected: ui.Color
+    /// The hover step of a control that rests on `selected`.
+    pub accent: ui.Color
+    /// Inline code.
+    pub code: ui.Color
+    /// The fill of a text field and of an outline button.
+    pub field: ui.Color
+    /// The edge of a text field and of an outline button.
+    pub field_border: ui.Color
+    /// The active item of the sidebar.
+    pub sidebar_active: ui.Color
+    /// Dividers and the edge of fields.
+    pub border: ui.Color
+    /// The stronger edge of an outline control.
+    pub border_strong: ui.Color
+    /// An unchecked checkbox.
+    pub control_border: ui.Color
+    pub text: ui.Color
+    pub text_secondary: ui.Color
+    /// Muted text. It holds 4.5:1 on each surface and fill.
+    pub text_tertiary: ui.Color
+    /// Placeholders and decoration only, below 4.5:1.
+    pub text_quaternary: ui.Color
+    /// The blue as a mark: the unread dot, the active and selected
+    /// item, the focus ring.
+    pub brand: ui.Color
+    /// The blue as text, such as a link.
+    pub brand_text: ui.Color
+    /// The blue as a fill, for the identity of the app.
+    pub brand_fill: ui.Color
+    /// Text and icons on `brand_fill`.
+    pub brand_foreground: ui.Color
+    /// The fill of a primary button and of a checked box.
+    pub primary: ui.Color
+    /// Text on `primary`.
+    pub primary_text: ui.Color
+    /// A hovered primary button: `primary` with 14% of the background.
+    pub primary_hover: ui.Color
+    /// A primary button while the pointer is down: `primary` with 24% of the background.
+    pub primary_active: ui.Color
+    /// The fill of a destructive button.
+    pub destructive: ui.Color
+    /// A hovered destructive button. It is darker, so its text keeps the contrast.
+    pub destructive_hover: ui.Color
+    /// A destructive button while the pointer is down.
+    pub destructive_active: ui.Color
+    /// Text on `destructive`.
+    pub destructive_foreground: ui.Color
+    /// Destructive text on a surface, such as an invalid address.
+    pub destructive_text: ui.Color
+    /// The backdrop of a dialog.
+    pub scrim: ui.Color
+    /// The backdrop of the label picker, a palette.
+    pub scrim_subtle: ui.Color
+    /// The thumb of a scrollbar. It is `border`.
+    pub scrollbar: ui.Color
+    /// The star and "Action required".
+    pub yellow: ui.Color
+    // The dots of the categories.
+    pub blue: ui.Color
+    pub green: ui.Color
+    pub violet: ui.Color
+    pub gold: ui.Color
+    pub red: ui.Color
+    scheme: Scheme
+    dark: bool
+    /// `Tab` reaches the controls with this palette. It is off behind a dialog, and in
+    /// the composer, where `Tab` moves along the fields.
+    pub tab_stops: bool
+}
+
+/// The colors of one palette that differ between the themes. The fields have the
+/// meaning of those of `Palette`.
+struct Tones {
+    bg: Oklch
+    panel: Oklch
+    elevated: Oklch
+    text: Oklch
+    text_secondary: Oklch
+    text_tertiary: Oklch
+    text_quaternary: Oklch
+    brand: Oklch
+    brand_text: Oklch
+    brand_fill: Oklch
+    brand_foreground: Oklch
+    primary: Oklch
+    primary_text: Oklch
+    destructive_text: Oklch
+}
+
+const GRAPHITE_LIGHT: Tones = Tones {
+    bg: Oklch { l: 0.985, c: 0.0, h: 0.0 }
+    panel: Oklch { l: 0.991, c: 0.0, h: 0.0 }
+    elevated: WHITE
+    text: Oklch { l: 0.274, c: 0.006, h: 286.0 }
+    text_secondary: Oklch { l: 0.4, c: 0.014, h: 286.0 }
+    text_tertiary: Oklch { l: 0.505, c: 0.016, h: 286.0 }
+    text_quaternary: Oklch { l: 0.68, c: 0.015, h: 286.0 }
+    brand: Oklch { l: 0.488, c: 0.217, h: 264.0 }
+    brand_text: Oklch { l: 0.488, c: 0.217, h: 264.0 }
+    brand_fill: Oklch { l: 0.488, c: 0.217, h: 264.0 }
+    brand_foreground: WHITE
+    primary: Oklch { l: 0.488, c: 0.217, h: 264.0 }
+    primary_text: WHITE
+    destructive_text: Oklch { l: 0.52, c: 0.19, h: 28.0 }
+}
+
+const GRAPHITE_DARK: Tones = Tones {
+    bg: BLACK
+    panel: Oklch { l: 0.145, c: 0.0, h: 0.0 }
+    elevated: Oklch { l: 0.178, c: 0.0, h: 0.0 }
+    text: Oklch { l: 0.97, c: 0.0, h: 0.0 }
+    text_secondary: Oklch { l: 0.86, c: 0.0, h: 0.0 }
+    text_tertiary: Oklch { l: 0.69, c: 0.0, h: 0.0 }
+    text_quaternary: Oklch { l: 0.5, c: 0.0, h: 0.0 }
+    brand: Oklch { l: 0.571, c: 0.21, h: 264.0 }
+    brand_text: Oklch { l: 0.707, c: 0.165, h: 254.6 }
+    brand_fill: Oklch { l: 0.571, c: 0.21, h: 264.0 }
+    brand_foreground: WHITE
+    primary: Oklch { l: 0.571, c: 0.21, h: 264.0 }
+    primary_text: WHITE
+    destructive_text: Oklch { l: 0.72, c: 0.17, h: 25.0 }
+}
+
+const ORCHID_LIGHT: Tones = Tones {
+    bg: Oklch { l: 0.94, c: 0.027, h: 322.6 }
+    panel: Oklch { l: 0.982, c: 0.01, h: 325.7 }
+    elevated: WHITE
+    text: Oklch { l: 0.326, c: 0.116, h: 325.0 }
+    text_secondary: Oklch { l: 0.4, c: 0.1, h: 322.0 }
+    text_tertiary: Oklch { l: 0.48, c: 0.11, h: 335.0 }
+    text_quaternary: Oklch { l: 0.66, c: 0.07, h: 323.0 }
+    brand: Oklch { l: 0.592, c: 0.218, h: 0.6 }
+    brand_text: Oklch { l: 0.48, c: 0.185, h: 354.5 }
+    brand_fill: Oklch { l: 0.52, c: 0.195, h: 0.3 }
+    brand_foreground: WHITE
+    primary: Oklch { l: 0.52, c: 0.195, h: 0.3 }
+    primary_text: WHITE
+    destructive_text: Oklch { l: 0.48, c: 0.18, h: 20.0 }
+}
+
+const ORCHID_DARK: Tones = Tones {
+    bg: Oklch { l: 0.186, c: 0.019, h: 322.0 }
+    panel: Oklch { l: 0.228, c: 0.02, h: 307.5 }
+    elevated: Oklch { l: 0.28, c: 0.022, h: 309.5 }
+    text: Oklch { l: 0.981, c: 0.004, h: 301.4 }
+    text_secondary: Oklch { l: 0.88, c: 0.031, h: 320.0 }
+    text_tertiary: Oklch { l: 0.75, c: 0.03, h: 320.0 }
+    text_quaternary: Oklch { l: 0.56, c: 0.03, h: 308.0 }
+    brand: Oklch { l: 0.68, c: 0.19, h: 0.6 }
+    brand_text: Oklch { l: 0.8, c: 0.12, h: 350.0 }
+    brand_fill: Oklch { l: 0.461, c: 0.185, h: 4.1 }
+    brand_foreground: Oklch { l: 0.95, c: 0.03, h: 343.7 }
+    primary: Oklch { l: 0.461, c: 0.185, h: 4.1 }
+    primary_text: Oklch { l: 0.95, c: 0.03, h: 343.7 }
+    destructive_text: Oklch { l: 0.75, c: 0.15, h: 25.0 }
+}
+
+const PAPER_LIGHT: Tones = Tones {
+    bg: PAPER_WINDOW
+    panel: PAPER_PANEL
+    elevated: PAPER_RAISED
+    text: NEUTRAL_900
+    text_secondary: Oklch { l: 0.37, c: 0.007, h: 85.0 }
+    text_tertiary: Oklch { l: 0.5, c: 0.008, h: 85.0 }
+    text_quaternary: NEUTRAL_400
+    brand: BRAND_600
+    brand_text: BRAND_800
+    brand_fill: BRAND_500
+    brand_foreground: NEUTRAL_950
+    primary: NEUTRAL_900
+    primary_text: NEUTRAL_50
+    destructive_text: Oklch { l: 0.52, c: 0.19, h: 28.0 }
+}
+
+const PAPER_DARK: Tones = Tones {
+    bg: NEUTRAL_900
+    panel: INK_PANEL
+    elevated: INK_RAISED
+    text: Oklch { l: 0.955, c: 0.007, h: 85.0 }
+    text_secondary: NEUTRAL_200
+    text_tertiary: Oklch { l: 0.715, c: 0.008, h: 85.0 }
+    text_quaternary: NEUTRAL_500
+    brand: BRAND_500
+    brand_text: BRAND_500
+    brand_fill: BRAND_500
+    brand_foreground: NEUTRAL_950
+    primary: NEUTRAL_100
+    primary_text: NEUTRAL_900
+    destructive_text: Oklch { l: 0.72, c: 0.17, h: 25.0 }
+}
+
+/// The palette of the theme for light or dark mode.
+pub fn palette(scheme: Scheme, dark: bool) -> Palette {
+    match scheme {
+        .Graphite => if dark { from_dark(scheme, GRAPHITE_DARK) } else { from_light(scheme, GRAPHITE_LIGHT) },
+        .Orchid => if dark { from_dark(scheme, ORCHID_DARK) } else { from_light(scheme, ORCHID_LIGHT) },
+        .Paper => if dark { from_dark(scheme, PAPER_DARK) } else { from_light(scheme, PAPER_LIGHT) },
+    }
+}
+
+fn from_dark(scheme: Scheme, t: Tones) -> Palette {
+    Palette {
+        bg: solid(t.bg)
+        window: alpha(t.bg, WINDOW_TINT)
+        row_selected: alpha(t.brand, 0.22)
+        panel: solid(t.panel)
+        elevated: solid(t.elevated)
+        menu: solid(t.elevated)
+        hover: alpha(t.text, 0.03)
+        selected: alpha(t.text, 0.06)
+        accent: alpha(t.text, 0.095)
+        code: alpha(t.text, 0.07)
+        field: alpha(t.text, 0.045)
+        field_border: alpha(WHITE, 0.11)
+        sidebar_active: alpha(t.text, 0.12)
+        border: alpha(WHITE, 0.075)
+        border_strong: alpha(WHITE, 0.13)
+        control_border: alpha(t.text, 0.4)
+        text: solid(t.text)
+        text_secondary: solid(t.text_secondary)
+        text_tertiary: solid(t.text_tertiary)
+        text_quaternary: solid(t.text_quaternary)
+        brand: solid(t.brand)
+        brand_text: solid(t.brand_text)
+        brand_fill: solid(t.brand_fill)
+        brand_foreground: solid(t.brand_foreground)
+        primary: solid(t.primary)
+        primary_text: solid(t.primary_text)
+        primary_hover: mix(t.primary, t.bg, 0.14)
+        primary_active: mix(t.primary, t.bg, 0.24)
+        destructive: solid(DESTRUCTIVE_500)
+        destructive_hover: mix(DESTRUCTIVE_500, BLACK, 0.1)
+        destructive_active: mix(DESTRUCTIVE_500, BLACK, 0.18)
+        destructive_foreground: solid(DESTRUCTIVE_50)
+        destructive_text: solid(t.destructive_text)
+        scrim: alpha(BLACK, 0.45)
+        scrim_subtle: alpha(BLACK, 0.42)
+        scrollbar: alpha(WHITE, 0.075)
+        yellow: solid(Oklch { l: 0.83, c: 0.15, h: 75.0 })
+        blue: solid(VIZ_1)
+        green: solid(VIZ_2)
+        violet: solid(VIZ_3)
+        gold: solid(VIZ_4)
+        red: solid(VIZ_5)
+        scheme
+        dark: true
+        tab_stops: true
+    }
+}
+
+fn from_light(scheme: Scheme, t: Tones) -> Palette {
+    Palette {
+        bg: solid(t.bg)
+        window: alpha(t.bg, WINDOW_TINT)
+        row_selected: alpha(t.brand, 0.12)
+        panel: solid(t.panel)
+        elevated: solid(t.elevated)
+        menu: solid(t.elevated)
+        hover: alpha(t.text, 0.0275)
+        selected: alpha(t.text, 0.055)
+        accent: alpha(t.text, 0.085)
+        code: alpha(t.text, 0.07)
+        field: solid(t.elevated)
+        field_border: alpha(t.text, 0.12)
+        sidebar_active: alpha(t.text, 0.08)
+        border: alpha(t.text, 0.0975)
+        border_strong: alpha(t.text, 0.18)
+        control_border: solid(Oklch { l: 0.62, c: t.text_tertiary.c, h: t.text_tertiary.h })
+        text: solid(t.text)
+        text_secondary: solid(t.text_secondary)
+        text_tertiary: solid(t.text_tertiary)
+        text_quaternary: solid(t.text_quaternary)
+        brand: solid(t.brand)
+        brand_text: solid(t.brand_text)
+        brand_fill: solid(t.brand_fill)
+        brand_foreground: solid(t.brand_foreground)
+        primary: solid(t.primary)
+        primary_text: solid(t.primary_text)
+        primary_hover: mix(t.primary, t.bg, 0.14)
+        // Darker, not lighter: the text needs its contrast.
+        primary_active: mix(t.primary, BLACK, 0.1)
+        destructive: solid(DESTRUCTIVE_500)
+        destructive_hover: mix(DESTRUCTIVE_500, BLACK, 0.1)
+        destructive_active: mix(DESTRUCTIVE_500, BLACK, 0.18)
+        destructive_foreground: solid(DESTRUCTIVE_50)
+        destructive_text: solid(t.destructive_text)
+        scrim: alpha(BLACK, 0.45)
+        scrim_subtle: alpha(BLACK, 0.18)
+        scrollbar: alpha(t.text, 0.0975)
+        yellow: solid(Oklch { l: 0.74, c: 0.16, h: 62.0 })
+        blue: solid(VIZ_1)
+        green: solid(VIZ_2)
+        violet: solid(VIZ_3)
+        gold: solid(VIZ_4)
+        red: solid(VIZ_5)
+        scheme
+        dark: false
+        tab_stops: true
+    }
+}
+
+/// This palette for controls that `Tab` skips.
+pub fn Palette.no_tab_stops(p: Palette) -> Palette {
+    let out = p
+    out.tab_stops = false
+    out
+}
+
+/// This palette for text and icons on `window`. The desktop can be dark in light mode and light in
+/// dark mode, so the muted text is stronger.
+pub fn Palette.on_window(p: Palette) -> Palette {
+    let out = p
+    out.text_tertiary = p.text_secondary
+    out
+}
+
+const HUES: [f64; 8] = [18.0, 55.0, 95.0, 150.0, 200.0, 250.0, 290.0, 335.0]
+
+/// The fill and the text of the tile of a sender without a logo. The same `key` always gives the
+/// same hue.
+pub fn Palette.tile(p: Palette, key: str) -> (ui.Color, ui.Color) {
+    let sum: u64 = 0
+    for i in 0..key.len() { sum = (sum * 31 + key.byte(i).to_u64()) & 0xffff_ffff }
+    let h = HUES[sum % 8]
+    if p.dark {
+        (solid(Oklch { l: 0.34, c: 0.06, h }), solid(Oklch { l: 0.87, c: 0.08, h }))
+    } else {
+        (solid(Oklch { l: 0.92, c: 0.045, h }), solid(Oklch { l: 0.44, c: 0.11, h }))
+    }
+}
+
+pub fn Palette.is_dark(p: Palette) -> bool { p.dark }
+
+pub fn Palette.scheme(p: Palette) -> Scheme { p.scheme }
+
+/// A shadow of a box, in points. It has no horizontal offset.
+@derive(Copy, Eq)
+pub struct Shadow {
+    pub color: ui.Color
+    pub y: f32 = 0.0
+    pub blur: f32 = 0.0
+    pub spread: f32 = 0.0
+    pub inset: bool = false
+}
+
+/// The ring of a control that the keyboard has. It is inside the control, so a scroll area does
+/// not clip it.
+pub fn Palette.focus_ring(p: Palette) -> Vec<Shadow> { [Shadow { color: p.brand, spread: 2.0, inset: true }] }
+
+/// The ring of a control with an opaque fill. It is around the control, because the fill can have
+/// the color of the ring.
+pub fn Palette.outer_focus_ring(p: Palette) -> Vec<Shadow> { [Shadow { color: p.brand.scale_alpha(0.5), spread: 3.0 }] }
+
+/// For menus, popups, dialogs and notices: a 1 px edge and a soft drop. The edge is the border of
+/// the popup.
+pub fn Palette.overlay_shadow(p: Palette) -> Vec<Shadow> {
+    if p.dark {
+        return [
+            Shadow { color: alpha(WHITE, 0.12), spread: 1.0 },
+            Shadow { color: alpha(BLACK, 0.6), y: 16.0, blur: 40.0, spread: -8.0 },
+        ]
+    }
+    // The light shadows are tinted with the light `text`.
+    [
+        Shadow { color: p.text.scale_alpha(0.1), spread: 1.0 },
+        Shadow { color: p.text.scale_alpha(0.18), y: 12.0, blur: 32.0, spread: -8.0 },
+        Shadow { color: p.text.scale_alpha(0.08), y: 4.0, blur: 8.0, spread: -4.0 },
+    ]
+}
+
+/// For a resting button with this fill: a light line below its top edge and a drop shadow in the
+/// color of the fill. The values are those of the buttons of T3 Code.
+pub fn raised_shadow(fill: ui.Color) -> Vec<Shadow> {
+    // The inset starts at the outer side of the 1 px edge, so 2 px show as a line of 1 px.
+    [top_line(alpha(WHITE, 0.16), 2.0), Shadow { color: fill.scale_alpha(0.24), y: 1.0, blur: 2.0 }]
+}
+
+/// For a button with a fill while the pointer is down: a dark line below its top edge.
+pub fn pressed_shadow() -> Vec<Shadow> { [top_line(alpha(BLACK, 0.08), 2.0)] }
+
+/// For the round button that floats on the sidebar.
+pub fn Palette.float_shadow(p: Palette) -> Vec<Shadow> {
+    if p.dark {
+        [Shadow { color: alpha(BLACK, 0.5), y: 1.0, blur: 4.0 }, top_line(alpha(WHITE, 0.12), 1.0)]
+    } else {
+        [Shadow { color: alpha(BLACK, 0.06), spread: 0.5 }, Shadow { color: alpha(BLACK, 0.14), y: 1.0, blur: 4.0 }]
+    }
+}
+
+/// For a resting outline button. In dark mode its top edge is lighter. The fill is translucent
+/// there, so a drop shadow would show through it.
+pub fn Palette.outline_shadow(p: Palette) -> Vec<Shadow> {
+    if p.dark { [top_line(alpha(WHITE, 0.06), 1.0)] } else { p.control_shadow() }
+}
+
+/// For a resting field or a raised segment: a 1 px bottom edge.
+pub fn Palette.control_shadow(p: Palette) -> Vec<Shadow> {
+    if p.dark { return [Shadow { color: alpha(BLACK, 0.2), y: 1.0 }] }
+    [Shadow { color: p.text.scale_alpha(0.04), y: 1.0 }, Shadow { color: p.text.scale_alpha(0.04), y: 1.0, blur: 2.0 }]
+}
+
+/// A line inside the top edge of a control, `height` points from its outer side.
+fn top_line(color: ui.Color, height: f32) -> Shadow { Shadow { color, y: height, inset: true } }
+
+/// A CSS value of `color`: `#rrggbb`, or `rgba()` if it has alpha.
+pub fn css(color: ui.Color) -> str {
+    let r = ui.linear_to_srgb_u8(color.r)
+    let g = ui.linear_to_srgb_u8(color.g)
+    let b = ui.linear_to_srgb_u8(color.b)
+    if color.a < 1.0 { return "rgba($r, $g, $b, ${color.a})" }
+    let out: str = "#"
+    for v in [r, g, b] {
+        for digit in [v >> 4, v & 15] { out.push_scalar((if digit < 10 { '0' + digit } else { 'a' + digit - 10 }).to_u32()) }
+    }
+    out
+}
+
+/// The CSS filter that shows HTML of a light design on a dark page (the signature in the editor
+/// and HTML mail) is `invert(var(--invert)) hue-rotate(180deg)`. `--invert` is `P`, the `invert` of
+/// the theme. Each sRGB channel `c` becomes `P + K (c - 2Y)`, with `Y = 0.213 r + 0.715 g + 0.072 b`
+/// and `K = 2P - 1`. Thus the luma inverts, white becomes almost the dark `panel` and black almost
+/// the dark `text`, and the differences between the channels, which give the hue, stay with the
+/// part `K` of their size.
+///
+/// White becomes the grey `1 - P`. That is the darkest color that the filter makes, so the
+/// near-black panel of Graphite needs a larger value.
+pub fn Scheme.invert(s: Scheme) -> f64 {
+    match s { .Graphite => 0.965, .Orchid | .Paper => 0.92 }
+}
+
+fn luma(r: f64, g: f64, b: f64) -> f64 { 0.213 * r + 0.715 * g + 0.072 * b }
+
+/// The color that the filter makes `color`. It is near white for a dark color. A color that the
+/// filter cannot make gives the nearest color.
+pub fn Scheme.dark_source(s: Scheme, color: ui.Color) -> ui.Color {
+    let p = s.invert()
+    let k = 2.0 * p - 1.0
+    let r = (encode(color.r.to_f64()) - p) / k
+    let g = (encode(color.g.to_f64()) - p) / k
+    let b = (encode(color.b.to_f64()) - p) / k
+    let y = luma(r, g, b)
+    of_srgb(r - 2.0 * y, g - 2.0 * y, b - 2.0 * y, color.a)
+}
+
+/// The color of sRGB channels, which are clipped.
+fn of_srgb(r: f64, g: f64, b: f64, a: f32) -> ui.Color {
+    ui.Color {
+        r: decode(std.f64.clamp(r, 0.0, 1.0)).to_f32(),
+        g: decode(std.f64.clamp(g, 0.0, 1.0)).to_f32(),
+        b: decode(std.f64.clamp(b, 0.0, 1.0)).to_f32(),
+        a,
+    }
+}

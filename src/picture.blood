@@ -1,0 +1,45 @@
+/// Images that the app draws itself: the photo of an account and the logos of the agents.
+namespace fax.picture
+
+pub service Decoder {
+    /// Draw the image file over white, in the middle of `w` × `h` pixels.
+    fn draw(file: [u8], w: u32, h: u32, mut out: [u8]) -> bool
+}
+
+priv extern service Mac {
+    fn draw(file: [u8], w: u32, h: u32, mut out: [u8]) -> i32 = "fax_picture_draw"
+}
+
+pub layer Decoder.Native: Decoder needs { Mac } {
+    fn draw(file: [u8], w: u32, h: u32, mut out: [u8]) -> bool { Mac.draw(file, w, h, mut out) == 1 }
+}
+
+/// An image file that the window does not have yet.
+pub struct Wanted { pub key: str, pub file: Vec<u8>, pub w: u64, pub h: u64 }
+
+pub struct Pictures {
+    ready: std.Map<str, ui.ImageId> = []
+    wanted: Vec<Wanted> = []
+}
+
+pub fn Pictures.want(mut p: Pictures, move w: Wanted) { p.wanted.push(w) }
+
+pub fn Pictures.get(p: Pictures, key: str) -> Option<ui.ImageId> { p.ready.get_cloned(key) }
+
+/// Give the window the images that arrived. The result is true when there is a new one.
+pub fn Pictures.load(mut p: Pictures, mut r: ui.app.Runner<ui.app.Main, fax.app.Msg>) -> bool needs { Decoder, ui.WindowHost } {
+    let new = false
+    for x in move std.mem.take(mut p.wanted) {
+        let pixels: Vec<u8> = Vec.filled(x.w * x.h * 4, 0)
+        if !Decoder.draw(x.file, x.w.to_u32(), x.h.to_u32(), mut pixels.items.slice_mut(0, pixels.len())) { continue }
+        let old = p.ready.get_cloned(x.key)
+        let image: Option<ui.ImageId> = .None
+        r.with_window(ui.app.MAIN) { mut w =>
+            if old is .Some(id) { w.release_image(id) }
+            image = .Some(w.upload_image(pixels, x.w, x.h))
+        }
+        if image is .Some(id) { p.ready.insert(x.key.clone(), id) }
+        new = true
+    }
+    new
+}

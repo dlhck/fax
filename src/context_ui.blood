@@ -1,0 +1,200 @@
+/// The context menu of a row of the list: a right click on a row. On a row of the selection, the menu
+/// acts on the selected threads. On another row, the click opens that thread first, as a click does,
+/// and the menu acts on it. This menu stays in the list column, so the mail stays as it is.
+///
+/// The More menu of the thread header has the actions that have no button of their own there. It is
+/// over the mail, so the mail shows as an image while it is open.
+///
+/// Up and Down (or `j` and `k`) move the highlight, Enter does the highlighted item, and Escape or a
+/// click outside closes the menu. Other keys do nothing while the menu is open.
+namespace fax.context_ui
+
+const WIDTH: f32 = 232.0
+const ROW: f32 = 28.0
+const SEPARATOR: f32 = 9.0
+/// The space between the menu and the edges of the window and of the list.
+const MARGIN: f32 = 8.0
+
+pub struct Part {
+    pub open: bool = false
+    /// The thread of the menu, or `.None` for the selection.
+    thread: Option<str> = .None
+    /// The place of the right click, in the window.
+    x: f32 = 0.0
+    y: f32 = 0.0
+    /// The menu is the More menu of the thread header.
+    more: bool = false
+    /// The index of the highlighted item, among the items without separators.
+    highlight: Option<u64> = .None
+}
+
+pub enum Msg {
+    /// The More menu of the open thread, below its button.
+    Open, Close,
+    /// A right click on the row of a thread.
+    Row { id: str, x: f32, y: f32 },
+    Move(i64),
+    Highlight(u64),
+    /// Enter: the highlighted item.
+    Enter,
+    Choose(u64),
+}
+
+struct Item { msg: fax.app.Msg, icon: str, label: str, key: str }
+
+pub fn update(mut s: fax.app.State, m: Msg, mut cmds: ui.Cmds<fax.app.Msg>) needs { fax.app.World } {
+    match m {
+        .Open => if s.mail.selected.clone() is .Some(id) {
+            s.context = Part { open: true, thread: .Some(id), x: s.w - 16.0 - WIDTH, y: 8.0 + fax.app.HEADER, more: true }
+        }
+        .Close => { let _ = close(mut s) }
+        .Row { id, x, y } => {
+            // The rows of Drafts and of Scheduled are drafts. Their own buttons act on them.
+            if s.view == .Label("DRAFT") || s.view == .Scheduled { return }
+            let selected = s.select.checked(id)
+            // In "All inboxes", the account of the row comes to the front, and the thread has its own id.
+            if !selected { s.select.clear(); s.open(id) }
+            s.context = Part { open: true, thread: if selected { .None } else { s.mail.selected.clone() }, x, y }
+        }
+        .Move(delta) => {
+            let count = items(s).len().to_i64()
+            if count == 0 { return }
+            let next: i64 = if s.context.highlight is .Some(at) { (at.to_i64() + delta + count) % count } else if delta > 0 { 0 } else { count - 1 }
+            s.context.highlight = .Some(next.to_u64())
+        }
+        .Highlight(at) => s.context.highlight = .Some(at)
+        .Enter => if s.context.highlight is .Some(at) { choose(mut s, at, mut cmds) }
+        .Choose(at) => choose(mut s, at, mut cmds)
+    }
+}
+
+/// Do the item `at` of the menu, and close it.
+fn choose(mut s: fax.app.State, at: u64, mut cmds: ui.Cmds<fax.app.Msg>) needs { fax.app.World } {
+    let all = items(s)
+    let _ = close(mut s)
+    if at < all.len() { fax.app.update(mut s, all[at].msg.clone(), mut cmds) }
+}
+
+/// Escape. The result is true when something closed.
+pub fn close(mut s: fax.app.State) -> bool {
+    let was = s.context.open
+    s.context = Part {}
+    was
+}
+
+/// The More menu is over the mail.
+pub fn covers(s: fax.app.State) -> bool { s.context.open && s.context.more }
+
+fn item(msg: fax.app.Msg, icon: str, label: str, key: str) -> Option<Item> { .Some(Item { msg: msg.clone(), icon: icon.clone(), label: label.clone(), key: key.clone() }) }
+
+fn read(t: fax.gmail.Thread) -> Option<Item> {
+    let id: Option<str> = .Some(t.id.clone())
+    if t.unread() { item(fax.draw.act(.MarkRead, id), "mail-open", "Mark as read", "⇧I") } else { item(fax.draw.act(.MarkUnread, id), "mail", "Mark as unread", "⇧U") }
+}
+
+fn spam(t: fax.gmail.Thread) -> Option<Item> {
+    let id: Option<str> = .Some(t.id.clone())
+    if t.has_label(fax.gmail.SPAM) { item(fax.draw.act(.NotSpam, id), "shield-check", "Not spam", "!") } else { item(fax.draw.act(.Spam, id), "octagon-alert", "Report spam", "!") }
+}
+
+/// The items of the menu, with `.None` for a separator. Empty when its thread is gone.
+fn entries(s: fax.app.State) -> Vec<Option<Item>> {
+    let labels = item(.Labels(.Open), "tag", "Labels…", "L")
+    let .Some(thread) = s.context.thread.clone() else {
+        let archive = item(.Select(.Act(.Archive)), "archive", "Archive", "E")
+        let delete = item(.Select(.Act(.Delete)), "trash", "Delete", "#")
+        if s.select.whole is .Some(_) { return [archive, delete] }
+        return [
+            archive, item(.Select(.Act(.Spam)), "octagon-alert", "Report spam", "!"), delete, .None
+            item(.Select(.Act(.MarkRead)), "mail-open", "Mark as read", "⇧I"), item(.Select(.Act(.MarkUnread)), "mail", "Mark as unread", "⇧U")
+            item(.Select(.Act(.Star)), "star", "Star", "S"), labels
+        ]
+    }
+    let .Some(x) = s.mail.data.get_view(thread) else { return [] }
+    let t = x.thread
+    let id: Option<str> = .Some(thread.clone())
+    // A reply to all and a forward open the composer.
+    let all = item(.Reply(.Answer(.ReplyAll)), "reply-all", "Reply all", "A")
+    let forward = item(.Reply(.Answer(.Forward)), "forward", "Forward", "F")
+    if s.context.more { return more(s, t, all, forward) }
+    let out: Vec<Option<Item>> = [item(.Reply(.Open), "reply", "Reply", "R"), all, forward, .None]
+    let trash = t.in_trash()
+    if !trash && !t.has_label(fax.gmail.SPAM) {
+        out.push(if t.has_label(fax.gmail.INBOX) { item(fax.draw.act(.Archive, id), "archive", "Archive", "E") } else { item(fax.draw.act(.MoveToInbox, id), "inbox", "Move to inbox", "⇧E") })
+    }
+    out.push(spam(t))
+    out.push(if trash { item(fax.draw.act(.Restore, id), "inbox", "Move to inbox", "#") } else { item(fax.draw.act(.Delete, id), "trash", "Delete", "#") })
+    out.push(.None)
+    out.push(read(t))
+    out.push(item(fax.draw.act(.Star, id), if t.starred() { "star-fill" } else { "star" }, if t.starred() { "Remove star" } else { "Star" }, "S"))
+    out.push(labels)
+    out
+}
+
+fn more(s: fax.app.State, t: fax.gmail.Thread, all: Option<Item>, forward: Option<Item>) -> Vec<Option<Item>> {
+    let out: Vec<Option<Item>> = [all.clone(), forward.clone(), .None, read(t)]
+    // "Not spam" has a button in the header.
+    if !t.has_label(fax.gmail.SPAM) { out.push(spam(t)) }
+    out.push(item(.Smart(.Open), "sparkles", "More like this", "M"))
+    let page: Vec<Option<Item>> = []
+    if t.messages.len() > 1 { page.push(if fax.fold.all_open(s) { item(.Fold, "chevrons-down-up", "Collapse all", ";") } else { item(.Fold, "chevrons-up-down", "Expand all", ";") }) }
+    if fax.images_ui.images_item(s, t) is .Some((icon, label)) { page.push(item(.Images(.Images), icon, label, "")) }
+    if fax.images_ui.colors_item(s, t) is .Some((icon, label)) { page.push(item(.Images(.Colors), icon, label, "")) }
+    if !page.is_empty() { out.push(.None); out.append_move(page) }
+    out
+}
+
+fn items(s: fax.app.State) -> Vec<Item> {
+    let out: Vec<Item> = []
+    for e in entries(s) { if e is .Some(i) { out.push(i.clone()) } }
+    out
+}
+
+pub fn draw(s: fax.app.State, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    if !s.context.open { return }
+    let all = entries(s)
+    if all.is_empty() { return }
+    // The padding and the edge.
+    let h: f32 = 10.0
+    for e in all { h += if e is .Some(_) { ROW } else { SEPARATOR } }
+    // In the window, and in the list column unless it is the More menu.
+    let right = (if s.context.more { s.w } else if s.pane_open() { fax.app.SIDEBAR + fax.app.LIST } else { s.w - 8.0 }) - MARGIN
+    let left = std.num.max(std.num.min(s.context.x, right - WIDTH), MARGIN)
+    let top = std.num.max(std.num.min(s.context.y, s.h - MARGIN - h), MARGIN)
+    let over = fax.draw.over(p, p.menu)
+    let cover = v.style(ui.Style { overlay: true })
+    // A click outside closes the menu, and does nothing else.
+    v.col("context", ui.Box { w: .Fill, h: .Fill, style: cover, pad: ui.Insets { left, top } }) { mut v =>
+        v.on_click(.Context(.Close))
+        v.describe_click_label("Close")
+        v.key(.Escape, ui.Mods {}, .Escape)
+        v.key(.Enter, ui.Mods {}, .Context(.Enter))
+        v.key(.Down, ui.Mods {}, .Context(.Move(1)))
+        v.key(.Char { ch: 'j' }, ui.Mods {}, .Context(.Move(1)))
+        v.key(.Up, ui.Mods {}, .Context(.Move(-1)))
+        v.key(.Char { ch: 'k' }, ui.Mods {}, .Context(.Move(-1)))
+        let style = v.style(ui.Style { bg: .Some(p.menu), border: .Some(over.border), border_w: 1.0, radius: fax.theme.RADIUS_12, shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: fax.draw.shade(if p.dark { 0.6 } else { 0.18 }) })
+        v.col("menu", ui.Box { w: .Fixed(WIDTH), h: .Fixed(h), style, pad: ui.Insets.all(5.0) }) { mut v =>
+            v.on_click(.Nothing)
+            v.describe_click_label("Menu")
+            let index: u64 = 0
+            for i in 0..all.len() {
+                if all[i] is .Some(x) { row(mut v, over, i, index, x, s.context.highlight == .Some(index)); index += 1 }
+                else { v.col("separator $i", ui.Box { w: .Fill, h: .Fixed(SEPARATOR), pad: ui.Insets.xy(0.0, 4.0) }) { mut v => fax.draw.hline(mut v, over) } }
+            }
+        }
+    }
+    v.on_input { move e => match e.kind { .Down { button: .Right, .. } => .Send(.Context(.Close)), _ => .Pass } }
+}
+
+fn row(mut v: ui.View<fax.app.Msg>, p: fax.theme.Palette, i: u64, at: u64, x: Item, on: bool) {
+    let style = v.style(ui.Style { bg: if on { .Some(p.hover) } else { .None }, hover_bg: .Some(p.hover), pressed_bg: .Some(p.accent), radius: fax.theme.RADIUS_6 })
+    v.row_ix(i, ui.Box { w: .Fill, h: .Fixed(ROW), gap: 8.0, align: .Center, style, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+        v.on_click(.Context(.Choose(at)))
+        v.describe_click_label(x.label)
+        fax.draw.icon(mut v, "icon", x.icon, 14.0, p.text_secondary)
+        v.row("label", ui.Box { w: .Fill, h: .Hug }) { mut v => fax.draw.text(mut v, "text", x.label, fax.draw.Ink { color: p.text }) }
+        if !x.key.is_empty() { fax.draw.text(mut v, "key", x.key, fax.draw.Ink { color: p.text_tertiary, pt: 12.0, face: ui.FACE_MEDIUM }) }
+    }
+    v.on_input { move e => match e.kind { .Move => if on { .Pass } else { .Send(.Context(.Highlight(at))) }, _ => .Pass } }
+}

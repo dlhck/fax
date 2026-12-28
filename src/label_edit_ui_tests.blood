@@ -1,0 +1,128 @@
+namespace fax.label_edit_ui
+
+fn names(s: fax.app.State) -> str { std.text.join(s.labels.map({ l => l.name.clone() }), ", ") }
+/// A view that is not open has its threads in the store only.
+fn has(s: fax.app.State, thread: str, label: str) -> bool {
+    if s.mail.data.get_view(thread) is .Some(x) { return x.thread.has_label(label) }
+    s.mail.store.get_view(thread) is .Some(x) && x.thread.has_label(label)
+}
+fn told(s: fax.app.State) -> str { if s.notice is .Some(n) { n.text.clone() } else { "" } }
+fn error(s: fax.app.State) -> str { if s.label_edit.dialog is .Some(d) { d.error.clone() } else { "closed" } }
+
+fn sent(mut s: fax.app.State) -> Option<fax.label_job.Ask> {
+    let out: Option<fax.label_job.Ask> = .None
+    for w in move std.mem.take(mut s.work) { if w is .Label(ask) { out = .Some(ask.clone()) } }
+    out
+}
+
+fn answer(mut s: fax.app.State, labels: Vec<fax.gmail.Label>, error: str) needs { fax.app.World } {
+    let .Some(ask) = sent(mut s) else { return }
+    fax.session.take(mut s, .Label(fax.label_job.Answer { number: ask.number, labels: labels.clone(), error: if error.is_empty() { .None } else { .Some(.Other(error.clone())) } }))
+}
+
+fn user(id: str, name: str) -> fax.gmail.Label { fax.gmail.Label { id: id.clone(), name: name.clone(), user: true } }
+
+test "the dialog refuses a taken name and creates a nested label" {
+    provide { fax.app.Fake } {
+        let s = fax.session.signed_in(["a"])
+        let x = fax.app.Screen.open(s)
+        x.press(mut s, "L")
+        assert x.w.focused() == field()
+        x.input(mut s, "zoo")
+        x.press(mut s, "enter")
+        assert error(s) == "A label with this name exists."
+        x.press(mut s, "⌘a")
+        x.input(mut s, "Zoo/Bears")
+        assert error(s) == ""
+        fax.app.play(mut s, [.LabelEdit(.Color(.Some(3)))])
+        x.draw(s)
+        x.press(mut s, "enter enter")
+        assert s.label_edit.dialog is .Some(d) && d.busy
+        // Gmail refuses it, then takes it.
+        answer(mut s, [], "HTTP 409: conflict")
+        assert error(s) == "A label with this name exists in Gmail."
+        fax.app.play(mut s, [.LabelEdit(.Submit)])
+        let .Some(ask) = sent(mut s) else { assert false; return }
+        assert ask.what == .Create { name: "Zoo/Bears", color: .Some(("#16a766", "#ffffff")) }
+        fax.session.take(mut s, .Label(fax.label_job.Answer { number: ask.number, labels: [user("9", "Zoo/Bears")] }))
+        assert error(s) == "closed" && names(s) == "Art, art/ink, Zoo, Zoo/Bears"
+        assert told(s) == "Label Zoo/Bears created" && s.mail.status == ""
+    }
+}
+
+test "a rename takes the nested labels with it" {
+    provide { fax.app.Fake } {
+        let s = fax.session.signed_in(["a"])
+        fax.app.play(mut s, [.Show(.Label("0"))])
+        let x = fax.app.Screen.open(s)
+        x.press(mut s, "R ⌘a")
+        x.input(mut s, "Craft")
+        x.press(mut s, "enter")
+        // The nested label has "art" in lower case, so it is not below "Art" for Gmail.
+        assert error(s) == "closed" && names(s) == "art/ink, Craft, Zoo"
+        rename(mut s, "1", "Craft/Ink", .None)
+        rename(mut s, "0", "Work", .None)
+        assert names(s) == "Work, Work/Ink, Zoo"
+        let .Some(ask) = sent(mut s) else { assert false; return }
+        assert ask.what == .Rename { names: [("0", "Work"), ("1", "Work/Ink")], color: .None }
+        assert s.view == .Label("0") && s.view.title(s.labels) == "Work"
+        // Gmail did the first one only.
+        fax.session.take(mut s, .Label(fax.label_job.Answer { number: ask.number, labels: [user("0", "Work")], error: .Some(.Other("HTTP 500")) }))
+        assert names(s) == "Craft/Ink, Work, Zoo" && s.mail.status == "Label not renamed: HTTP 500"
+        // Nothing changed, so nothing goes to Gmail.
+        rename(mut s, "0", "Work", .None)
+        assert sent(mut s) is .None
+    }
+}
+
+test "a delete asks first and leaves the conversations" {
+    provide { fax.app.Fake } {
+        let s = fax.session.signed_in(["a", "b"])
+        fax.app.play(mut s, [.Open("a"), .Act { kind: .Label("3"), id: .None }, .Close, .Show(.Label("3"))])
+        let _ = sent(mut s)
+        let x = fax.app.Screen.open(s)
+        x.press(mut s, "D")
+        assert s.label_edit.dialog is .Some(d) && d.mode == .Delete("3")
+        assert names(s) == "Art, art/ink, Zoo"
+        x.press(mut s, "escape")
+        assert error(s) == "closed" && has(s, "a", "3")
+        x.press(mut s, "D enter")
+        assert names(s) == "Art, art/ink" && s.view == .Inbox && !has(s, "a", "3")
+        assert told(s) == "Label Zoo deleted"
+        // Gmail refuses, so the label comes back.
+        answer(mut s, [], "HTTP 500")
+        assert names(s) == "Art, art/ink, Zoo" && has(s, "a", "3") && !has(s, "b", "3")
+        assert told(s) == "" && s.mail.status == "Label not deleted: HTTP 500"
+    }
+}
+
+test "a sync takes a rename and a delete from another client" {
+    provide { fax.app.Fake } {
+        let s = fax.session.signed_in(["a"])
+        fax.app.play(mut s, [.Show(.Label("0")), .LabelEdit(.Edit(.Rename("0")))])
+        fax.session.take(mut s, .Labels { me: .None, labels: [user("0", "Partners"), user("3", "Zoo")] })
+        assert s.view == .Label("0") && s.view.title(s.labels) == "Partners" && error(s) == ""
+        fax.session.take(mut s, .Labels { me: .None, labels: [user("3", "Zoo")] })
+        assert s.view == .Inbox && error(s) == "closed"
+    }
+}
+
+fn refused(name: str, own: str) -> str {
+    let labels: Vec<fax.gmail.Label> = [user("L1", "Clients"), user("L2", "Travel")]
+    if check_name(name, labels, own) is .Err(e) { e } else { "" }
+}
+
+test "a name that Gmail or Fax cannot take is refused" {
+    let labels: Vec<fax.gmail.Label> = [user("L1", "Clients"), user("L2", "Travel")]
+    assert check_name("  Receipts ", labels, "") == .Ok("Receipts")
+    assert check_name("Clients/Acme", labels, "") == .Ok("Clients/Acme")
+    assert refused(" ", "") == "Type a name."
+    for name in ["/Acme", "Clients/", "Clients//Acme", "Clients/ /Acme"] { assert refused(name, "").contains("slash") }
+    assert refused("clients", "").contains("exists")
+    // A rename can keep the name, and change only its case.
+    assert check_name("CLIENTS", labels, "L1") == .Ok("CLIENTS")
+    assert refused("travel", "L1").contains("exists")
+    for name in ["Inbox", "SPAM", "Starred", "CATEGORY_SOCIAL"] { assert refused(name, "").contains("Gmail keeps") }
+    assert refused("Fax/Newsletter", "").contains("Fax/") && refused("fax/new", "").contains("Fax/")
+    assert check_name("Fax", labels, "") == .Ok("Fax")
+}

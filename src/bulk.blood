@@ -1,0 +1,312 @@
+/// The actions on the selection, with the keys of the single actions. The change shows at once for
+/// each thread. The requests go one thread after the other, in the order of the list. One Undo
+/// reverses the set. A thread whose request fails goes back as it was, and only that thread.
+namespace fax.bulk
+
+@derive(Copy, Eq, Show)
+enum Step { Waiting, Done, Failed }
+
+struct Item { done: fax.app.Done, step: Step = .Waiting }
+
+/// An action whose requests run, or the last one, which the notice can undo.
+pub struct Bulk {
+    number: u64
+    name: str
+    items: Vec<Item>
+    /// The item whose request runs.
+    at: u64 = 0
+    running: bool = true
+    /// The user undid the action. The requests that did not go yet do not go.
+    undone: bool = false
+    /// The requests that run reverse the action.
+    reverses: bool = false
+    /// The first error, for the status line.
+    error: Option<str> = .None
+    /// What the action did, for the notice.
+    text: str
+    /// The open thread before the action, when the action took it out of the list. Undo opens it
+    /// again.
+    open: Option<str>
+}
+
+fn junk(t: fax.gmail.Thread) -> bool { t.in_trash() || t.has_label(fax.gmail.SPAM) }
+
+fn plans(kind: fax.actions.Kind, t: fax.gmail.Thread) -> bool { fax.actions.plan(kind, t, "") is .Some(_) }
+
+/// The threads of `selected` that `kind` changes. A star and a label go on the threads that do not
+/// have them. When each thread has them, the action removes them.
+fn targets(kind: fax.actions.Kind, selected: Vec<fax.gmail.Thread>) -> Vec<fax.gmail.Thread> {
+    let without = match kind {
+        .Star => selected.any({ t => !t.starred() })
+        .Label(id) => selected.any({ t => !t.has_label(id) })
+        _ => false
+    }
+    selected.filter({ t => match kind {
+        .Star => !without || !t.starred()
+        .Label(id) => !without || !t.has_label(id)
+        .Archive | .MoveToInbox => !junk(t) && plans(kind, t)
+        .Delete => !t.in_trash()
+        .Restore => t.in_trash()
+        .Spam => !t.has_label(fax.gmail.SPAM)
+        .NotSpam => t.has_label(fax.gmail.SPAM)
+        .MarkRead | .MarkUnread => plans(kind, t)
+    } })
+}
+
+/// The action of `#` and `!`: when each thread is in the trash, or in spam, they take the threads
+/// back out.
+pub fn move_kind(kind: fax.actions.Kind, selected: Vec<fax.gmail.Thread>) -> fax.actions.Kind {
+    if selected.is_empty() { return kind.clone() }
+    if kind == .Delete && selected.all({ t => t.in_trash() }) { return .Restore }
+    if kind == .Spam && selected.all({ t => t.has_label(fax.gmail.SPAM) }) { return .NotSpam }
+    kind.clone()
+}
+
+/// The name of the action for the status line, and the notice for `n` threads.
+pub fn texts(kind: fax.actions.Kind, adds: bool, label: str, n: u64) -> (str, str) {
+    let some = "$n ${if n == 1 { "conversation" } else { "conversations" }}"
+    match kind {
+        .Archive => ("Archive", "$some archived")
+        .MoveToInbox | .Restore => ("Move to inbox", "$some moved to Inbox")
+        .NotSpam => ("Not spam", "$some moved to Inbox")
+        .Delete => ("Delete", "$some moved to Trash")
+        .Spam => ("Report spam", "$some marked as spam")
+        .MarkUnread => ("Mark as unread", "$some marked as unread")
+        .MarkRead => ("Mark as read", "$some marked as read")
+        .Star => if adds { ("Star", "$some starred") } else { ("Remove star", "Star removed from $some") }
+        .Label(_) => ("Label", if adds { "Label $label added to $some" } else { "Label $label removed from $some" })
+    }
+}
+
+/// A row of the selection panel. Without a kind, it opens the labels.
+pub struct Choice {
+    pub kind: Option<fax.actions.Kind>
+    pub icon: str
+    pub name: str
+    pub key: str
+    /// Why the action is off: it changes none of the selected threads.
+    pub off: Option<str> = .None
+}
+
+/// The actions for the selected threads. `labels` says if the user has labels.
+pub fn choices(selected: Vec<fax.gmail.Thread>, labels: bool) -> Vec<Choice> {
+    let spam = move_kind(.Spam, selected)
+    let trash = move_kind(.Delete, selected)
+    let starred = selected.all({ t => t.starred() })
+    let rows: Vec<(fax.actions.Kind, str, str, str, str)> = [
+        (.Archive, "archive", "Archive", "E", "Not in the Inbox")
+        (.MoveToInbox, "inbox", "Move to inbox", "⇧E", "Not archived")
+        if spam == .NotSpam { (.NotSpam, "shield-check", "Not spam", "!", "") } else { (.Spam, "octagon-alert", "Report spam", "!", "Already spam") }
+        if trash == .Restore { (.Restore, "inbox", "Move to inbox", "#", "") } else { (.Delete, "trash", "Delete", "#", "Already in Trash") }
+        (.MarkRead, "mail-open", "Mark as read", "⇧I", "Already read")
+        (.MarkUnread, "mail", "Mark as unread", "⇧U", "Already unread")
+        if starred { (.Star, "star-fill", "Remove star", "S", "") } else { (.Star, "star", "Star", "S", "") }
+    ]
+    let out: Vec<Choice> = []
+    for r in rows {
+        let off: Option<str> = if targets(r.0, selected).is_empty() { .Some(r.4.clone()) } else { .None }
+        out.push(Choice { kind: .Some(r.0.clone()), icon: r.1.clone(), name: r.2.clone(), key: r.3.clone(), off })
+    }
+    out.push(Choice { kind: .None, icon: "tag", name: "Labels", key: "L", off: if labels { .None } else { .Some("No labels") } })
+    out
+}
+
+/// The actions for a whole view.
+pub fn whole_choices(f: fax.sweep.Found) -> Vec<Choice> {
+    [
+        Choice { kind: .Some(.Archive), icon: "archive", name: "Archive", key: "E", off: if f.in_inbox.is_empty() { .Some("Not in the Inbox") } else { .None } }
+        Choice { kind: .Some(.Delete), icon: "trash", name: "Delete", key: "#" }
+    ]
+}
+
+/// Do `kind` on the selected threads that it changes.
+pub fn act(mut s: fax.app.State, asked: fax.actions.Kind) needs { fax.app.World } {
+    if s.select.whole is .Some(_) { fax.sweep.act(mut s, asked); return }
+    let selected = fax.select_ui.threads(s)
+    let kind = move_kind(asked, selected)
+    let all = targets(kind, selected)
+    if all.is_empty() { return }
+    let label: str = if kind is .Label(id) { fax.views.View.Label(id.clone()).title(s.labels) } else { "" }
+    let adds = match kind { .Star => !all[0].starred(), .Label(id) => !all[0].has_label(id), _ => true }
+    let (name, text) = texts(kind, adds, label, all.len())
+    // The open thread moves to the next row that stays before the threads leave, so that no thread
+    // of the set opens on the way. Opening loads bodies and marks as read.
+    let gone: std.Set<str> = []
+    for t in all {
+        let after = t.clone()
+        if fax.actions.plan(kind, t, "") is .Some(p) { for op in p.ops { after.apply(op) } }
+        if !fax.mailbox.in_view(after, s.mail.loaded) { gone.insert(t.id.clone()) }
+    }
+    let open: Option<str> = if s.mail.selected is .Some(id) { if gone.contains(id) { .Some(id.clone()) } else { .None } } else { .None }
+    if open is .Some(id) {
+        let rows = fax.select_ui.order(s)
+        let at = rows.find_index({ r => r == id }) ?? 0
+        let next: Option<str> = .None
+        for i in at..rows.len() { if next is .None && !gone.contains(rows[i]) { next = .Some(rows[i].clone()) } }
+        for i in 0..at { if next is .None && !gone.contains(rows[at - 1 - i]) { next = .Some(rows[at - 1 - i].clone()) } }
+        if next is .Some(to) { s.open(to) } else { s.mail.selected = .None }
+    }
+    // From the bottom up, so that each record has the place of its thread before the action.
+    let items: Vec<Item> = []
+    for i in 0..all.len() { if s.begin(kind, all[all.len() - 1 - i].id) is .Some((done, _)) { items.push(Item { done }) } }
+    items.reverse()
+    let number = s.next_action()
+    s.actions.retain({ d => d.running })
+    s.select.bulks.retain({ b => b.running })
+    s.select.bulks.push(Bulk { number, name, items, text: text.clone(), open })
+    s.tell(text, .Some(number))
+    start(mut s, number)
+    s.refresh(.None)
+}
+
+fn index(s: fax.app.State, number: u64) -> Option<u64> { s.select.bulks.find_index({ b => b.number == number }) }
+
+fn status(s: fax.app.State, i: u64) -> str {
+    let b = s.select.bulks[i]
+    "${if b.reverses { "Undo" } else { b.name }}: ${b.at} of ${b.items.len()} done"
+}
+
+fn start(mut s: fax.app.State, number: u64) needs { std.sys.Clock } {
+    let .Some(i) = index(s, number) else { return }
+    if s.session.on {
+        s.work.push(.Bulk(Ask { number, what: .Busy }))
+        next(mut s, number)
+        return
+    }
+    // Demo mode sends nothing.
+    if s.select.bulks[i].reverses { let _ = s.select.bulks.try_remove(i); return }
+    s.select.bulks[i].running = false
+    for n in 0..s.select.bulks[i].items.len() { s.select.bulks[i].items[n].step = .Done }
+}
+
+/// Send the requests of the next thread, or end the action.
+fn next(mut s: fax.app.State, number: u64) needs { std.sys.Clock } {
+    let .Some(i) = index(s, number) else { return }
+    let b = s.select.bulks[i].clone()
+    if b.at >= b.items.len() || (b.undone && !b.reverses) {
+        s.work.push(.Bulk(Ask { number, what: .Idle }))
+        end(mut s, number)
+        return
+    }
+    if b.items.len() > 1 { s.mail.status = status(s, i) }
+    let done = b.items[b.at].done
+    // A thread that waits in the offline queue gets the requests at the end of the queue, so that
+    // Gmail gets the changes in their order.
+    if s.offline.waits(done.thread) {
+        let queued = s.offline.enqueue(done.thread, if b.reverses { done.undo } else { done.ops }, if b.reverses { .None } else { .Some(done.before.thread.clone()) })
+        s.select.bulks[i].items[b.at].step = .Done
+        if !b.reverses { s.select.bulks[i].items[b.at].done.queued = queued }
+        s.select.bulks[i].at += 1
+        s.offline.wake = true
+        next(mut s, number)
+        return
+    }
+    s.work.push(.Bulk(Ask { number, what: .Change { id: done.thread.clone(), ops: if b.reverses { done.undo.clone() } else { done.ops.clone() } } }))
+}
+
+/// Gmail answered a request of a bulk action, or of an action on a whole view.
+pub fn take(mut s: fax.app.State, a: Answer) needs { fax.app.World } {
+    let Answer { ask, outcome } = a.clone()
+    if ask.what is .Busy || ask.what is .Idle { return }
+    if outcome is .Wait(wait) {
+        if fax.sweep.dropped(s, ask) { s.work.push(.Bulk(Ask { number: ask.number, what: .Idle })); return }
+        // A short wait gives way to a view load. It is not worth a line.
+        if wait.ns >= 1_000_000_000 && index(s, ask.number) is .Some(i) {
+            s.mail.status = "${status(s, i)}. Gmail quota: next in ${(wait.ns + 999_999_999) / 1_000_000_000} s"
+        }
+        s.work.push(.Bulk(Ask { wait, ..ask }))
+        return
+    }
+    let .Change { id, ops } = ask.what else { fax.sweep.take(mut s, ask, outcome); return }
+    let .Some(i) = index(s, ask.number) else { return }
+    let error: Option<fax.net.Error> = if outcome is .Failed(e) { .Some(e.clone()) } else { .None }
+    let n = s.select.bulks[i].at
+    s.select.bulks[i].at += 1
+    s.select.bulks[i].items[n].step = if error is .None { .Done } else { .Failed }
+    if error is .None { fax.storage.accepted(mut s, id, ops) }
+    if s.select.bulks[i].reverses { s.changed(.Undo, id, ops, error) }
+    else {
+        // A sync can have loaded the thread before Gmail made the change.
+        s.stale(id)
+        if error is .Some(e) {
+            // Without a connection, the change stays and waits in the offline queue.
+            let before = s.select.bulks[i].items[n].done.before.thread.clone()
+            let queued: Option<i64> = if s.select.bulks[i].undone { .None } else { s.offline.queue_failed(e, id, ops, .Some(before)) }
+            if queued is .Some(_) {
+                s.select.bulks[i].items[n].step = .Done
+                s.select.bulks[i].items[n].done.queued = queued
+            } else { failed(mut s, i, n, e.text()) }
+        }
+    }
+    next(mut s, ask.number)
+}
+
+/// The thread goes back as it was, unless the user undid the action.
+fn failed(mut s: fax.app.State, i: u64, n: u64, error: str) {
+    if s.select.bulks[i].error is .None { s.select.bulks[i].error = .Some(error.clone()) }
+    let b = s.select.bulks[i].clone()
+    if b.undone { return }
+    let done = b.items[n].done.clone()
+    // The threads above it that left the list and stay out move its place up.
+    let above = b.items.count({ x => x.done.index < done.index && x.step != .Failed && !s.mail.listed.any({ r => r.id == x.done.thread }) })
+    done.index -= std.num.min(above, done.index)
+    s.revert(done)
+}
+
+/// All requests of the action went, or it stopped.
+fn end(mut s: fax.app.State, number: u64) needs { std.sys.Clock } {
+    let .Some(i) = index(s, number) else { return }
+    let b = s.select.bulks[i].clone()
+    let total = b.items.len()
+    let failures = b.items.count({ x => x.step == .Failed })
+    if b.reverses {
+        let _ = s.select.bulks.try_remove(i)
+        s.mail.status = if failures > 0 { "Undo: $failures of $total not undone" } else { "" }
+        return
+    }
+    if b.undone {
+        // A thread whose change waits in the offline queue leaves it, and nothing goes. The undo runs
+        // for the threads that Gmail changed.
+        let items: Vec<Item> = []
+        for x in b.items {
+            let left = if x.step == .Done && x.done.queued is .Some(q) { s.offline.unqueue(q) } else { false }
+            if x.step == .Done && !left { items.push(Item { done: x.done.clone() }) }
+        }
+        s.mail.status = ""
+        s.select.bulks[i] = Bulk { items, at: 0, running: true, reverses: true, ..b }
+        start(mut s, number)
+        return
+    }
+    s.select.bulks[i].running = false
+    let current = if s.notice is .Some(n) { n.undo == .Some(number) } else { false }
+    s.mail.status = if failures == 0 { "" } else { "$failures of $total not changed: ${b.error.clone() ?? ""}" }
+    if current && failures == total { s.notice = .None }
+    else if current && failures > 0 { if s.notice.take() is .Some(n) { s.notice = .Some(fax.app.Notice { text: "${b.text}. $failures failed", ..n }) } }
+    if !current || failures == total { let _ = s.select.bulks.try_remove(i) }
+}
+
+/// Undo the action `number`: each thread that did not fail goes back at once. The requests that did
+/// not go yet do not go. The inverse requests go for each thread that Gmail changed, when the last
+/// request of the action is done. The result is false when there is no such action.
+pub fn undo(mut s: fax.app.State, number: u64) -> bool needs { fax.app.World } {
+    let .Some(i) = index(s, number) else { return false }
+    if s.select.bulks[i].undone { return true }
+    s.select.bulks[i].undone = true
+    let b = s.select.bulks[i].clone()
+    // From the top down, so that each thread goes back to its place.
+    let back: Vec<fax.app.Done> = []
+    for x in b.items { if x.step != .Failed { back.push(x.done.clone()) } }
+    back.sort_by_key({ d => d.index })
+    for d in back { s.revert(d) }
+    s.sort()
+    s.refresh(.None)
+    if b.open is .Some(id) { if s.mail.data.contains(id) { s.open(id) } }
+    if !b.running { end(mut s, number) }
+    s.tell("Action undone", .None)
+    true
+}
+
+/// The threads whose requests did not go yet. Gmail still lists them.
+pub fn waiting(s: fax.app.State, mut out: std.Set<str>) {
+    for b in s.select.bulks { for x in b.items { if x.step == .Waiting { out.insert(x.done.thread.clone()) } } }
+}

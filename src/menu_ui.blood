@@ -1,0 +1,93 @@
+/// The popups of the composer and of the reply box: the button and the list of the From address, the
+/// list of the signatures, and the suggestions.
+namespace fax.menu_ui
+
+/// A row: its name, and a detail such as an address.
+pub struct Row { pub name: str = "", pub detail: str = "" }
+
+const MIN_W: f32 = 240.0
+const MAX_W: f32 = 440.0
+pub const ROW: f32 = 32.0
+
+pub fn height(rows: u64) -> f32 { 8.0 + ROW * rows.to_f32() }
+
+/// The card of a popup. `p` is the palette over the menu color.
+pub fn card_style(mut v: ui.View<fax.app.Msg>, p: fax.theme.Palette) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(p.menu), border: .Some(p.border_strong), border_w: 1.0, radius: fax.theme.RADIUS_12
+        shadow_blur: 40.0, shadow_dy: 16.0, shadow_alpha: fax.draw.shade(if p.dark { 0.6 } else { 0.18 })
+    })
+}
+
+/// A list with one highlighted row. With `checked`, each row has a cell for the check.
+pub fn list(mut v: ui.View<fax.app.Msg>, palette: fax.theme.Palette, key: str, rows: Vec<Row>, highlighted: u64, checked: Option<u64>, pick: (u64) -> fax.app.Msg) {
+    let p = fax.draw.over(palette, palette.menu)
+    let (name_ink, detail_ink) = (fax.draw.Ink { color: p.text }, fax.draw.Ink { color: p.text_tertiary })
+    let check_w: f32 = if checked is .Some(_) { 13.0 + 6.5 } else { 0.0 }
+    let style = card_style(mut v, p)
+    let content: f32 = 0.0
+    for r in rows { content = std.num.max(content, row_w(mut v, r)) }
+    let w = std.num.clamp(content + check_w + 13.0 + 8.0, MIN_W, MAX_W)
+    v.col(key, ui.Box { w: .Fixed(w), h: .Hug, pad: ui.Insets.all(4.0), style }) { mut v =>
+        v.on_click(.Nothing)
+        for i in 0..rows.len() {
+            let r = rows[i]
+            let row = v.style(ui.Style { bg: if i == highlighted { .Some(p.selected) } else { .None }, hover_bg: .Some(p.hover), pressed_bg: .Some(p.accent), radius: fax.theme.RADIUS_6 })
+            v.row("row $i", ui.Box { w: .Fill, h: .Fixed(ROW), gap: 6.5, align: .Center, pad: ui.Insets.xy(6.5, 0.0), style: row }) { mut v =>
+                v.on_click(pick(i))
+                v.describe_click_label(if r.name.is_empty() { r.detail.clone() } else { "${r.name} ${r.detail}" })
+                if checked is .Some(at) {
+                    v.row("check", fax.draw.slot(13.0, 13.0)) { mut v => if at == i { fax.draw.icon(mut v, "icon", "check", fax.draw.ICON, p.text_secondary) } }
+                }
+                let left = w - 8.0 - 13.0 - check_w
+                if !r.name.is_empty() {
+                    let name = fax.draw.fit(mut v, r.name, name_ink, left)
+                    left -= v.measure_text(name, fax.draw.font(name_ink)) + 6.5
+                    fax.draw.text(mut v, "name", name, name_ink)
+                }
+                if !r.detail.is_empty() { fax.draw.text(mut v, "detail", fax.draw.fit(mut v, r.detail, detail_ink, left), detail_ink) }
+            }
+        }
+    }
+}
+
+fn row_w(mut v: ui.View<fax.app.Msg>, r: Row) -> f32 {
+    let font = fax.draw.font(fax.draw.Ink { color: ui.Color.clear() })
+    let w = v.measure_text(r.name, font) + v.measure_text(r.detail, font)
+    if r.name.is_empty() || r.detail.is_empty() { w } else { w + 6.5 }
+}
+
+/// The From address, which opens the list of the addresses.
+pub fn from_button(mut v: ui.View<fax.app.Msg>, p: fax.theme.Palette, alias: fax.gmail.Alias, max: f32, msg: fax.app.Msg) {
+    let style = v.style(ui.Style { hover_bg: .Some(p.hover), pressed_bg: .Some(p.accent), radius: fax.theme.RADIUS_6 })
+    v.row("from", ui.Box { w: .Hug, h: .Fixed(24.0), gap: 3.25, align: .Center, pad: ui.Insets.xy(6.0, 0.0), style }) { mut v =>
+        v.on_click(msg.clone())
+        let label = fax.from.label(alias)
+        v.describe_click_label("From $label")
+        let ink = fax.draw.Ink { color: p.text_secondary }
+        fax.draw.text(mut v, "label", fax.draw.fit(mut v, label, ink, max - 12.0 - 3.25 - fax.draw.ICON), ink)
+        fax.draw.icon(mut v, "icon", "chevron-down", fax.draw.ICON, p.text_tertiary)
+    }
+}
+
+/// The rows of the send-as addresses.
+pub fn alias_rows(aliases: Vec<fax.gmail.Alias>) -> Vec<Row> {
+    let out: Vec<Row> = []
+    for a in aliases { out.push(Row { name: a.name.clone(), detail: a.email.clone() }) }
+    out
+}
+
+/// The rows of the signature menu.
+pub fn signature_rows(items: Vec<fax.signatures.Item>) -> Vec<Row> {
+    let out: Vec<Row> = []
+    for i in items { out.push(Row { name: i.name.clone(), detail: i.detail.clone() }) }
+    out
+}
+
+/// The keys of an open list, for a window without a focused field.
+pub fn keys(mut v: ui.View<fax.app.Msg>, send: (str) -> fax.app.Msg) {
+    v.key(.Up, ui.Mods {}, send("up"))
+    v.key(.Down, ui.Mods {}, send("down"))
+    v.key(.Enter, ui.Mods {}, send("enter"))
+    v.key(.Escape, ui.Mods {}, send("escape"))
+}

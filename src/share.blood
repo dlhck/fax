@@ -1,0 +1,119 @@
+/// What another app shared with Fax. The share extension
+/// (`share-extension/ShareExtension.swift`) copies the files and the links to `Shares/<id>` in the
+/// App Group container and opens `fax://share?id=<id>`.
+///
+/// An id works once: `take` reads the share into memory and deletes it. So no copy stays on the
+/// disk, and the link gives access to no other file. The path of a file goes into no mail, message
+/// or log.
+///
+/// `root` is the folder of the shares. The caller has none in a build without the share extension.
+namespace fax.share
+
+/// Fax takes a share at once. An older one waits for nothing. In nanoseconds.
+const EXPIRES: i64 = 3_600_000_000_000
+const LINKS_LIMIT: u64 = 8192
+
+pub struct Share {
+    /// `http` and `https` links, one on each line.
+    pub links: str = ""
+    pub files: Vec<fax.attach.Attached> = []
+    /// Why a file is not attached.
+    pub error: Option<str> = .None
+}
+
+/// Whether `id` has the form of a UUID. So it is one folder name, not a path.
+pub fn is_id(id: str) -> bool {
+    if id.len() != 36 { return false }
+    for i in 0..id.len() {
+        let dash = i == 8 || i == 13 || i == 18 || i == 23
+        if dash != (id.byte(i) == '-') || (!dash && fax.text.hex_value(id.byte(i)) is .None) { return false }
+    }
+    true
+}
+
+/// The metadata of the file that `path` or its link points to.
+fn metadata(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    let s: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+    s
+}
+
+/// The share with this id. It is gone from the disk after this.
+pub fn take(root: str, id: str) -> Option<Share> needs { std.sys.Fs, std.sys.Stdio } {
+    if !is_id(id) { return .None }
+    let dir = std.path.join(root, id)
+    if (metadata(dir)?).kind != .Dir { return .None }
+    let share = read(dir)
+    let removed = try std.sys.Fs.remove_tree(dir)
+    if removed is .Err(_) { std.sys.Stdio.eprintln("fax: a shared copy was not removed") }
+    .Some(share)
+}
+
+fn read(dir: str) -> Share needs { std.sys.Fs } {
+    let share = Share {}
+    let links = std.path.join(dir, "links")
+    if metadata(links) is .Some(m) && m.len <= LINKS_LIMIT {
+        let web: Vec<str> = []
+        for line in (fax.os.read(links) ?? "").split("\n") {
+            let link = fax.text.strip_suffix(line, "\r") ?? line.clone()
+            if is_web(link) { web.push(link) }
+        }
+        share.links = std.text.join(web, "\n")
+    }
+    // `files/<n>/<name>`: two shared files can have the same name.
+    let places = entries(std.path.join(dir, "files"))
+    places.sort_by_key(|p: str| -> i64 { number(leaf(p)) })
+    let total: u64 = 0
+    for place in places {
+        for path in entries(place) {
+            // The bytes above the limit of Gmail do not go into memory.
+            match try fax.attach.file_in_memory(path, fax.attach.MAX_FILES - total) {
+                .Ok(file) => {
+                    total += file.size
+                    share.files.push(file)
+                },
+                .Err(e) => { if share.error is .None { share.error = .Some(e.text.clone()) } },
+            }
+        }
+    }
+    share
+}
+
+/// The last part of a path.
+fn leaf(path: str) -> str {
+    let .Some(i) = fax.text.rfind(path, "/") else { return path.clone() }
+    path[i + 1..].clone()
+}
+
+/// The number of the folder `name`, or -1 for another name.
+fn number(name: str) -> i64 {
+    let n: Option<u64> = try std.num.parse_u64(name)
+    match n { .Some(v) if v <= 0xffff_ffff => v.to_i64(), _ => -1 }
+}
+
+fn entries(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let list: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(dir)
+    let out: Vec<str> = []
+    for e in list ?? [] { out.push(std.path.join(dir, e.name)) }
+    out
+}
+
+fn is_web(link: str) -> bool {
+    let .Some((scheme, _)) = fax.text.split_once(link, "://") else { return false }
+    if !fax.text.one_of(fax.text.lower(scheme), ["http", "https"]) { return false }
+    for c in link.chars() {
+        if c < 32 || (c >= 127 && c < 160) || std.text.is_whitespace(std.text.Char(c)) { return false }
+    }
+    true
+}
+
+/// Remove the shares that Fax did not take, for example after a crash.
+pub fn remove_expired(root: str) needs { std.sys.Fs, std.sys.Clock } { remove_older(root, EXPIRES) }
+
+fn remove_older(root: str, age: i64) needs { std.sys.Fs, std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns
+    for dir in entries(root) {
+        let .Some(m) = metadata(dir) else { continue }
+        // A time after now has no age.
+        if now >= m.modified.ns && now - m.modified.ns >= age { let _done: Option<()> = try std.sys.Fs.remove_tree(dir) }
+    }
+}

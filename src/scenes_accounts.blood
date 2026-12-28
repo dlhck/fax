@@ -1,0 +1,90 @@
+/// The scenes with several accounts, and what they put into the state.
+namespace fax.scenes
+
+/// A part of a scene that no click does. Only scenes use it.
+pub enum Stage {
+    /// The account of demo mode and three more: one with unread mail, one that Google signed out
+    /// and one without a name.
+    Several,
+    /// Only one account, with this name, address and photo.
+    Profile { name: str, address: str, photo: bool },
+    /// The sign-in of a new account, or of the one that shows.
+    SignIn { new: bool },
+    /// The Google client of the account that shows: its own, or the one of the app.
+    Client { own: bool },
+    /// A second account with three threads, in the list of all inboxes.
+    Unified,
+    /// What a click in the scenes of the setup cannot do.
+    Setup(Screen),
+}
+
+/// An invented landscape.
+const PHOTO: str = "<svg xmlns='http://www.w3.org/2000/svg' width='96' height='96' viewBox='0 0 96 96'><rect width='96' height='96' fill='#7cc4e8'/><circle cx='64' cy='34' r='14' fill='#ffd166'/><path d='M0 70 L30 44 L52 64 L70 50 L96 72 V96 H0 Z' fill='#2f855a'/><path d='M0 82 Q48 66 96 84 V96 H0 Z' fill='#276749'/></svg>"
+
+fn entry(number: u32, address: str, name: str, unread: u64) -> fax.accounts.Entry {
+    fax.accounts.Entry { account: fax.accounts.Account { number }, address: address.clone(), live: fax.accounts.Live { name: name.clone(), signed_in: true, unread } }
+}
+
+fn config(id: str, own: bool) -> Option<fax.config.Config> {
+    .Some(fax.config.Config { google_client_id: id.clone(), google_client_secret: "scene", client_from: .Keychain, own, typesafe_api_key: .None, jev_key_from: .None })
+}
+
+fn show_photo(mut s: fax.app.State) {
+    s.accounts.hub.pictures.want(fax.picture.Wanted { key: "photo", file: std.bytes.of_str(PHOTO).clone(), w: 56, h: 56 })
+    s.session.photo = .Some("photo")
+}
+
+/// The account of demo mode and a second one with each third thread of the fixture, under an id and a
+/// sender of its own.
+fn two_inboxes(mut s: fax.app.State) needs { std.sys.Clock } {
+    let address = "alex@studio.example.com"
+    s.accounts.hub.directory = fax.accounts.with([entry(1, fax.demo.ME, fax.demo.NAME, 0), entry(2, address, "Studio Morgan", 0)])
+    let o = fax.app.State.demo()
+    o.session.account = fax.accounts.Account { number: 2 }
+    o.me = address.clone()
+    let senders: [str; 3] = ["Ines Fuchs", "Harbor Print", "Milo Brandt"]
+    let threads: Vec<fax.gmail.Thread> = []
+    for i in 0..3 {
+        let .Some(stored) = s.mail.data.get_cloned(s.mail.listed[1 + 3 * i].id) else { continue }
+        let t = stored.thread
+        if o.triage.get_cloned(t.id) is .Some(x) { o.triage.insert("studio-${t.id}", x) }
+        t.id = "studio-${t.id}"
+        for m in mut t.messages { m.date -= 20 * 60 * 1000; m.from_name = senders[i].clone() }
+        threads.push(t)
+    }
+    o.fixture = .Some(threads)
+    o.mail = fax.mailbox.Mailbox { status: "Demo data" }
+    o.show(.Inbox)
+    s.accounts.hub.others.push(move o)
+    s.show(.Unified)
+}
+
+pub fn set(mut s: fax.app.State, stage: Stage) needs { std.sys.Clock } {
+    match stage {
+        .Unified => two_inboxes(mut s)
+        .Setup(screen) => set_up(mut s, screen)
+        .Several => {
+            let first = entry(1, fax.demo.ME, fax.demo.NAME, 4)
+            first.live.photo = .Some("photo")
+            let third = entry(3, "alexandra.montgomery-fitzgerald@sales.example.com", "", 0)
+            third.live.signed_in = false
+            s.accounts.hub.directory = fax.accounts.with([first, entry(2, "alex@studio.example.com", "Studio Morgan", 12), third, entry(4, "club@example.com", "", 0)])
+            show_photo(mut s)
+            // The photo is only in the menu.
+            s.session.photo = .None
+        }
+        .Profile { name, address, photo } => {
+            s.name = name.clone()
+            s.me = address.clone()
+            if photo { show_photo(mut s) }
+        }
+        .SignIn { new } => {
+            if new { s.session.account = fax.accounts.Account { number: 5 } }
+            s.accounts.hub.directory.active = s.session.account
+            s.fixture = .None
+            s.mail.status = ""
+            s.session.config = config("scene", false)
+        }
+        .Client { own } => s.session.config = config(fax.setup_file_ui.DEMO_ID, own)
+    }
+}

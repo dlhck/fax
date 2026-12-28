@@ -1,0 +1,89 @@
+namespace fax.views
+
+fn mailbox() -> (fax.mailbox.Mailbox, fax.demo.Fixture) needs { std.sys.Clock } {
+    let f = fax.demo.fixture(NOW)
+    let b = fax.mailbox.Mailbox {}
+    for t in f.threads {
+        if !fax.mailbox.in_view(t, .Label("INBOX")) { continue }
+        b.listed.push(fax.gmail.ThreadRef { id: t.id.clone() })
+        b.data.insert(t.id.clone(), fax.mailbox.Stored { thread: t.clone(), history_id: "", bodies: true })
+    }
+    (b, f)
+}
+
+/// 28 December 2026, 12:00 UTC.
+const NOW: i64 = 1_798_459_200
+
+fn titles(rows: Vec<Row>) -> str {
+    let out: Vec<str> = []
+    for r in rows { out.push(match r { .Header { group, count } => "${group.title()} $count", .Thread { id, .. } => id.clone() }) }
+    std.text.join(out, ", ")
+}
+
+test "the inbox has a header row for each group, and the newest thread is first" {
+    provide { std.sys.Clock.Live } {
+        let (b, f) = mailbox()
+        assert titles(rows(.Inbox, b, f.triage, NOW)) == "Action required 4, roadmap, contract, standup, invoice, Everything else 8, deploy, receipt, weekly, review, sale, club, storage, flight"
+    }
+}
+
+test "a view with one group has no header row" {
+    provide { std.sys.Clock.Live } {
+        let (b, f) = mailbox()
+        assert titles(rows(.Action, b, f.triage, NOW)) == "roadmap, contract, standup, invoice"
+        assert titles(rows(.Category(.Notification), b, f.triage, NOW)) == "deploy, flight"
+    }
+}
+
+test "a thread without an answer of Jev or without data is unsorted, and one after the first page is older" {
+    provide { std.sys.Clock.Live } {
+        let (b, f) = mailbox()
+        f.triage.remove("deploy")
+        let _ = b.data.remove("roadmap")
+        while b.listed.len() < fax.gmail.PAGE_SIZE { b.listed.push(fax.gmail.ThreadRef { id: "x${b.listed.len()}" }) }
+        b.listed.push(fax.gmail.ThreadRef { id: "old" })
+        let all = titles(rows(.Inbox, b, f.triage, NOW))
+        assert all.contains("Unsorted 40, roadmap, deploy, x12") && all.contains("Older 1, old")
+    }
+}
+
+test "the sidebar counts only while the inbox is the loaded list" {
+    provide { std.sys.Clock.Live } {
+        let (b, f) = mailbox()
+        assert count(.Inbox, b, f.triage) == 12 && count(.Action, b, f.triage) == 4 && count(.Rest, b, f.triage) == 8
+        assert count(.Category(.Update), b, f.triage) == 1 && count(.All, b, f.triage) == 0
+        b.loaded = .All
+        assert count(.Inbox, b, f.triage) == 0
+    }
+}
+
+test "a step skips the headers and stops at the ends" {
+    provide { std.sys.Clock.Live } {
+        let (b, f) = mailbox()
+        let all = rows(.Inbox, b, f.triage, NOW)
+        assert step(all, .None, 1) == .Some((1, "roadmap"))
+        assert step(all, .Some("invoice"), 1) == .Some((6, "deploy"))
+        assert step(all, .Some("roadmap"), -1) == .Some((1, "roadmap"))
+        assert step(all, .Some("flight"), 1) == .Some((13, "flight"))
+        let none: Vec<Row> = []
+        assert step(none, .None, 1) is .None
+    }
+}
+
+test "a nested label shows its short name below its parent" {
+    let names: [str; 4] = ["Work", "Work/Halden", "Work/Halden/Legal", "Other/Lone"]
+    let labels: Vec<fax.gmail.Label> = []
+    for n in names { labels.push(fax.gmail.Label { id: n.clone(), name: n.clone() }) }
+    assert tree(labels) == [(0, "Work"), (1, "Halden"), (2, "Legal"), (0, "Other/Lone")]
+}
+
+test "a row of the Drafts view shows the recipients" {
+    provide { std.sys.Clock.Live } {
+        let m = fax.gmail.Message { id: "m", to: "Ann Lee <ann@example.com>, bo@example.com", subject: "Plan", label_ids: ["DRAFT"], date: NOW * 1000 }
+        let t = fax.gmail.Thread { id: "t", messages: [m] }
+        let l = line(t, true, .None, NOW)
+        assert l.draft && l.sender == "Ann Lee, bo@example.com" && l.email == "ann@example.com"
+        t.messages[0].to = ""
+        assert line(t, true, .None, NOW).sender == "No recipients"
+    }
+}

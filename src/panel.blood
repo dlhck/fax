@@ -1,0 +1,31 @@
+/// The file panels of macOS, and the drop of a file on the window. A panel does not block the window
+/// loop: its answer comes with `next`.
+namespace fax.panel
+
+pub extern service Files {
+    /// Call it when the window is there.
+    fn start() = "fax_files_start"
+    fn open() = "fax_files_open"
+    fn save() = "fax_files_save"
+    /// `on` is 1 while the window takes a file that the user drops.
+    fn drops(on: u32) = "fax_files_drops"
+    /// The editor `slot` takes the files dropped on this part of the window. An empty one takes none.
+    fn zone(slot: u32, x: f32, y: f32, w: f32, h: f32) = "fax_files_zone"
+    /// The size of the oldest answer, or 0.
+    fn size() -> u64 = "fax_files_size"
+    fn take(mut out: [u8]) = "fax_files_take"
+}
+
+/// The panel that the state asks for.
+@derive(Copy, Eq, Show)
+pub enum Panel { Open, Save }
+
+/// The message for a file that the user chose or dropped.
+pub fn next() -> Option<fax.app.Msg> needs { Files } {
+    let size = Files.size()
+    if size == 0 { return .None }
+    let bytes: Vec<u8> = Vec.filled(size, 0)
+    Files.take(mut bytes.items.slice_mut(0, bytes.len()))
+    let path = std.text.from_utf8_lossy(bytes[1..size])
+    .Some(.SetupFile(if bytes[0] == 's' { .Save(path) } else { .Read(path) }))
+}

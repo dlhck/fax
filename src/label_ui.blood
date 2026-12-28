@@ -1,0 +1,156 @@
+/// The label picker (`l`): the labels of the user, with a filter. Enter adds or removes the
+/// highlighted label, Escape closes the picker. With a selection, it changes the selected threads. A
+/// label that only some of them have shows a dash, and Enter adds it to the others. When no label has
+/// the typed name, the last row creates a label with that name and adds it, as in Gmail web.
+namespace fax.label_ui
+
+/// Rows that show without a scroll.
+const ROWS: u64 = 8
+const ROW: f32 = 32.0
+
+pub struct Part {
+    pub open: bool = false
+    /// The thread that the picker changes, or `.None` for the selection.
+    thread: Option<str> = .None
+    filter: str = ""
+    highlight: u64 = 0
+}
+
+pub enum Msg {
+    Open, Close,
+    Filter(str),
+    /// Move the highlight.
+    Move(i64),
+    /// Enter: the highlighted row.
+    Choose,
+    Toggle(str),
+    Create,
+}
+
+fn field() -> ui.Id { ui.key("root").child("labels").child("box").child("filter").child("field") }
+
+pub fn update(mut s: fax.app.State, m: Msg, mut cmds: ui.Cmds<fax.app.Msg>) needs { fax.app.World } {
+    match m {
+        .Open => {
+            if s.select.is_empty() && s.mail.selected is .None { return }
+            s.labels_of = Part { open: true, thread: if s.select.is_empty() { s.mail.selected.clone() } else { .None } }
+            cmds.focus(field())
+        }
+        .Close => { let _ = close(mut s) }
+        .Filter(text) => { s.labels_of.filter = text.clone(); s.labels_of.highlight = 0 }
+        .Move(delta) => {
+            let count = (matching(s).len() + (if new_name(s).is_empty() { 0 } else { 1 })).to_i64()
+            if count > 0 { s.labels_of.highlight = std.num.clamp(s.labels_of.highlight.to_i64() + delta, 0, count - 1).to_u64() }
+        }
+        .Choose => {
+            let labels = matching(s)
+            let at = s.labels_of.highlight
+            if at < labels.len() { toggle(mut s, labels[at].id) } else { create(mut s) }
+        }
+        .Toggle(id) => toggle(mut s, id)
+        .Create => create(mut s)
+    }
+}
+
+/// Escape. The result is true when something closed.
+pub fn close(mut s: fax.app.State) -> bool {
+    let was = s.labels_of.open
+    s.labels_of = Part {}
+    was
+}
+
+/// The labels that match the filter, in the order of the sidebar.
+fn matching(s: fax.app.State) -> Vec<fax.gmail.Label> {
+    let filter = fax.text.lower(s.labels_of.filter).trim().clone()
+    s.labels.filter({ l => fax.text.lower(l.name).contains(filter) })
+}
+
+/// The typed name, when no label has it.
+fn new_name(s: fax.app.State) -> str {
+    let name = s.labels_of.filter.trim().clone()
+    let lower = fax.text.lower(name)
+    if s.labels.any({ l => fax.text.lower(l.name) == lower }) { "" } else { name }
+}
+
+/// The threads that the picker changes.
+fn threads(s: fax.app.State) -> Vec<fax.gmail.Thread> {
+    let .Some(id) = s.labels_of.thread else { return fax.select_ui.threads(s) }
+    if s.mail.data.get_view(id) is .Some(x) { [x.thread.clone()] } else { [] }
+}
+
+/// Create the label of the typed name and add it to the threads of the picker. A name that Gmail or
+/// Fax cannot take shows its reason in the status line.
+fn create(mut s: fax.app.State) needs { fax.app.World } {
+    let name = new_name(s)
+    if name.is_empty() { return }
+    let apply: fax.label_edit_ui.Apply = if s.labels_of.thread is .Some(id) { .Thread(id.clone()) } else { .Selection }
+    match fax.label_edit_ui.check_name(name, s.labels, "") {
+        .Ok(good) => { let _ = close(mut s); fax.label_edit_ui.create(mut s, good, .None, .Some(apply)) }
+        .Err(reason) => s.mail.status = reason
+    }
+}
+
+fn toggle(mut s: fax.app.State, id: str) needs { fax.app.World } {
+    if s.labels_of.thread.clone() is .Some(thread) { s.act(.Label(id.clone()), thread) } else { fax.bulk.act(mut s, .Label(id.clone())) }
+    // Without the label, the threads can leave the list of the label view.
+    if threads(s).is_empty() { let _ = close(mut s) }
+}
+
+pub fn keys(s: fax.app.State, mut v: ui.View<fax.app.Msg>) {
+    if s.mail.selected is .Some(_) || !s.select.is_empty() { fax.draw.typed(mut v, 'l', .Labels(.Open)) }
+}
+
+pub fn covers(s: fax.app.State) -> bool { s.labels_of.open && !threads(s).is_empty() }
+
+pub fn draw(s: fax.app.State, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    if !covers(s) { return }
+    let changed = threads(s)
+    let labels = matching(s)
+    let name = new_name(s)
+    let at = s.labels_of.highlight
+    fax.control.dialog(mut v, p, "labels", "Labels", fax.control.Frame { top: 96.0, radius: 16.0, subtle: true }, .Labels(.Close), { mut v, p =>
+        v.row("filter", ui.Box { w: .Fill, h: .Fixed(43.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+            fax.draw.icon(mut v, "icon", "tag", fax.draw.ICON, p.text_tertiary)
+            fax.control.bare_field(mut v, p, "field", "Filter labels…", s.labels_of.filter, { move text => .Labels(.Filter(move text)) })
+            v.on_key(.Enter, ui.Mods {}, .Labels(.Choose))
+            v.on_key(.Down, ui.Mods {}, .Labels(.Move(1)))
+            v.on_key(.Up, ui.Mods {}, .Labels(.Move(-1)))
+        }
+        fax.draw.hline(mut v, p)
+        let count = labels.len() + (if name.is_empty() && !labels.is_empty() { 0 } else { 1 })
+        v.scroll("list", ui.Box { w: .Fill, h: .Fixed(std.num.min(count, ROWS).to_f32() * ROW + 8.0), pad: ui.Insets.all(4.0) }) { mut v =>
+            for i in 0..labels.len() {
+                let l = labels[i]
+                let with = changed.count({ t => t.has_label(l.id) })
+                row(mut v, p, i, l.name, at == i, .Labels(.Toggle(l.id.clone())), { mut v =>
+                    let style = v.style(ui.Style { bg: if with > 0 { .Some(p.primary) } else { .None }, border: .Some(if with > 0 { p.primary } else { p.control_border }), border_w: 1.0, radius: 4.0 })
+                    v.row("check", ui.Box { style, ..fax.draw.slot(16.0, 16.0) }) { mut v =>
+                        if with > 0 { fax.draw.icon(mut v, "icon", if with == changed.len() { "check" } else { "minus" }, 12.0, p.primary_text) }
+                    }
+                    fax.draw.dot(mut v, "dot", fax.draw.label_color(p, l))
+                    let ink = fax.draw.Ink { color: p.text }
+                    fax.draw.text(mut v, "name", fax.draw.fit(mut v, l.name, ink, 360.0), ink)
+                })
+            }
+            if name.is_empty() {
+                if labels.is_empty() { v.row("none", ui.Box { w: .Fill, h: .Fixed(ROW), align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v => fax.draw.text(mut v, "text", "No labels", fax.draw.Ink { color: p.text_tertiary }) } }
+                return
+            }
+            let words = "Create label “$name”"
+            row(mut v, p, labels.len(), words, at == labels.len(), .Labels(.Create), { mut v =>
+                v.row("plus", fax.draw.slot(16.0, 16.0)) { mut v => fax.draw.icon(mut v, "icon", "plus", fax.draw.ICON, p.text_tertiary) }
+                let ink = fax.draw.Ink { color: p.text_secondary }
+                fax.draw.text(mut v, "name", fax.draw.fit(mut v, words, ink, 370.0), ink)
+            })
+        }
+    })
+}
+
+fn row(mut v: ui.View<fax.app.Msg>, p: fax.theme.Palette, i: u64, name: str, on: bool, msg: fax.app.Msg, body: (mut ui.View<fax.app.Msg>) -> ()) {
+    let style = v.style(ui.Style { bg: if on { .Some(p.selected) } else { .None }, hover_bg: .Some(p.hover), pressed_bg: .Some(p.accent), radius: fax.theme.RADIUS_6 })
+    v.row_ix(i, ui.Box { w: .Fill, h: .Fixed(ROW), gap: 10.0, align: .Center, style, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+        v.on_click(msg.clone())
+        v.describe_click_label(name)
+        body(mut v)
+    }
+}

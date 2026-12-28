@@ -1,0 +1,274 @@
+namespace fax.history_sync
+
+/// A history sync that must load more threads than this asks for the list instead.
+pub const FETCH_LIMIT: u64 = 50
+
+/// The two values that can give the place of a thread in the list of a label.
+@derive(Copy, Eq, Show)
+struct Keys {
+    /// The time of the newest message.
+    newest: i64
+    /// The time of the newest message with the label.
+    newest_in: i64
+}
+
+fn keys(t: fax.gmail.Thread, label: str) -> Keys {
+    let k = Keys { newest: std.i64.MIN, newest_in: std.i64.MIN }
+    for m in t.messages {
+        k.newest = std.num.max(k.newest, m.date)
+        if m.has_label(label) { k.newest_in = std.num.max(k.newest_in, m.date) }
+    }
+    k
+}
+
+/// The messages that came into a thread.
+@derive(Eq, Show)
+struct Added { thread: str, messages: Vec<str> }
+
+/// What a history sync does with the changes.
+pub struct Plan {
+    label: str
+    /// The threads whose headers load again.
+    pub fetch: Vec<str> = []
+    /// The threads whose labels changed, with their new data and history id.
+    relabeled: Vec<fax.mail_store.Versioned> = []
+    /// The threads without data that changed in a way that keeps the list as it is. Their data is
+    /// old now.
+    stale: Vec<str> = []
+    /// A thread that the app has no data of can come into the view.
+    list: bool = false
+    /// The keys of the threads with data before the changes.
+    before: Map<str, Keys>
+    /// The threads that got messages, in the order of the records.
+    added: Vec<Added> = []
+    /// The threads to load that Gmail no longer has.
+    pub gone: Vec<str> = []
+    /// The history id of the mailbox after the changes.
+    pub history_id: str
+}
+
+/// The changes of one thread, in the order of the records.
+priv struct Group { thread: str, changes: Vec<fax.gmail.Change> }
+
+priv fn by_thread(changes: Vec<fax.gmail.Change>) -> Vec<Group> {
+    let out: Vec<Group> = []
+    let places: Map<str, u64> = Map.new()
+    for c in changes {
+        let at = out.len()
+        if places.get_view(c.thread) is .Some(i) { at = i.to_owned() }
+        if at == out.len() {
+            places.put(c.thread.clone(), at)
+            out.push(Group { thread: c.thread.clone(), changes: [] })
+        }
+        out[at].changes.push(c.clone())
+    }
+    out
+}
+
+priv fn has_message(t: fax.gmail.Thread, id: str) -> bool {
+    for m in t.messages { if m.id == id { return true } }
+    false
+}
+
+/// The plan for `changes` in the list `listed` of the label `label`. `data` has the threads whose
+/// data is current at the base.
+fn plan(changes: fax.gmail.Changes, label: str, listed: Vec<fax.gmail.ThreadRef>, data: Map<str, fax.gmail.Thread>) -> Plan {
+    let p = Plan { label: label.clone(), before: Map.new(), history_id: changes.history_id.clone() }
+    let junk = label == fax.gmail.TRASH || label == fax.gmail.SPAM
+    for g in by_thread(changes.changes) {
+        let history_id: str = ""
+        let newest: u64 = 0
+        let added: Vec<str> = []
+        // A message came or went.
+        let messages = false
+        // A label of the view, of Trash or of Spam changed.
+        let touches = false
+        // The thread can come into the view.
+        let enters = false
+        for c in g.changes {
+            let n = fax.mailbox.history(c.id) ?? 0
+            if n >= newest { newest = n; history_id = c.id.clone() }
+            match c.kind {
+                .Added => { messages = true; added.push(c.message.clone()) }
+                .Deleted => { messages = true }
+                .Labels { add, remove } => {
+                    for l in add {
+                        if l == label || l == fax.gmail.TRASH || l == fax.gmail.SPAM { touches = true }
+                        if l == label { enters = true }
+                    }
+                    for l in remove {
+                        if l == label || l == fax.gmail.TRASH || l == fax.gmail.SPAM { touches = true }
+                        if !junk && (l == fax.gmail.TRASH || l == fax.gmail.SPAM) { enters = true }
+                    }
+                }
+            }
+        }
+        let got_message = !added.is_empty()
+        if got_message { p.added.push(Added { thread: g.thread.clone(), messages: added }) }
+        if data.get_view(g.thread) is .Some(current) {
+            p.before.put(g.thread.clone(), keys(current, label))
+            let known = true
+            for c in g.changes { if !has_message(current, c.message) { known = false } }
+            if messages || !known { p.fetch.push(g.thread.clone()); continue }
+            let thread = current.to_owned()
+            for c in g.changes {
+                if c.kind is .Labels { add, remove } { thread.apply(.Message { id: c.message.clone(), add: add.clone(), remove: remove.clone() }) }
+            }
+            p.relabeled.push(fax.mail_store.Versioned { thread, history_id })
+            continue
+        }
+        let in_list = for r in listed { if r.id == g.thread { break true } } else { false }
+        if got_message || (in_list && (messages || touches)) {
+            p.fetch.push(g.thread.clone())
+        } else {
+            if !in_list && enters { p.list = true }
+            p.stale.push(g.thread.clone())
+        }
+    }
+    p
+}
+
+/// The threads that load again and the threads whose labels changed.
+priv fn changed(p: Plan) -> Vec<str> {
+    let out = p.fetch.clone()
+    for r in p.relabeled { out.push(r.thread.id.clone()) }
+    out
+}
+
+/// A thread that must go to the top of the list.
+priv struct Top { newest_in: i64, id: str }
+
+/// The list after the changes of `p`, as thread ids. `data` has the current data of each thread
+/// that the app has. `.None`: the order is not certain, and the list must load.
+fn settle(p: Plan, listed: Vec<fax.gmail.ThreadRef>, data: Map<str, fax.gmail.Thread>) -> Option<Vec<str>> {
+    if p.list { return .None }
+    let source: fax.gmail.Source = .Label(p.label.clone())
+    let ids: Vec<str> = []
+    for r in listed { ids.push(r.id.clone()) }
+    let top: Vec<Top> = []
+    for id in changed(p) {
+        let after: Option<Keys> = .None
+        if data.get_view(id) is .Some(t) {
+            if !fax.gmail.contains(p.gone, id) && fax.mailbox.in_view(t, source) { after = .Some(keys(t, p.label)) }
+        }
+        // A thread whose keys did not change keeps its place.
+        if after is .Some(k) {
+            if p.before.get_view(id) is .Some(old) {
+                if old == k && fax.gmail.contains(ids, id) { continue }
+            }
+        }
+        ids.retain { other => other != id }
+        if after is .Some(k) { top.push(Top { newest_in: k.newest_in, id: id.clone() }) }
+    }
+    // A thread goes to the top only when its newest message with the label is newer than each
+    // message of the top thread. Then each of the two orders puts it there.
+    top.sort_by { a, b => if a.newest_in != b.newest_in { a.newest_in.cmp(b.newest_in) } else { a.id.cmp(b.id) } }
+    for t in top {
+        if ids.get_view(0) is .Some(first) {
+            let .Some(thread) = data.get_view(first) else { return .None }
+            if t.newest_in <= keys(thread, p.label).newest { return .None }
+        }
+        let next: Vec<str> = [t.id.clone()]
+        for id in ids { next.push(id.clone()) }
+        ids = next
+    }
+    .Some(ids)
+}
+
+/// The plan after Gmail had no data for the threads `ids`.
+pub fn Plan.without(p: Plan, ids: Vec<str>) -> Plan {
+    let out = p.clone()
+    out.gone.append_cloned(ids)
+    out
+}
+
+/// The threads whose labels changed, for the local mail store.
+pub fn Plan.relabeled(p: Plan) -> Vec<fax.gmail.Fetched> {
+    p.relabeled.map({ r => fax.gmail.Fetched { thread: r.thread.clone(), history_id: r.history_id.clone(), full: false } })
+}
+
+/// The history id from which the sync of the open view starts. `.None` for a full sync: only a
+/// label view whose base is known has a history sync.
+pub fn start(b: fax.mailbox.Mailbox) -> Option<str> {
+    match b.loaded { .Label(_) => b.base.clone(), _ => .None }
+}
+
+/// The threads of the open view whose data is current: Gmail lists them with the history id of
+/// their data.
+fn current_data(b: fax.mailbox.Mailbox) -> Map<str, fax.gmail.Thread> {
+    let out: Map<str, fax.gmail.Thread> = Map.new()
+    for r in b.listed {
+        if b.data.get_view(r.id) is .Some(x) {
+            if !x.history_id.is_empty() && x.history_id == r.history_id { out.put(r.id.clone(), x.thread.clone()) }
+        }
+    }
+    out
+}
+
+/// What a sync does after the changes.
+pub enum Next {
+    /// The threads `fetch` of the plan load. Then `settle_view` puts the list in order.
+    Fetch(Plan)
+    /// The sync asks for the list as a full sync does. The value is a newer history id at which
+    /// the result is correct.
+    List(Option<str>)
+}
+
+/// Takes the changes since the base: applies the label changes to the view, and tells which threads
+/// must load.
+pub fn take_changes(mut b: fax.mailbox.Mailbox, changes: fax.gmail.Changes) -> Next {
+    let label: str = ""
+    match b.loaded { .Label(id) => { label = id.clone() }, _ => { return .List(.None) } }
+    let p = plan(changes, label, b.listed, current_data(b))
+    if p.fetch.len() > FETCH_LIMIT { return .List(.Some(changes.history_id.clone())) }
+    let versions: Map<str, str> = Map.new()
+    for r in p.relabeled {
+        let _ = b.data.modify(r.thread.id) { mut x => x.thread = r.thread.clone(); x.history_id = r.history_id.clone() }
+        versions.put(r.thread.id.clone(), r.history_id.clone())
+    }
+    for ids in [p.stale.clone(), p.fetch.clone()] {
+        for id in ids { b.changed(id, .Labels { add: [], remove: [] }); versions.put(id.clone(), "") }
+    }
+    for r in mut b.listed { if versions.get_view(r.id) is .Some(v) { r.history_id = v.to_owned() } }
+    .Fetch(p)
+}
+
+/// The end of a history sync.
+pub struct Settled {
+    /// The threads that got a message with the label INBOX. The app notifies them.
+    pub new_inbox: Vec<fax.gmail.Thread>
+    /// The list in order. `.None`: the order is not certain, and the sync asks for the list.
+    pub listed: Option<Vec<fax.gmail.ThreadRef>>
+}
+
+/// The threads to load of the plan arrived, and are in the view or in its store.
+pub fn settle_view(b: fax.mailbox.Mailbox, p: Plan) -> Settled {
+    let data = current_data(b)
+    let versions: Map<str, str> = Map.new()
+    for r in b.listed { versions.put(r.id.clone(), r.history_id.clone()) }
+    for id in changed(p) {
+        let _ = data.remove(id)
+        let _ = versions.remove(id)
+        let found: Option<fax.mailbox.Stored> = b.data.get_cloned(id)
+        if found is .None { found = b.store.get_cloned(id) }
+        if found is .Some(x) {
+            data.put(id.clone(), x.thread.clone())
+            versions.put(id.clone(), x.history_id.clone())
+        }
+    }
+    let new_inbox: Vec<fax.gmail.Thread> = []
+    for a in p.added {
+        let .Some(thread) = data.get_view(a.thread) else { continue }
+        for m in thread.messages {
+            if fax.gmail.contains(a.messages, m.id) && m.has_label(fax.gmail.INBOX) { new_inbox.push(thread.to_owned()); break }
+        }
+    }
+    let .Some(ids) = settle(p, b.listed, data) else { return Settled { new_inbox, listed: .None } }
+    let listed: Vec<fax.gmail.ThreadRef> = []
+    for id in ids {
+        let version: str = ""
+        if versions.get_view(id) is .Some(known) { version = known.to_owned() }
+        listed.push(fax.gmail.ThreadRef { id: id.clone(), history_id: version })
+    }
+    Settled { new_inbox, listed: .Some(listed) }
+}

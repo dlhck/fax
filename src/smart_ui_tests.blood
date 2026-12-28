@@ -1,0 +1,214 @@
+namespace fax.smart_ui
+
+fn row_ids(s: fax.app.State) -> str {
+    let out: Vec<str> = []
+    for r in s.rows { if r is .Thread { id, .. } { out.push(id.clone()) } }
+    std.text.join(out, " ")
+}
+
+fn has(s: fax.app.State, id: str, label: str) -> bool {
+    if s.mail.data.get_view(id) is .Some(x) { return x.thread.has_label(label) }
+    if s.mail.store.get_view(id) is .Some(x) { x.thread.has_label(label) } else { false }
+}
+
+/// Demo mode with one filter, and a filter that Jev did not read for any thread.
+fn with_filter() -> fax.app.State needs { std.sys.Clock } {
+    let s = fax.app.State.demo()
+    s.smart.smart.store.filters = [fax.smart.new(1, "Trips", "Zzzz.")]
+    s
+}
+
+fn answer(mut s: fax.app.State, id: str, probability: f64) {
+    s.session.cache.set_answer(id, "$id-0", 1, fax.smart.Answer { revision: 0, probability })
+}
+
+fn notice(s: fax.app.State) -> str { if s.notice is .Some(n) { n.text.clone() } else { "" } }
+
+test "more like this makes a filter, and its view shows its matches" {
+    provide { fax.app.Fake } {
+        let s = fax.app.State.demo()
+        // Without filters, the picker has one row: a new filter.
+        fax.app.play(mut s, [.Open("flight"), .Smart(.More), .Smart(.PickerKey("enter"))])
+        let .Some(e) = s.smart.smart.editor else { assert false; return }
+        assert e.examples.len() == 1 && s.dialog_open()
+        fax.app.play(mut s, [.Smart(.Name("Trips")), .Smart(.Description(.Select { from: 0, to: 9999 })), .Smart(.Description(.Insert("Zzzz."))), .Smart(.Save)])
+        let f = s.smart.smart.store.filters[0].clone()
+        assert f.name == "Trips" && f.description == "Zzzz." && f.mode == .Preview
+        // The example matches at once.
+        assert s.view == .Smart(f.id) && row_ids(s) == "flight" && count(s, f.id) == 1 && title(s, s.view) == "Trips"
+        fax.app.play(mut s, [.Show(.Inbox), .Open("deploy"), .Smart(.More), .Smart(.PickerKey("enter"))])
+        assert notice(s) == "Added to Trips as an example"
+        fax.app.play(mut s, [.Show(.Smart(f.id))])
+        assert row_ids(s).contains("flight") && row_ids(s).contains("deploy") && s.rows.len() == 2
+        assert s.rows[0] is .Thread { line: .Some(l), .. } && l.percent == "100%"
+    }
+}
+
+test "not this takes the thread out and removes the label of the filter" {
+    provide { fax.app.Fake } {
+        let s = fax.app.State.demo()
+        fax.app.play(mut s, [.Smart(.DemoFilters), .Show(.Smart(1))])
+        let before = s.rows.len()
+        assert has(s, "club", "L-travel") && row_ids(s).contains("club")
+        fax.app.play(mut s, [.Open("club"), .Smart(.NotThis)])
+        assert s.rows.len() == before - 1 && !row_ids(s).contains("club") && !has(s, "club", "L-travel")
+        assert notice(s) == "Not Trips. Label Travel removed" && s.mail.selected != .Some("club")
+        assert s.smart.smart.store.filters[0].examples.any({ e => e.thread_id == "club" && !e.matches })
+        fax.app.play(mut s, [.Undo])
+        assert has(s, "club", "L-travel")
+    }
+}
+
+test "a filter that turns on labels its matches once" {
+    provide { fax.app.Fake } {
+        let s = with_filter()
+        answer(mut s, "sale", 0.8)
+        answer(mut s, "club", 0.5)
+        let turn = [fax.smart.Mode.On, fax.smart.Mode.Preview, fax.smart.Mode.On]
+        for i in 0..3 {
+            fax.app.play(mut s, [.Show(.Smart(1)), .Smart(.Edit), .Smart(.Mode(turn[i])), .Smart(.Label(.Some("L-travel"))), .Smart(.Save)])
+            if i == 0 {
+                assert has(s, "sale", "L-travel") && !has(s, "club", "L-travel")
+                // The user removes the label. Off and on again does not add it again.
+                fax.app.play(mut s, [.Act { kind: .Label("L-travel"), id: .Some("sale") }])
+            }
+            assert has(s, "sale", "L-travel") == (i == 0 && notice(s).is_empty())
+        }
+    }
+}
+
+test "the log undoes a change of a filter that hides mail" {
+    provide { fax.app.Fake } {
+        let s = fax.app.State.demo()
+        fax.app.play(mut s, [.Smart(.DemoFilters)])
+        // The example is the mail of a known sender: it left the inbox.
+        assert !has(s, "deploy", "INBOX") && !s.mail.listed.any({ r => r.id == "deploy" })
+        fax.app.play(mut s, [.SmartLog(.Open)])
+        assert s.dialog_open()
+        let .Some(at) = s.smart.smart.log.entries.find_index({ e => e.thread == "deploy" }) else { assert false; return }
+        for _ in 0..at { fax.app.play(mut s, [.SmartLog(.Key("j"))]) }
+        fax.app.play(mut s, [.SmartLog(.Key("enter"))])
+        assert s.smart.smart.log.entries[at].undone && has(s, "deploy", "INBOX")
+        fax.app.play(mut s, [.Escape])
+        assert !s.dialog_open()
+    }
+}
+
+test "the editor makes a label with the name of the filter" {
+    provide { fax.app.Fake } {
+        let s = fax.app.State.demo()
+        fax.app.play(mut s, [.Smart(.Open), .Smart(.Name("travel"))])
+        // A label has this name.
+        assert new_label_name(s) is .None
+        for bad in ["", " ", "a//b", "/a", "Fax/Mine", "inbox", "CATEGORY_X"] {
+            fax.app.play(mut s, [.Smart(.Name(bad.clone()))])
+            assert new_label_name(s) is .None
+        }
+        fax.app.play(mut s, [.Smart(.Name(" Travel plans ")), .Smart(.NewLabel)])
+        let .Some(l) = s.labels.find_index({ l => l.name == "Travel plans" }) else { assert false; return }
+        assert s.smart.smart.editor is .Some(e) && e.actions.label == .Some(s.labels[l].id.clone())
+    }
+}
+
+test "the description is suggested, and again after the user deleted it" {
+    provide { fax.app.Fake } {
+        let s = fax.app.State.demo()
+        fax.app.play(mut s, [.Open("weekly"), .Smart(.More), .Smart(.Pick(.None))])
+        let first = s.smart.description.text.clone()
+        assert !first.is_empty()
+        fax.app.play(mut s, [.Smart(.Description(.Select { from: 0, to: first.len() })), .Smart(.Description(.Delete { unit: .Grapheme, right: false }))])
+        assert s.smart.smart.editor is .Some(e) && e.description.is_empty() && !e.complete()
+        fax.app.play(mut s, [.Smart(.Suggest)])
+        assert s.smart.description.text == first && s.smart.smart.editor is .Some(e) && e.description == first
+    }
+}
+
+test "the editor makes a Gmail filter for the sender of its examples" {
+    provide { fax.app.Fake } {
+        let s = fax.app.State.demo()
+        fax.app.play(mut s, [.Open("weekly"), .Smart(.More), .Smart(.Pick(.None)), .Smart(.Name("News"))])
+        // Without an action, there is nothing for Gmail to do.
+        fax.app.play(mut s, [.Smart(.CreateGmailFilter)])
+        assert !s.filters.open
+        fax.app.play(mut s, [.Smart(.Label(.Some("L-reading"))), .Smart(.Turn(.SkipInbox)), .Smart(.CreateGmailFilter)])
+        assert s.smart.smart.editor is .None && s.smart.smart.store.filters.len() == 1 && s.filters.open
+        assert s.mail.status == "Gmail filter created"
+        let .Some(all) = s.filters.filters else { assert false; return }
+        let f = all[all.len() - 1].clone()
+        assert all.len() == 5 && f.action.add_label_ids == ["L-reading"] && f.action.remove_label_ids == ["INBOX"]
+        assert f.criteria.from is .Some(_)
+        fax.app.play(mut s, [.Escape])
+        assert !s.filters.open
+    }
+}
+
+test "Escape closes the editor, and the second click deletes the filter" {
+    provide { fax.app.Fake } {
+        let s = with_filter()
+        answer(mut s, "sale", 0.9)
+        fax.app.play(mut s, [.Show(.Smart(1)), .Smart(.Edit)])
+        assert s.dialog_open()
+        fax.app.play(mut s, [.Escape])
+        assert !s.dialog_open() && s.view == .Smart(1)
+        fax.app.play(mut s, [.Smart(.Edit), .Smart(.Delete)])
+        assert !s.smart.smart.store.filters.is_empty()
+        fax.app.play(mut s, [.Smart(.Delete)])
+        assert s.smart.smart.store.filters.is_empty() && s.view == .Inbox
+        assert s.session.cache.answer("sale", "sale-0", 1) is .None
+    }
+}
+
+test "without a Jev key the filters load no example" {
+    provide { fax.app.Fake } {
+        let s = fax.app.State.demo()
+        fax.app.play(mut s, [.Smart(.DemoJevOff), .Smart(.DemoFilters)])
+        assert s.smart.smart.texts.is_empty()
+    }
+}
+
+test "each account has its own filters, and its answers find it" {
+    provide { fax.app.Fake } {
+        let s = fax.account_ui.several(2)
+        let other = s.accounts.hub.others[0].session.number
+        fax.account_ui.within(mut s, 0, { mut s =>
+            s.smart.smart.store.filters = [fax.smart.new(1, "Trips", "Zzzz.")]
+            s.session.on = true
+            open_editor_of(mut s)
+            fax.app.play(mut s, [.Smart(.NewLabel)])
+        })
+        let number: u64 = 0
+        for w in s.accounts.hub.others[0].work { if w is .Label(ask) { number = ask.number } }
+        let labels: Vec<fax.gmail.Label> = [fax.gmail.Label { id: "L9", name: "Trips", user: true }]
+        fax.app.play(mut s, [.Accounts(.Elsewhere { session: other, event: .Label(fax.label_job.Answer { number, labels, error: .None }) })])
+        assert s.smart.smart.store.filters.is_empty() && s.smart.smart.editor is .None && s.labels.is_empty()
+        let o: view fax.app.State = s.accounts.hub.others[0]
+        assert o.smart.smart.editor is .Some(e) && e.actions.label == .Some("L9") && o.labels.len() == 1
+    }
+}
+
+test "Gmail can refuse the label of the editor, and the editor stays" {
+    provide { fax.app.Fake } {
+        let s = fax.app.State.demo()
+        s.fixture = .None
+        s.session.on = true
+        fax.app.play(mut s, [.Smart(.Open), .Smart(.Name("Travel plans")), .Smart(.NewLabel)])
+        assert s.mail.status == "Creating the label…" && s.smart.smart.editor is .Some(_)
+        let number: u64 = 0
+        for w in s.work { if w is .Label(ask) { number = ask.number } }
+        fax.app.play(mut s, [.Answer(.Label(fax.label_job.Answer { number, labels: [], error: .Some(.Other("HTTP 409: conflict")) }))])
+        assert s.mail.status == "Label not created: A label with this name exists in Gmail."
+        assert s.smart.smart.editor is .Some(e) && e.actions.label is .None
+    }
+}
+
+fn open_editor_of(mut s: fax.app.State) { s.smart.smart.open_editor(.Some(1), [], [], s.session.cache) }
+
+test "more like this in all inboxes uses the filters of the account of the thread" {
+    provide { fax.app.Fake } {
+        let s = fax.account_ui.several(2)
+        fax.app.play(mut s, [.Show(.Unified), .Open("2/t20"), .Smart(.More), .Smart(.PickerKey("enter"))])
+        let .Some(e) = s.smart.smart.editor else { assert false; return }
+        assert s.session.account.number == 2 && e.examples.len() == 1 && e.examples[0].thread_id == "t20"
+        assert s.accounts.hub.others[0].smart.smart.editor is .None
+    }
+}

@@ -1,0 +1,330 @@
+/// A signature: its HTML for the editor, and its plain-text form for the sent mail.
+namespace fax.signature
+
+@derive(Eq, Show)
+pub struct Signature {
+    html: str
+    /// The plain-text part of the sent mail.
+    text: str
+    /// The key of the signature in the menu (`fax.signatures.Choice.key`). It is empty when
+    /// Fax does not know where the signature came from, as for a draft.
+    key: str = ""
+}
+
+pub fn Signature.new(html: str) -> Signature {
+    Signature { text: to_text(html), html: html.clone() }
+}
+
+pub fn Signature.keyed(move signature: Signature, key: str) -> Signature {
+    signature.key = key.clone()
+    signature
+}
+
+/// Give the message the signature. `Parts.mail` puts it after the body, or after the quote.
+pub fn append(mut parts: fax.editor.Parts, text: str, html: str) {
+    parts.signature = .Some((text.clone(), html.clone()))
+}
+
+const SKIP: [str; 6] = ["head", "style", "script", "title", "template", "noscript"]
+const HEADINGS: [str; 6] = ["h1", "h2", "h3", "h4", "h5", "h6"]
+
+priv struct Line {
+    text: str = ""
+    /// The line has an image. The text of an image goes away.
+    image: bool = false
+}
+
+/// The lines of one table cell, list item or quote. The parent takes them when it ends.
+priv struct Block {
+    tag: str = ""
+    /// The text before the first line, and before each other line.
+    first: str = ""
+    rest: str = ""
+    lines: Vec<Line> = Vec.new<Line>()
+    line: Line = Line {}
+    space: bool = false
+    /// A block ended. The next text starts after an empty line.
+    ended: bool = false
+}
+
+priv fn started(block: Block) -> bool { !block.line.text.is_empty() || block.line.image }
+
+priv struct Link { url: str, start: u64 }
+
+priv struct Out {
+    blocks: Vec<Block>
+    link: Option<Link> = .None
+    /// The open lists: 0 for a list without numbers, or the number of the next item.
+    lists: Vec<u64> = Vec.new<u64>()
+    pre: u64 = 0
+}
+
+/// Add the URL after the text of a link.
+priv fn end_link(mut line: Line, link: Link) {
+    let label = line.text[link.start..].trim()
+    if !label.is_empty() && bare(label) != bare(link.url) { line.text.push(" (${link.url})") }
+}
+
+priv fn bare(s: str) -> str {
+    let out = s.clone()
+    for scheme in ["mailto:", "tel:", "https://", "http://"] {
+        if fax.text.strip_prefix(out, scheme) is .Some(rest) {
+            out = rest
+            break
+        }
+    }
+    if fax.text.strip_prefix(out, "www.") is .Some(rest) { out = rest }
+    fax.text.lower_all(fax.text.trim_end_set(out, "/"))
+}
+
+priv fn end_line(mut out: Out) {
+    let at = out.blocks.len() - 1
+    if started(out.blocks[at]) {
+        let line = std.mem.replace(mut out.blocks[at].line, Line {})
+        if out.link is .Some(link) { end_link(mut line, link) }
+        out.blocks[at].lines.push(line)
+    }
+    if out.link is .Some(link) { out.link = .Some(Link { url: link.url.clone(), start: 0 }) }
+    out.blocks[at].space = false
+}
+
+priv fn start_block(mut out: Out) {
+    end_line(mut out)
+    let at = out.blocks.len() - 1
+    let content = false
+    for line in out.blocks[at].lines {
+        if !line.text.is_empty() || line.image { content = true }
+    }
+    if content { out.blocks[at].lines.push(Line {}) }
+    out.blocks[at].ended = false
+}
+
+priv fn hard_break(mut out: Out) {
+    let at = out.blocks.len() - 1
+    if started(out.blocks[at]) {
+        end_line(mut out)
+    } else {
+        out.blocks[at].lines.push(Line {})
+        out.blocks[at].ended = false
+    }
+}
+
+priv fn put(mut out: Out, s: str) {
+    let at: u64 = 0
+    while at < s.len() {
+        let last = out.blocks.len() - 1
+        if fax.text.is_space(s.byte(at)) {
+            if out.pre > 0 && !out.blocks[last].ended {
+                if s.byte(at) == '\n' { hard_break(mut out) } else { out.blocks[last].line.text.push(" ") }
+            } else if started(out.blocks[last]) {
+                out.blocks[last].space = true
+            }
+            at += 1
+            continue
+        }
+        let end = at
+        while end < s.len() && !fax.text.is_space(s.byte(end)) { end += 1 }
+        word(mut out)
+        out.blocks[last].line.text.push(s[at..end])
+        at = end
+    }
+}
+
+/// Starts a word or an image.
+priv fn word(mut out: Out) {
+    let last = out.blocks.len() - 1
+    if out.blocks[last].ended { start_block(mut out) }
+    if out.blocks[last].space {
+        out.blocks[last].line.text.push(" ")
+        out.blocks[last].space = false
+    }
+}
+
+priv fn open_block(mut out: Out, tag: str, first: str, rest: str) {
+    end_line(mut out)
+    out.blocks.push(Block { tag: tag.clone(), first: first.clone(), rest: rest.clone() })
+}
+
+/// Ends the innermost block of `tag`, and each block in it.
+priv fn close_block(mut out: Out, tag: str) {
+    let found = false
+    for block in out.blocks { if block.tag == tag { found = true } }
+    while found {
+        end_line(mut out)
+        let popped: Option<Block> = try out.blocks.pop()
+        let .Some(block) = popped else { return }
+        if block.tag == "quote" || block.tag == "heading" { start_block(mut out) }
+        let last = out.blocks.len() - 1
+        for i in 0..block.lines.len() {
+            let prefix = if i == 0 { block.first } else { block.rest }
+            out.blocks[last].lines.push(Line { text: "$prefix${block.lines[i].text}", image: block.lines[i].image })
+        }
+        if block.tag == "quote" || block.tag == "heading" { out.blocks[last].ended = true }
+        found = block.tag != tag
+    }
+}
+
+priv fn close_link(mut out: Out) {
+    let .Some(link) = out.link else { return }
+    end_link(mut out.blocks[out.blocks.len() - 1].line, link)
+    out.link = .None
+}
+
+priv fn tag(mut out: Out, name: str, source: str, close: bool) {
+    if name == "a" {
+        close_link(mut out)
+        if !close {
+            if attr(source, "href") is .Some(url) {
+                out.link = .Some(Link { url, start: out.blocks[out.blocks.len() - 1].line.text.len() })
+            }
+        }
+    } else if name == "br" {
+        hard_break(mut out)
+    } else if name == "img" {
+        if (attr(source, "src") ?? "") != "" && (attr(source, "alt") ?? "") != "" {
+            word(mut out)
+            out.blocks[out.blocks.len() - 1].line.image = true
+        }
+    } else if name == "td" || name == "th" {
+        if close { close_block(mut out, "cell") } else { open_block(mut out, "cell", "", "") }
+    } else if name == "table" {
+        if close { end_line(mut out) } else { start_block(mut out) }
+    } else if name == "div" || name == "tr" || name == "dt" || name == "dd" {
+        end_line(mut out)
+    } else if name == "p" || name == "pre" || name == "dl" {
+        if close {
+            end_line(mut out)
+            out.blocks[out.blocks.len() - 1].ended = true
+        } else {
+            start_block(mut out)
+        }
+        if name == "pre" { out.pre = if close { 0 } else { 1 } }
+    } else if name == "ul" || name == "ol" {
+        if close {
+            close_block(mut out, "item${out.lists.len()}")
+            let _popped: Option<u64> = try out.lists.pop()
+        } else {
+            out.lists.push(if name == "ol" { 1 } else { 0 })
+        }
+    } else if name == "li" {
+        // A new item ends the item before it, also without an end tag.
+        let item = "item${out.lists.len()}"
+        close_block(mut out, item)
+        if !close {
+            let first: str = "* "
+            if out.lists.len() > 0 {
+                let last = out.lists.len() - 1
+                if out.lists[last] > 0 {
+                    first = "${out.lists[last]}. "
+                    out.lists[last] += 1
+                }
+            }
+            open_block(mut out, item, first, " ".repeat(first.len()))
+        }
+    } else if name == "blockquote" {
+        if close { close_block(mut out, "quote") } else { open_block(mut out, "quote", "> ", "> ") }
+    } else if fax.text.one_of(name, HEADINGS) {
+        let prefix = "${"#".repeat((name.byte(1) - '0').to_u64())} "
+        if close { close_block(mut out, "heading") } else { open_block(mut out, "heading", prefix, prefix) }
+    }
+}
+
+/// The value of the attribute `name` of a tag. `source` is the text after the tag name.
+priv fn attr(source: str, name: str) -> Option<str> {
+    let at: u64 = 0
+    while true {
+        while at < source.len() && (fax.text.is_space(source.byte(at)) || source.byte(at) == '/') { at += 1 }
+        if at == source.len() { return .None }
+        let start = at
+        at += 1
+        while at < source.len() && !fax.text.is_space(source.byte(at)) && source.byte(at) != '=' && source.byte(at) != '/' { at += 1 }
+        let found = fax.text.lower(source[start..at]) == name
+        let after = source.skip_bytes(at, fax.text.is_space)
+        let value: str = ""
+        if after < source.len() && source.byte(after) == '=' {
+            at = source.skip_bytes(after + 1, fax.text.is_space)
+            let from = at
+            if at < source.len() && (source.byte(at) == '"' || source.byte(at) == '\'') {
+                from = at + 1
+                at = fax.text.find(source, source[at..from], from) ?? source.len()
+                value = source[from..at].clone()
+                at = std.num.min(at + 1, source.len())
+            } else {
+                while at < source.len() && !fax.text.is_space(source.byte(at)) { at += 1 }
+                value = source[from..at].clone()
+            }
+        }
+        if found { return .Some(html.decode_entities(value)) }
+    }
+    .None
+}
+
+/// The offset of the `>` that ends the tag. A `>` in a quoted value does not end it.
+priv fn tag_end(s: str, from: u64) -> u64 {
+    let quote: u8 = 0
+    for i in from..s.len() {
+        let b = s.byte(i)
+        if quote != 0 {
+            if b == quote { quote = 0 }
+        } else if b == '"' || b == '\'' {
+            quote = b
+        } else if b == '>' {
+            return i
+        }
+    }
+    s.len()
+}
+
+/// The signature as lines of text. Table cells become lines, images go away, and a link
+/// becomes `text (url)`, or only the text when it shows the URL.
+pub fn to_text(source: str) -> str {
+    let lower = fax.text.lower(source)
+    let out = Out { blocks: [Block {}] }
+    let at: u64 = 0
+    while at < source.len() {
+        let open = fax.text.find(source, "<", at) ?? source.len()
+        if open > at { put(mut out, html.decode_entities(source[at..open].clone())) }
+        if open == source.len() { break }
+        if source.matches_at(open, "<!--") {
+            at = match fax.text.find(source, "-->", open) { .Some(end) => end + 3, .None => source.len() }
+            continue
+        }
+        let close = source.matches_at(open, "</")
+        let start = if close { open + 2 } else { open + 1 }
+        let end = source.skip_bytes(start, fax.text.is_alnum)
+        if end == start && !close && !source.matches_at(open, "<!") && !source.matches_at(open, "<?") {
+            put(mut out, "<")
+            at = open + 1
+            continue
+        }
+        let name = lower[start..end].clone()
+        let stop = tag_end(source, end)
+        at = std.num.min(stop + 1, source.len())
+        if !close && fax.text.one_of(name, SKIP) {
+            at = match fax.text.find(lower, "</$name", at) {
+                .Some(found) => std.num.min(tag_end(source, found) + 1, source.len())
+                .None => source.len()
+            }
+            continue
+        }
+        tag(mut out, name, source[end..stop], close)
+    }
+    while out.blocks.len() > 1 {
+        let inner = out.blocks[out.blocks.len() - 1].tag.clone()
+        close_block(mut out, inner)
+    }
+    end_line(mut out)
+    let lines: Vec<str> = []
+    for line in out.blocks[0].lines {
+        let text = fax.text.trim_end_wide(line.text)
+        // A line with only an image goes away. Where the HTML has a gap, one empty line stays.
+        let gap = !line.image && lines.len() > 0 && !lines[lines.len() - 1].is_empty()
+        if !text.is_empty() || gap { lines.push(text) }
+    }
+    let text = fax.text.trim_end_wide(std.text.join(lines, "\n"))
+    while text.starts_with("\u{a0}") || text.starts_with(" ") || text.starts_with("\n") {
+        let first: u64 = if text.starts_with("\u{a0}") { 2 } else { 1 }
+        text = text[first..].clone()
+    }
+    text
+}

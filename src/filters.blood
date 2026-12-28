@@ -1,0 +1,173 @@
+/// Gmail filters (`users.settings.filters`). A filter is a rule that Gmail applies on its
+/// server to each new message, also while Fax is closed.
+///
+/// Fax reads the filters with `filters.list`, which accepts `gmail.modify`. It creates a filter
+/// for the sender of the examples of a smart filter with `filters.create`, which accepts only
+/// `gmail.settings.basic`. It deletes no filter.
+namespace fax.filters
+
+@derive(Eq, Show, std.Json)
+pub struct Filter {
+    /// Empty for a filter that Gmail did not create yet.
+    @std.Json(omit_empty)
+    pub id: str = ""
+    pub criteria: Criteria = Criteria {}
+    pub action: Action = Action {}
+}
+
+/// A message must match each criterion that is set.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Criteria {
+    @std.Json(omit_empty)
+    pub from: Option<str> = .None
+    @std.Json(omit_empty)
+    pub to: Option<str> = .None
+    @std.Json(omit_empty)
+    pub subject: Option<str> = .None
+    /// Gmail search syntax, as "Has the words" in Gmail web.
+    @std.Json(omit_empty)
+    pub query: Option<str> = .None
+    /// Gmail search syntax, as "Doesn't have" in Gmail web.
+    @std.Json(omit_empty)
+    pub negated_query: Option<str> = .None
+    @std.Json(omit_empty)
+    pub has_attachment: Option<bool> = .None
+    @std.Json(omit_empty)
+    pub exclude_chats: Option<bool> = .None
+    /// Bytes.
+    @std.Json(omit_empty)
+    pub size: Option<u64> = .None
+    @std.Json(omit_empty)
+    pub size_comparison: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Action {
+    @std.Json(omit_empty)
+    pub add_label_ids: Vec<str> = []
+    @std.Json(omit_empty)
+    pub remove_label_ids: Vec<str> = []
+    @std.Json(omit_empty)
+    pub forward: Option<str> = .None
+}
+
+/// `text` with a capital first letter.
+pub fn capital(text: str) -> str {
+    let out: str = ""
+    let first = true
+    for c in text.chars() {
+        if first { out.push_char(std.text.upper_char(std.text.Char(c))) } else { out.push_scalar(c) }
+        first = false
+    }
+    out
+}
+
+/// The parts, joined with commas, with a capital first letter.
+fn sentence(parts: Vec<str>, empty: str) -> str {
+    if parts.is_empty() { empty.clone() } else { capital(std.text.join(parts, ", ")) }
+}
+
+/// Bytes in the unit that Gmail web shows: MB from 1 MB on, else KB.
+fn bytes(size: u64) -> str {
+    if size >= 1_000_000 { "${size / 1_000_000} MB" } else { "${(size + 999) / 1_000} KB" }
+}
+
+/// What a new filter does.
+@derive(Eq, Show)
+pub struct Plan {
+    /// A user label id.
+    pub label: Option<str> = .None
+    pub skip_inbox: bool = false
+    pub mark_read: bool = false
+    pub star: bool = false
+}
+
+pub fn Plan.action(p: Plan) -> Action {
+    let action = Action {}
+    if p.label is .Some(label) { action.add_label_ids.push(label.clone()) }
+    if p.star { action.add_label_ids.push(fax.gmail.STARRED.clone()) }
+    if p.skip_inbox { action.remove_label_ids.push(fax.gmail.INBOX.clone()) }
+    if p.mark_read { action.remove_label_ids.push(fax.gmail.UNREAD.clone()) }
+    action
+}
+
+/// A filter for mail from this address.
+pub fn from_sender(address: str, plan: Plan) -> Filter {
+    Filter { criteria: Criteria { from: .Some(address.trim().clone()) }, action: plan.action() }
+}
+
+/// A filter for mail with this subject. No flow makes one yet.
+pub fn with_subject(subject: str, plan: Plan) -> Filter {
+    Filter { criteria: Criteria { subject: .Some(subject.trim().clone()) }, action: plan.action() }
+}
+
+/// The filter in an answer of Gmail.
+pub fn of_value(v: std.json.Value) -> Option<Filter> {
+    let filter: Option<Filter> = try std.json.decode<Filter>(v.encode())
+    filter
+}
+
+/// The body of `filters.create`.
+pub fn Filter.value(f: Filter) -> std.json.Value { std.json.Value.parse(std.json.encode(f)) ?? .Null }
+
+/// The Gmail search for the conversations that the filter matches now. Only `from` and
+/// `subject`, which are the criteria that Fax creates. Fax does not apply a filter to old mail yet.
+pub fn Filter.existing_query(f: Filter) -> str {
+    let terms: Vec<str> = []
+    if f.criteria.from is .Some(from) { terms.push("from:($from)") }
+    if f.criteria.subject is .Some(subject) { terms.push("subject:($subject)") }
+    std.text.join(terms, " ")
+}
+
+/// The criteria in plain words, such as `From ann@example.com, has an attachment`.
+pub fn Filter.criteria_text(f: Filter) -> str {
+    let c = f.criteria
+    let parts: Vec<str> = []
+    if c.from is .Some(from) { parts.push("from $from") }
+    if c.to is .Some(to) { parts.push("to $to") }
+    if c.subject is .Some(s) { parts.push("subject \"$s\"") }
+    if c.query is .Some(q) { parts.push("has the words \"$q\"") }
+    if c.negated_query is .Some(q) { parts.push("does not have \"$q\"") }
+    if c.has_attachment == .Some(true) { parts.push("has an attachment") }
+    if c.size is .Some(size) {
+        let than = if c.size_comparison == .Some("smaller") { "smaller than" } else { "larger than" }
+        parts.push("$than ${bytes(size)}")
+    }
+    if c.exclude_chats == .Some(true) { parts.push("not in chats") }
+    sentence(parts, "All mail")
+}
+
+/// The actions in plain words. `label` gives the name of a user label id.
+pub fn Filter.action_text(f: Filter, label: (str) -> Option<str>) -> str {
+    let parts: Vec<str> = []
+    for id in f.action.add_label_ids {
+        parts.push(match id {
+            "STARRED" => "star it",
+            "IMPORTANT" => "always mark it as important",
+            "TRASH" => "delete it",
+            _ => match fax.text.strip_prefix(id, "CATEGORY_") {
+                .Some(category) => "categorize it as ${capital(std.text.lower(category))}",
+                .None => match label(id) {
+                    .Some(name) => "apply the label $name",
+                    .None => "apply a label that does not exist now",
+                },
+            },
+        })
+    }
+    for id in f.action.remove_label_ids {
+        parts.push(match id {
+            "INBOX" => "skip the inbox",
+            "UNREAD" => "mark it as read",
+            "SPAM" => "never send it to spam",
+            "IMPORTANT" => "never mark it as important",
+            _ => match label(id) {
+                .Some(name) => "remove the label $name",
+                .None => "remove a label that does not exist now",
+            },
+        })
+    }
+    if f.action.forward is .Some(to) { parts.push("forward it to $to") }
+    sentence(parts, "No action")
+}

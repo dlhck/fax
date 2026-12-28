@@ -1,0 +1,42 @@
+/// The search of the palette in Gmail.
+namespace fax.find_job
+
+/// The threads that one search asks for: `threads.list` costs 10 units, and each result that is not
+/// in memory costs 40 more for its metadata.
+pub const RESULTS: u64 = 10
+
+pub struct Ask {
+    pub number: u64
+    pub query: str
+    /// The threads that the app has. Gmail does not send them again.
+    pub known: std.Set<str> = []
+}
+
+/// A thread that Gmail found, with its data when the app did not have it.
+pub struct Found { pub id: str, pub data: Option<fax.mailbox.Stored> = .None }
+
+/// `found` has the order of Gmail.
+pub struct Answer { pub number: u64, pub found: Vec<Found> = [], pub error: Option<fax.net.Error> = .None }
+
+/// `current` is false when the user typed again or closed the palette.
+pub fn perform(g: fax.gmail.Gmail, ask: Ask, current: () -> bool) -> Answer needs { fax.gmail.Web } {
+    match try search(g, ask, current) {
+        .Ok(found) => Answer { number: ask.number, found }
+        .Err(e) => Answer { number: ask.number, error: .Some(e) }
+    }
+}
+
+fn search(g: fax.gmail.Gmail, ask: Ask, current: () -> bool) -> Vec<Found> needs { fax.gmail.Web } fails { fax.net.Error } {
+    let tally = fax.net.Tally {}
+    let (refs, _) = g.thread_refs(.Search(ask.query.clone()), RESULTS, .None, mut tally)?
+    let out: Vec<Found> = []
+    for r in refs {
+        if ask.known.contains(r.id) { out.push(Found { id: r.id.clone() }); continue }
+        if !current() { return out }
+        let data: Option<fax.mailbox.Stored> = if g.thread(r.id, false, mut tally)? is .Some(f) {
+            .Some(fax.mailbox.Stored { thread: f.thread.clone(), history_id: f.history_id.clone(), bodies: false })
+        } else { .None }
+        out.push(Found { id: r.id.clone(), data })
+    }
+    out
+}

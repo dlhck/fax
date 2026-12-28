@@ -1,0 +1,174 @@
+/// The services of macOS that the app uses below its window: HTTPS, the keychain and private
+/// files. A test provides the layers without a network and without a keychain.
+namespace fax.os
+
+/// One HTTPS request. `body` is empty for a request without a body.
+pub struct Request {
+    pub method: str = "GET"
+    pub url: str
+    pub headers: Vec<(str, str)> = []
+    pub body: Vec<u8> = []
+    pub timeout_s: u32 = 30
+}
+
+pub struct Reply {
+    pub status: u16
+    /// The `Retry-After` header.
+    pub retry_after: Option<str> = .None
+    pub body: Vec<u8> = []
+}
+
+/// The request got no HTTP answer: the name of the host did not resolve, the connection did
+/// not open, or it broke or timed out.
+@derive(Eq, Show)
+pub struct NoAnswer { pub cause: str }
+
+pub shareable service Http {
+    fn send(r: Request) -> Reply fails { NoAnswer }
+}
+
+/// Each request fails. For tests and for demo mode.
+pub layer Http.Offline: Http {
+    fn send(_r: Request) -> Reply fails { NoAnswer } { fail NoAnswer { cause: "No network" } }
+}
+
+/// The secrets of the user. Each one has a name below the service of the app.
+pub shareable service Keychain {
+    fn get(name: str) -> Option<str>
+    /// False when macOS did not save it.
+    fn set(name: str, value: str) -> bool
+    /// No such secret is not an error.
+    fn delete(name: str) -> bool
+}
+
+/// There is no secret, and none can be saved. For tests and for demo mode.
+pub layer Keychain.None: Keychain {
+    fn get(_name: str) -> Option<str> { .None }
+    fn set(_name: str, _value: str) -> bool { false }
+    fn delete(_name: str) -> bool { false }
+}
+
+/// The desktop around the app. In a capture it opens nothing, and copies to no pasteboard of the
+/// user.
+pub shareable service Desktop {
+    /// Open an address in the browser.
+    fn open(url: str)
+    /// Copy a text.
+    fn copy(text: str)
+    /// The text of the pasteboard, or an empty one.
+    fn paste() -> str
+    /// The width of a text on one line, for a layout that needs it before the drawing. `face` is
+    /// `ui.FACE_REGULAR`, `ui.FACE_MEDIUM` or `ui.FACE_SEMIBOLD`.
+    fn text_width(text: str, pt: f32, face: u8) -> f32
+}
+
+/// Without fonts, each character is half as wide as the size.
+pub layer Desktop.None: Desktop {
+    fn open(_url: str) {}
+    fn copy(_text: str) {}
+    fn paste() -> str { "" }
+    fn text_width(text: str, pt: f32, _face: u8) -> f32 { fax.text.char_count(text).to_f32() * pt * 0.5 }
+}
+
+pub layer Desktop.Native: Desktop needs { Mac } {
+    fn open(url: str) { Mac.open_url(url) }
+    fn copy(text: str) { Mac.copy_text(text) }
+    fn paste() -> str {
+        let out: Vec<u8> = Vec.filled(Mac.paste_size(), 0)
+        if !out.is_empty() { Mac.paste_copy(mut out.items.slice_mut(0, out.len())) }
+        std.text.from_utf8_lossy(out)
+    }
+    fn text_width(text: str, pt: f32, face: u8) -> f32 { Mac.text_width(text, pt, if face == ui.FACE_SEMIBOLD { 2 } else if face == ui.FACE_MEDIUM { 1 } else { 0 }) }
+}
+
+/// The C functions of `os_mac.m`.
+priv shareable extern service Mac {
+    fn http(method: [u8], url: [u8], headers: [u8], body: [u8], timeout_s: u32) -> u64 = "fax_http_send"
+    fn http_limited(method: [u8], url: [u8], headers: [u8], body: [u8], timeout_s: u32, max: u64, redirects: u32) -> u64 = "fax_http_limited"
+    fn http_status(h: u64) -> i32 = "fax_http_status"
+    fn http_size(h: u64, part: u32) -> u64 = "fax_http_size"
+    fn http_copy(h: u64, part: u32, mut out: [u8]) = "fax_http_copy"
+    fn http_free(h: u64) = "fax_http_free"
+    fn open_url(url: [u8]) = "fax_open_url"
+    fn copy_text(text: [u8]) = "fax_copy_text"
+    fn paste_size() -> u64 = "fax_paste_size"
+    fn paste_copy(mut out: [u8]) = "fax_paste_copy"
+    fn text_width(text: [u8], pt: f32, weight: u32) -> f32 = "fax_text_width"
+    fn secret_size(name: [u8]) -> i64 = "fax_secret_size"
+    fn secret_copy(name: [u8], mut out: [u8]) = "fax_secret_copy"
+    fn secret_set(name: [u8], value: [u8]) -> i32 = "fax_secret_set"
+    fn secret_delete(name: [u8]) -> i32 = "fax_secret_delete"
+}
+
+priv fn part(h: u64, index: u32) -> Vec<u8> needs { Mac } {
+    let out: Vec<u8> = Vec.filled(Mac.http_size(h, index), 0)
+    if !out.is_empty() { Mac.http_copy(h, index, mut out.items.slice_mut(0, out.len())) }
+    out
+}
+
+/// `NSURLSession` with the TLS of macOS.
+pub layer Http.Native: Http needs { Mac } {
+    fn send(r: Request) -> Reply fails { NoAnswer } { reply(Mac.http(r.method, r.url, lines(r), r.body, r.timeout_s))? }
+}
+
+pub layer LimitedHttp.Native: LimitedHttp needs { Mac } {
+    fn send(r: Request, max: u64, redirects: bool) -> Reply fails { NoAnswer } {
+        reply(Mac.http_limited(r.method, r.url, lines(r), r.body, r.timeout_s, max, if redirects { 1 } else { 0 }))?
+    }
+}
+
+fn lines(r: Request) -> str {
+    let out: str = ""
+    for h in r.headers { out.push("${h.0}: ${fax.text.one_line(h.1)}\n") }
+    out
+}
+
+/// Takes the answer out of the C function and frees it.
+fn reply(h: u64) -> Reply needs { Mac } fails { NoAnswer } {
+    let status = Mac.http_status(h)
+    let first = part(h, 0)
+    let body = part(h, 1)
+    Mac.http_free(h)
+    let note = std.text.from_utf8_lossy(first)
+    if status <= 0 { fail NoAnswer { cause: note } }
+    Reply { status: status.to_u16(), retry_after: if note.is_empty() { .None } else { .Some(note) }, body }
+}
+
+pub layer Keychain.Native: Keychain needs { Mac } {
+    fn get(name: str) -> Option<str> {
+        let size = Mac.secret_size(name)
+        if size < 0 { return .None }
+        let out: Vec<u8> = Vec.filled(size.to_u64(), 0)
+        if size > 0 { Mac.secret_copy(name, mut out.items.slice_mut(0, out.len())) }
+        .Some(std.text.from_utf8_lossy(out))
+    }
+    fn set(name: str, value: str) -> bool { Mac.secret_set(name, value) == 0 }
+    fn delete(name: str) -> bool { Mac.secret_delete(name) == 0 }
+}
+
+/// The home folder of the user, and the folders of the app in it.
+pub fn config_dir() -> str needs { std.sys.Env } { home("Library/Application Support/fax") }
+pub fn cache_dir() -> str needs { std.sys.Env } { home("Library/Caches/fax") }
+pub fn home(path: str) -> str needs { std.sys.Env } { std.path.join(std.sys.Env.var("HOME") ?? "/", path) }
+
+/// Writes a file that only the user can read (mode 0600). The new file replaces the old one in
+/// one step.
+pub fn write_private(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.parent(path) ?? "/"
+    std.sys.Fs.make_dir_all(dir)?
+    let temporary = "$path.new"
+    let _ = try std.sys.Fs.remove(temporary)
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temporary), .CreateNew, 0o600)?
+    let written = try std.sys.Fs.write_all(fd, bytes)
+    let synced = try std.sys.Fs.sync(fd, .Stable)
+    std.sys.Fs.close(move fd)?
+    if written is .Err(e) { fail e.clone() }
+    if synced is .Err(e) { fail e.clone() }
+    std.sys.Fs.rename(temporary, path)?
+}
+
+/// The text of a file, or `.None` when it is not there or is not text.
+pub fn read(path: str) -> Option<str> needs { std.sys.Fs } {
+    let text: Option<str> = try std.sys.Fs.read_text(path)
+    text
+}

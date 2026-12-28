@@ -1,0 +1,39 @@
+namespace fax.smart_log
+
+fn travel(thread: str) -> Entry { Entry { time: 1_764_000_000, filter: 1, thread: thread.clone(), acts: [.Label("L-travel"), .SkipInbox] } }
+
+test "a log without a path has no file" {
+    provide { std.sys.MemFs } {
+        let log = Log {}
+        log.save()
+        log.delete()
+        assert log.entries.is_empty()
+    }
+}
+
+test "saves, loads and deletes the log with ids only" {
+    provide { std.sys.MemFs } {
+        let file = "/data/smart_log.json"
+        let log = load_from(file)
+        assert log.entries.is_empty()
+        log.add(travel("t1"))
+        log.add(travel("t2"))
+        log.save()
+        let text = fax.os.read(file) ?? ""
+        assert text.contains("\"skip_inbox\"") && text.contains("\"t2\"")
+        let loaded = load_from(file)
+        assert loaded.entries == log.entries
+        assert loaded.entries[0].thread == "t2"
+        loaded.delete()
+        assert !std.sys.Fs.exists(file)?
+        fax.os.write_private("/data/bad", std.bytes.of_str("x"))?
+        assert load_from("/data/bad").entries.is_empty()
+    }
+}
+
+test "keeps the newest entries" {
+    let log = Log {}
+    for i in 0..MAX_ENTRIES + 5 { log.add(travel("t$i")) }
+    assert log.entries.len() == MAX_ENTRIES
+    assert log.entries[0].thread == "t${MAX_ENTRIES + 4}"
+}

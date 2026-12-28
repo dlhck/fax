@@ -751,6 +751,12 @@
       return;
     }
     if (e.key === 'Enter' && !e.shiftKey && !cmd) return exitBlock(e);
+    // WebKit makes a paragraph of this key when the event comes from AppKit.
+    if (e.key === 'Enter' && e.shiftKey && !cmd && !e.altKey) {
+      e.preventDefault();
+      document.execCommand('insertLineBreak');
+      return;
+    }
     if (e.key === 'Tab') {
       e.preventDefault();
       const sel = getSelection();

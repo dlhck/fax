@@ -1,0 +1,13 @@
+/// A request with a limit for the size of the answer. `Http` follows redirects and has no limit.
+namespace fax.os
+
+pub shareable service LimitedHttp {
+    /// Sends the request with HTTPS only. Without `redirects`, a redirect is the answer. The request
+    /// stops and fails when the body has more than `max` bytes.
+    fn send(r: Request, max: u64, redirects: bool) -> Reply fails { NoAnswer }
+}
+
+/// Each request fails. For tests and for demo mode.
+pub layer LimitedHttp.Offline: LimitedHttp {
+    fn send(_r: Request, _max: u64, _redirects: bool) -> Reply fails { NoAnswer } { fail NoAnswer { cause: "No network" } }
+}

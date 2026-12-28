@@ -1,0 +1,83 @@
+namespace fax.label_ui
+
+fn names(s: fax.app.State) -> str { std.text.join(s.labels.map({ l => l.name.clone() }), ", ") }
+fn has(s: fax.app.State, thread: str, label: str) -> bool { s.mail.data.get_view(thread) is .Some(x) && x.thread.has_label(label) }
+fn told(s: fax.app.State) -> str { if s.notice is .Some(n) { n.text.clone() } else { "" } }
+
+test "the label picker adds and removes a label" {
+    provide { fax.app.Fake } {
+        let s = fax.session.signed_in(["a", "b"])
+        let x = fax.app.Screen.open(s)
+        // Without a thread, there is nothing to label.
+        x.press(mut s, "l")
+        assert !s.labels_of.open
+        fax.app.play(mut s, [.Open("a")])
+        x.draw(s)
+        x.press(mut s, "l")
+        assert x.w.focused() == field()
+        x.input(mut s, "zo")
+        assert matching(s).map({ l => l.id.clone() }) == ["3"]
+        x.press(mut s, "enter")
+        assert has(s, "a", "3") && s.labels_of.open
+        x.press(mut s, "enter")
+        assert !has(s, "a", "3")
+        x.press(mut s, "escape")
+        assert !s.labels_of.open && told(s) == "Label Zoo removed"
+        x.press(mut s, "s")
+        assert s.mail.data.get_view("a") is .Some(a) && a.thread.starred()
+    }
+}
+
+test "the arrows move the highlight and stop at the ends" {
+    provide { fax.app.Fake } {
+        let s = fax.session.signed_in(["a"])
+        fax.app.play(mut s, [.Open("a")])
+        let x = fax.app.Screen.open(s)
+        x.press(mut s, "l up down down down down")
+        assert s.labels_of.highlight == 2
+        x.input(mut s, "a")
+        // "Art" and "art/ink", then the row that creates "a".
+        assert s.labels_of.highlight == 0
+        x.press(mut s, "down down down")
+        assert s.labels_of.highlight == 2 && matching(s).len() == 2
+    }
+}
+
+test "the picker creates a label and adds it" {
+    provide { fax.app.Fake } {
+        let s = fax.session.signed_in(["a"])
+        fax.app.play(mut s, [.Open("a")])
+        let x = fax.app.Screen.open(s)
+        x.press(mut s, "l")
+        x.input(mut s, "zoo")
+        assert new_name(s) == ""
+        x.input(mut s, " 2026")
+        assert new_name(s) == "zoo 2026"
+        x.press(mut s, "enter")
+        assert !s.labels_of.open && s.mail.status == "Creating the label…"
+        assert names(s) == "Art, art/ink, Zoo"
+        let sent: Vec<fax.label_job.Ask> = []
+        for w in s.work { if w is .Label(ask) { sent.push(ask.clone()) } }
+        assert sent.len() == 1 && sent[0].what == .Create { name: "zoo 2026", color: .None }
+        let made = fax.gmail.Label { id: "9", name: "zoo 2026", user: true }
+        fax.session.take(mut s, .Label(fax.label_job.Answer { number: sent[0].number, labels: [made] }))
+        assert names(s) == "Art, art/ink, Zoo, zoo 2026" && has(s, "a", "9") && told(s) == "Label zoo 2026 added"
+        // Fax keeps its own names.
+        x.draw(s)
+        x.press(mut s, "l")
+        x.input(mut s, "Fax/New")
+        x.press(mut s, "enter")
+        assert s.labels_of.open && s.mail.status.contains("Fax/")
+    }
+}
+
+test "with a selection, the picker completes a label that some threads have" {
+    provide { fax.app.Fake } {
+        let s = fax.session.signed_in(["a", "b"])
+        fax.app.play(mut s, [.Open("a"), .Act { kind: .Label("3"), id: .None }])
+        fax.app.play(mut s, [.Select(.Toggle(.Some("a"))), .Select(.Toggle(.Some("b"))), .Labels(.Open), .Labels(.Toggle("3"))])
+        assert has(s, "a", "3") && has(s, "b", "3") && s.labels_of.open
+        fax.app.play(mut s, [.Labels(.Toggle("3"))])
+        assert !has(s, "a", "3") && !has(s, "b", "3")
+    }
+}

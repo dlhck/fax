@@ -1,0 +1,30 @@
+/// What happens to a message of the composer or of the reply box: the place for Undo Send, Send
+/// later, the outbox and the drafts. `composer_ui.blood` describes how to use it.
+namespace fax.compose_hooks
+
+/// The message is finished. `at` is the time of "Send later" in Unix seconds, or `.None` for now.
+/// The composer is still open: `fax.composer_ui.finish(mut s)` closes it.
+pub fn finished(mut s: fax.app.State, l: fax.send.Letter, at: Option<i64>) needs { fax.app.World } { fax.draft_ui.finished(mut s, l, at) }
+
+/// The user changed the message.
+pub fn edited(mut s: fax.app.State, owner: fax.send.Owner) needs { fax.app.World } { fax.draft_ui.edited(mut s, owner) }
+
+/// The message as it is now, after `fax.composer_ui.snapshot` or `fax.reply_ui.snapshot`. `empty`: the
+/// user wrote nothing.
+pub fn snapshot(mut s: fax.app.State, l: fax.send.Letter, empty: bool) needs { fax.app.World } { fax.draft_ui.take_snapshot(mut s, l, empty) }
+
+/// The user closes the composer or the reply box, and the message can have content.
+pub fn closes(mut s: fax.app.State, owner: fax.send.Owner) needs { fax.app.World } { fax.draft_ui.closes(mut s, owner) }
+
+/// The user discards the message of the composer and its draft.
+pub fn discarded(mut s: fax.app.State) needs { fax.app.World } { fax.draft_ui.discarded(mut s) }
+
+/// The answer to `fax.compose.Ask.Changed` or `.Gone`.
+pub fn resolved(mut s: fax.app.State, how: fax.compose.Resolution) needs { fax.app.World } { fax.draft_ui.resolved(mut s, how) }
+
+/// `⌘⇧↵` or the button "Send later". For the composer, `Composer.open_later` opens the picker.
+/// `fax.composer_ui.schedule` and `fax.reply_ui.schedule` take the time.
+pub fn later(mut s: fax.app.State, owner: fax.send.Owner) needs { fax.app.World } { fax.later_ui.choose(mut s, owner) }
+
+/// The picker of "Send later" above the footer of the composer, while `composer.later`.
+pub fn later_picker(s: fax.app.State, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) { fax.later_ui.popup(s, p, mut v) }

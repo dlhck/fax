@@ -19,15 +19,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install Rust
+      - name: Install Blood
         run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
+          scripts/install-blood "$RUNNER_TEMP/blood"
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/blood/blood" pkg fetch
       - name: Build Fax.app
         run: |
           scripts/build-app --out dist
-          if grep -a -F -q -e '.apps.googleusercontent.com' -e 'GOCSPX-' dist/Fax.app/Contents/MacOS/Fax; then
-              echo "The binary contains a Google client. A build of GitHub must not contain one." >&2
+          if grep -r -a -F -q -e '.apps.googleusercontent.com' -e 'GOCSPX-' dist/Fax.app/Contents; then
+              echo "The app contains a Google client. A build of GitHub must not contain one." >&2
               exit 1
           fi
           # A zip keeps the mode bits and the signature. The artifact zip does not.

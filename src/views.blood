@@ -1,0 +1,226 @@
+/// The views of the sidebar and the rows of the list, without the drawing.
+namespace fax.views
+
+@derive(Eq, Show)
+pub enum View {
+    Inbox, Action, Rest,
+    Category(fax.jev.Category),
+    /// A Gmail label of the user, or one of `SYSTEM`, by label id.
+    Label(str),
+    /// All Mail: each thread except spam and trash.
+    All,
+    /// The results of a Gmail search query.
+    Search(str),
+    /// The messages that go out later.
+    Scheduled,
+    /// The inboxes of all accounts.
+    Unified,
+    /// The threads of a smart filter, by its id.
+    Smart(u32),
+}
+
+/// The label id, the title and the icon of the views of Gmail.
+pub const SYSTEM: [(str, str, str); 5] = [
+    ("STARRED", "Starred", "nav-star")
+    ("DRAFT", "Drafts", "nav-drafts")
+    ("SENT", "Sent", "nav-sent")
+    ("TRASH", "Trash", "nav-trash")
+    ("SPAM", "Spam", "nav-spam")
+]
+
+/// The threads that this view shows.
+pub fn View.source(v: View) -> fax.gmail.Source {
+    match v {
+        .Label(id) => .Label(id.clone())
+        .All => .All
+        .Search(query) => .Search(query.clone())
+        _ => .Label("INBOX")
+    }
+}
+
+pub fn View.title(v: View, labels: Vec<fax.gmail.Label>) -> str {
+    match v {
+        .Inbox => "Inbox"
+        .Action => "Action required"
+        .Rest => "Everything else"
+        .Category(c) => c.name()
+        .All => "All Mail"
+        .Search(query) => "Search: $query"
+        .Scheduled => "Scheduled"
+        .Unified => "All inboxes"
+        .Smart(_) => "Smart filter"
+        .Label(id) => {
+            for s in SYSTEM { if s.0 == id { return s.1.clone() } }
+            for l in labels { if l.id == id { return l.name.clone() } }
+            ""
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Group {
+    Action, Rest,
+    /// Jev has not answered yet, or no API key is set.
+    Unsorted,
+    /// Inbox threads after the first page. Jev does not sort them.
+    Older,
+}
+
+pub fn Group.title(g: Group) -> str {
+    match g { .Action => "Action required", .Rest => "Everything else", .Unsorted => "Unsorted", .Older => "Older" }
+}
+
+/// What a row shows of its thread.
+@derive(Eq, Show)
+pub struct Line {
+    pub sender: str
+    pub email: str
+    pub subject: str
+    pub date: str
+    pub draft: bool = false
+    pub unread: bool = false
+    pub starred: bool = false
+    pub attachment: bool = false
+    /// The pill. A thread that needs an action has none, because the group title says it.
+    pub category: Option<fax.jev.Category> = .None
+    /// How sure Jev is that the thread matches the smart filter of the view. It takes the place of the
+    /// category.
+    pub percent: str = ""
+    /// The name of the account, in the list of all inboxes.
+    pub account: str = ""
+}
+
+@derive(Eq, Show)
+pub enum Row {
+    Header { group: Group, count: u64 },
+    /// `at` is the index in the list of Gmail. A thread without data has no line.
+    Thread { at: u64, id: str, line: Option<Line> },
+}
+
+/// The recipients of a draft: the names, or else the addresses.
+fn draft_line(m: fax.gmail.Message) -> (str, str) {
+    let names: Vec<str> = []
+    let first: str = ""
+    for r in fax.reply.addresses(m.to) {
+        if first.is_empty() { first = r.email.clone() }
+        names.push(if r.name.is_empty() { r.email.clone() } else { r.name.clone() })
+    }
+    (if names.is_empty() { "No recipients" } else { std.text.join(names, ", ") }, first)
+}
+
+fn line(t: fax.gmail.Thread, drafts: bool, triage: Option<fax.jev.Triage>, now: i64) -> Line needs { std.sys.Clock } {
+    // A row of the Drafts view shows the draft: its recipients and its subject.
+    let draft: Option<u64> = if drafts { t.draft() } else { .None }
+    let at = draft ?? t.last_index()
+    let m = t.messages[at]
+    let (sender, email) = if draft is .Some(_) { draft_line(m) } else {
+        (if m.from_name.is_empty() { m.from_email.clone() } else { m.from_name.clone() }, m.from_email.clone())
+    }
+    let category: Option<fax.jev.Category> = if triage is .Some(x) { if x.needs_action() { .None } else { .Some(x.category) } } else { .None }
+    Line {
+        sender, email, category
+        subject: m.subject.clone()
+        date: fax.dates.short(m.date, now)
+        draft: draft is .Some(_)
+        unread: t.unread(), starred: t.starred(), attachment: t.has_attachment()
+    }
+}
+
+/// The rows of `view`. The inbox has a header row for each group. A view with one group has none:
+/// the header of the list shows its title and its count.
+pub fn rows(view: View, b: fax.mailbox.Mailbox, triage: std.Map<str, fax.jev.Triage>, now: i64) -> Vec<Row> needs { std.sys.Clock } {
+    let drafts = view == .Label("DRAFT")
+    let groups: Vec<(Group, Vec<Row>)> = [(.Action, []), (.Rest, []), (.Unsorted, []), (.Older, [])]
+    let flat: Vec<Row> = []
+    let grouped = view.source() == .Label("INBOX") && !(view is .Label(_))
+    for at in 0..b.listed.len() {
+        let id = b.listed[at].id
+        let sorted: Option<fax.jev.Triage> = triage.get_cloned(id)
+        let shown: Option<Line> = if b.data.get_view(id) is .Some(s) { .Some(line(s.thread, drafts, sorted, now)) } else { .None }
+        let known = shown is .Some(_)
+        let row: Row = .Thread { at, id: id.clone(), line: shown }
+        if !grouped { flat.push(row); continue }
+        let group: u64 = if at >= fax.gmail.PAGE_SIZE { 3 } else if !known { 2 } else if sorted is .Some(x) { if x.needs_action() { 0 } else { 1 } } else { 2 }
+        let keep = match view {
+            .Action => group == 0
+            .Rest => group == 1
+            .Category(c) => if sorted is .Some(x) { group == 1 && x.category == c } else { false }
+            _ => { groups[group].1.push(row); continue }
+        }
+        if keep { flat.push(row) }
+    }
+    if !grouped || view != .Inbox { return flat }
+    for (group, threads) in move groups {
+        if threads.is_empty() { continue }
+        flat.push(.Header { group, count: threads.len() })
+        flat.append_move(threads)
+    }
+    flat
+}
+
+/// The threads of `view` for the sidebar. Only the inbox views have a count, and only while the
+/// inbox is the loaded list.
+pub fn count(view: View, b: fax.mailbox.Mailbox, triage: std.Map<str, fax.jev.Triage>) -> u64 {
+    if b.loaded != .Label("INBOX") { return 0 }
+    if view is .Inbox { return b.listed.len() }
+    let n: u64 = 0
+    for r in b.listed {
+        if !b.data.contains(r.id) { continue }
+        let .Some(x) = triage.get_view(r.id) else { continue }
+        let counts = match view {
+            .Action => x.needs_action()
+            .Rest => !x.needs_action()
+            .Category(c) => !x.needs_action() && x.category == c
+            _ => false
+        }
+        if counts { n += 1 }
+    }
+    n
+}
+
+/// The row that `delta` steps from the thread `from` reach. Only rows with data count. Without a
+/// `from` in the rows, it is the first one.
+pub fn step(rows: Vec<Row>, from: Option<str>, delta: i64) -> Option<(u64, str)> {
+    let threads: Vec<(u64, str)> = []
+    let current: Option<i64> = .None
+    for i in 0..rows.len() {
+        if rows[i] is .Thread { id, line: .Some(_), .. } {
+            if from == .Some(id.clone()) { current = .Some(threads.len().to_i64()) }
+            threads.push((i, id.clone()))
+        }
+    }
+    if threads.is_empty() { return .None }
+    let next = if current is .Some(c) { std.num.clamp(c + delta, 0, threads.len().to_i64() - 1) } else { 0 }
+    .Some(threads[next.to_u64()].clone())
+}
+
+/// The key that sorts a label name: its parts in lower case, so that a nested label comes directly
+/// after its parent.
+pub fn sort_key(name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in name.split("/") { out.push(fax.text.lower(part)) }
+    out
+}
+
+/// The depth and the short name of each label. A label is below the nearest label whose name is a
+/// parent of its name. The parents come first.
+pub fn tree(labels: Vec<fax.gmail.Label>) -> Vec<(u64, str)> {
+    let depths: std.Map<str, u64> = []
+    let out: Vec<(u64, str)> = []
+    for l in labels {
+        let (depth, name): (u64, str) = (0, l.name.clone())
+        let i = l.name.len()
+        while i > 0 {
+            i -= 1
+            if l.name.byte(i) != '/' { continue }
+            if depths.get_view(l.name[0..i]) is .Some(d) {
+                depth = d + 1
+                name = l.name[i + 1..].clone()
+                break
+            }
+        }
+        depths.insert(l.name.clone(), depth)
+        out.push((depth, name))
+    }
+    out
+}

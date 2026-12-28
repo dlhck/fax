@@ -1,0 +1,216 @@
+/// The requests for the drafts of the app. A worker sends them to Gmail, and demo mode does them on
+/// drafts in memory.
+namespace fax.draft_work
+
+/// The message of a job, with all that a save or a send needs.
+pub struct Order {
+    pub job: u64
+    pub letter: fax.send.Letter
+    pub known: fax.autosave.Known
+    pub marker: fax.drafts.Marker
+}
+
+pub enum Work {
+    /// `background` lets the save wait for the quota.
+    Save { order: Order, background: bool },
+    Send(Order),
+    Discard { known: fax.autosave.Known, token: str },
+    /// Delete the drafts that hold these messages.
+    Delete { messages: Vec<str> },
+    /// Open a draft by its id, or by the id of its message. `edit` can open it in the reply box.
+    Open { draft: Option<str>, message: Option<str>, edit: bool },
+    Count,
+    /// Find or make the draft of a message of the outbox. See `fax.outbox_ui`.
+    Prepare(fax.mail_store.Unsent),
+    /// Send a message of the outbox through its draft.
+    Post { unsent: fax.mail_store.Unsent, draft: str },
+    /// Read a scheduled draft before its send. See `fax.later_ui`.
+    Read(str),
+    /// Send the scheduled draft with this raw message.
+    SendDraft { draft: fax.gmail.DraftRef, raw: str },
+    /// Load the recipients and the subject of a scheduled draft.
+    Summary(str),
+}
+
+/// The requests are those of the outbox.
+pub fn Work.of_outbox(w: Work) -> bool { w is .Prepare(_) || w is .Post { .. } }
+
+pub enum Event {
+    Saved { job: u64, message: fax.compose.Outgoing, result: Result<fax.autosave.Outcome, fax.net.Error> },
+    /// `unsent` is the raw message for the outbox, and whether Gmail may have sent it.
+    Sent { job: u64, result: Result<fax.autosave.Outcome, fax.net.Error>, unsent: Option<(str, bool)> },
+    Discarded { message: Option<str>, error: Option<fax.net.Error> },
+    Deleted { count: u64, done: Vec<str>, error: Option<fax.net.Error> },
+    Opened { result: Result<fax.gmail.Opened, fax.net.Error>, edit: bool },
+    /// The number of drafts, or `.None` after an error.
+    Count(Option<u64>),
+    Prepared { id: i64, result: Result<str, fax.net.Error> },
+    Posted { draft: str, error: Option<fax.net.Error> },
+    /// The draft and its raw message, or `.None` when it is gone.
+    Read { draft: str, result: Result<Option<(fax.gmail.DraftRef, str)>, fax.net.Error> },
+    DraftSent { draft: str, error: Option<fax.net.Error> },
+    /// The recipients and the subject, or `.None` after an error.
+    Summary { draft: str, found: Option<(str, str)> },
+}
+
+/// The complete message, with the header `X-Fax-Draft`. It reads the local files.
+fn complete(o: Order) -> fax.gmail.Draft needs { std.sys.Fs } fails { fax.net.Error } {
+    let m = o.letter.message
+    match try fax.attach.load(m.files, m.inline) {
+        .Ok(files) => { let d = fax.send.draft(o.letter, files); d.marker = .Some(o.marker.header()); d }
+        .Err(e) => fail .Other(e.text.clone())
+    }
+}
+
+fn thread(o: Order) -> Option<str> { if o.letter.answer is .Some(a) { .Some(a.thread_id.clone()) } else { .None } }
+
+fn save(o: Order, background: bool) -> fax.autosave.Outcome needs { fax.autosave.Store, std.sys.Fs } fails { fax.net.Error } {
+    fax.autosave.save(o.known, o.marker.token, complete(o)?, thread(o), background)?
+}
+
+fn send(o: Order) -> Event needs { fax.autosave.Store, std.sys.Fs } {
+    let d = match try complete(o) { .Ok(d) => d.clone(), .Err(e) => return .Sent { job: o.job, result: .Err(e), unsent: .None } }
+    let marker = d.marker.take()
+    let result = try fax.autosave.send(o.known, o.marker.token, d, thread(o))
+    let unsent: Option<(str, bool)> = .None
+    // Without a connection, the complete message goes into the outbox.
+    if result is .Err(e) && fax.outbox_ui.waits(e, o.known.draft is .Some(_)) is .Some(sending) {
+        d.marker = marker
+        unsent = .Some((d.rfc822(), sending))
+    }
+    .Sent { job: o.job, result, unsent }
+}
+
+fn delete(messages: Vec<str>, mut done: Vec<str>) needs { fax.autosave.Store } fails { fax.net.Error } {
+    for d in fax.autosave.Store.list(false)?.0 {
+        if !messages.contains(d.message_id) { continue }
+        fax.autosave.Store.delete(d.id)?
+        done.push(d.message_id.clone())
+    }
+}
+
+fn open(draft: Option<str>, message: Option<str>) -> fax.gmail.Opened needs { fax.autosave.Store } fails { fax.net.Error } {
+    let id = draft.clone()
+    if id is .None && message is .Some(m) {
+        for d in fax.autosave.Store.list(false)?.0 { if d.message_id == m { id = .Some(d.id.clone()) } }
+    }
+    let .Some(own) = id else { fail .Other("Gmail has no such draft now") }
+    fax.autosave.Store.open(own)?
+}
+
+/// Does `work`. `count` gives the number of drafts.
+pub fn perform(work: Work, count: () -> Option<u64>) -> Event needs { fax.autosave.Store, std.sys.Fs } {
+    match work {
+        .Save { order, background } => .Saved { job: order.job, message: order.letter.message.clone(), result: try save(order, background) }
+        .Send(order) => send(order)
+        .Discard { known, token } => {
+            let error: Option<fax.net.Error> = match try fax.autosave.discard(known, token) { .Ok(_) => .None, .Err(e) => .Some(e.clone()) }
+            .Discarded { message: if known.draft is .Some(d) { .Some(d.message_id.clone()) } else { .None }, error }
+        }
+        .Delete { messages } => {
+            let done: Vec<str> = []
+            let error: Option<fax.net.Error> = match try delete(messages, mut done) { .Ok(_) => .None, .Err(e) => .Some(e.clone()) }
+            .Deleted { count: messages.len(), done, error }
+        }
+        .Open { draft, message, edit } => .Opened { result: try open(draft, message), edit }
+        .Count => .Count(count())
+        .Prepare(u) => .Prepared { id: u.id, result: try fax.outbox_ui.draft_of(u) }
+        .Post { unsent, draft } => {
+            // A sent mail has no `X-Fax-Draft` header.
+            let error: Option<fax.net.Error> = match try fax.autosave.Store.send_raw(draft, fax.gmail.without_marker(unsent.raw), unsent.thread) { .Ok(_) => .None, .Err(e) => .Some(e.clone()) }
+            .Posted { draft: draft.clone(), error }
+        }
+        .Read(draft) => .Read { draft: draft.clone(), result: try fax.autosave.Store.raw(draft) }
+        .SendDraft { draft, raw } => {
+            let thread: Option<str> = if draft.thread_id.is_empty() { .None } else { .Some(draft.thread_id.clone()) }
+            let error: Option<fax.net.Error> = match try fax.autosave.Store.send_raw(draft.id, raw, thread) { .Ok(_) => .None, .Err(e) => .Some(e.clone()) }
+            .DraftSent { draft: draft.id.clone(), error }
+        }
+        .Summary(draft) => {
+            let found: Option<(str, str)> = match try fax.autosave.Store.open(draft) { .Ok(o) => .Some((o.message.to.clone(), o.message.subject.clone())), .Err(_) => .None }
+            .Summary { draft: draft.clone(), found }
+        }
+    }
+}
+
+/// The drafts of demo mode, as raw RFC 5322 text, as Gmail keeps them.
+@derive(std.Default)
+pub struct Demo {
+    pub drafts: Vec<(fax.gmail.DraftRef, str)> = []
+    /// The number of saves.
+    pub made: u64 = 0
+    /// A scene makes the saves fail with this error.
+    pub fail: Option<str> = .None
+    /// A scene makes the sends fail as without a network.
+    pub lost: bool = false
+}
+
+fn Demo.failed(d: Demo) fails { fax.net.Error } { if d.fail is .Some(e) { fail .Other(e.clone()) } }
+
+fn Demo.index(d: Demo, id: str) -> u64 fails { fax.net.Error } {
+    let .Some(at) = d.drafts.find_index({ x => x.0.id == id }) else { fail .NotFound("HTTP 404: Demo mode has no such draft") }
+    at
+}
+
+/// Demo mode has no network, so each send fails.
+fn Demo.send_error(d: Demo) -> fax.net.Error { if d.lost { .NotReached("host not found") } else { .Other("Demo mode has no network") } }
+
+pub layer InMemory(demo: std.sync.Shared<std.sync.Mutex<Demo>>): fax.autosave.Store {
+    fn list(_b: bool) -> (Vec<fax.gmail.DraftRef>, bool) fails { fax.net.Error } {
+        std.sync.Shared.with_mutex(demo) { mut d => (d.drafts.map({ x => x.0.clone() }), true) }
+    }
+    fn get(id: str, _b: bool) -> Option<fax.gmail.DraftRef> fails { fax.net.Error } {
+        std.sync.Shared.with_mutex(demo) { mut d => match try d.index(id) { .Ok(at) => .Some(d.drafts[at].0.clone()), .Err(_) => .None } }
+    }
+    fn create(m: fax.gmail.Draft, thread: Option<str>, _b: bool) -> fax.gmail.DraftRef fails { fax.net.Error } {
+        std.sync.Shared.with_mutex(demo) { mut d =>
+            d.failed()?
+            d.made += 1
+            let n = d.made
+            let made = fax.gmail.DraftRef { id: "r-new-$n", message_id: "r-new-$n-m$n", thread_id: thread.clone() ?? "draft-new-$n" }
+            d.drafts.push((made.clone(), m.rfc822()))
+            made
+        }
+    }
+    fn create_raw(_r: str, _t: Option<str>) -> fax.gmail.DraftRef fails { fax.net.Error } {
+        fail std.sync.Shared.with_mutex(demo) { mut d => d.send_error() }
+    }
+    fn update(id: str, m: fax.gmail.Draft, _t: Option<str>, _b: bool) -> fax.gmail.DraftRef fails { fax.net.Error } {
+        std.sync.Shared.with_mutex(demo) { mut d =>
+            d.failed()?
+            d.made += 1
+            let at = d.index(id)?
+            d.drafts[at].0.message_id = "$id-m${d.made}"
+            d.drafts[at].1 = m.rfc822()
+            d.drafts[at].0.clone()
+        }
+    }
+    fn find(token: str, _b: bool) -> Option<fax.gmail.DraftRef> fails { fax.net.Error } {
+        std.sync.Shared.with_mutex(demo) { mut d =>
+            match d.drafts.find_index({ x => x.1.contains("token=$token") }) { .Some(at) => .Some(d.drafts[at].0.clone()), .None => .None }
+        }
+    }
+    fn send(_i: Option<str>, _m: fax.gmail.Draft, _t: Option<str>) fails { fax.net.Error } {
+        fail std.sync.Shared.with_mutex(demo) { mut d => d.send_error() }
+    }
+    fn delete(id: str) fails { fax.net.Error } { std.sync.Shared.with_mutex(demo) { mut d => d.drafts.retain({ x => x.0.id != id }) } }
+    fn open(id: str) -> fax.gmail.Opened fails { fax.net.Error } {
+        std.sync.Shared.with_mutex(demo) { mut d => let at = d.index(id)?; fax.gmail.open_raw(d.drafts[at].0, d.drafts[at].1) }
+    }
+    fn raw(id: str) -> Option<(fax.gmail.DraftRef, str)> fails { fax.net.Error } {
+        std.sync.Shared.with_mutex(demo) { mut d => match try d.index(id) { .Ok(at) => .Some(d.drafts[at].clone()), .Err(_) => .None } }
+    }
+    fn send_raw(_i: str, _r: str, _t: Option<str>) fails { fax.net.Error } {
+        fail std.sync.Shared.with_mutex(demo) { mut d => d.send_error() }
+    }
+}
+
+/// Does `work` on the drafts of demo mode.
+pub fn perform_demo(mut demo: Demo, work: Work) -> Event needs { std.sys.Fs } {
+    let count = demo.drafts.len()
+    let state = std.sync.Shared.new_mutex<Demo>(std.mem.take(mut demo))
+    let out = provide { InMemory(state) } { perform(work, { => .Some(count) }) }
+    std.sync.Shared.with_mutex(state) { mut d => demo = std.mem.take(mut d) }
+    std.sync.Shared.release_mutex(move state)
+    out
+}

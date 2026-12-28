@@ -1,0 +1,92 @@
+/// The photo of the account. The OpenID Connect userinfo endpoint of Google gives the URL of the
+/// photo with the scope `userinfo.profile`
+/// (<https://developers.google.com/identity/openid-connect/openid-connect#obtaininguserprofileinformation>).
+/// A second request without a token gets the image. The photo is hostile input: only a PNG or a
+/// JPEG from a Google host, with a size limit, goes to the UI.
+namespace fax.gmail
+
+const USERINFO: str = "https://openidconnect.googleapis.com/v1/userinfo"
+/// The largest image, in bytes. Google sends a photo of 96 × 96 pixels.
+pub const PHOTO_BYTES: u64 = 262_144
+/// The largest width and height, in pixels.
+const PHOTO_SIDE: u32 = 1024
+
+@derive(Eq, Show, Copy)
+pub enum PhotoFormat { Png, Jpeg }
+
+pub struct Photo { pub format: PhotoFormat, pub bytes: Vec<u8> }
+
+/// The photo of the account. `.None` when the session does not have the scope of the photo, or the
+/// account has no photo.
+pub fn Gmail.photo(g: Gmail) -> Option<Photo> needs { Web, fax.os.LimitedHttp } fails { fax.net.Error } {
+    if !g.permits(fax.oauth.PROFILE_SCOPE)? { return .None }
+    let token = g.token(.None)?
+    let info = fax.net.send(fax.os.Request { url: USERINFO, headers: [("Authorization", "Bearer $token")] })?
+    let decoded: Option<std.json.Value> = try std.json.decode<std.json.Value>(info.body)
+    let .Some(profile) = decoded else { fail .Parse }
+    let url = json_text(profile, "picture")
+    if url.is_empty() { return .None }
+    if !photo_allowed(url) { fail .Other("The photo is not on a Google host") }
+    // Without a token and without a redirect, because a redirect could go to another host.
+    let image = match try fax.os.LimitedHttp.send(fax.os.Request { url: url.clone() }, PHOTO_BYTES + 1, false) {
+        .Ok(r) => r,
+        .Err(e) => fail .NotReached(e.cause.clone()),
+    }
+    if image.status < 200 || image.status > 299 { fail .Other("HTTP ${image.status}") }
+    .Some(Photo { format: photo_check(image.body)?, bytes: image.body.clone() })
+}
+
+/// True for an `https` URL on a host below `googleusercontent.com`, without a user or a port.
+fn photo_allowed(url: str) -> bool {
+    for b in std.bytes.of_str(url) { if b <= ' ' || b > '~' { return false } }
+    let .Some(rest) = fax.text.strip_prefix(url, "https://") else { return false }
+    let host: str = ""
+    for b in std.bytes.of_str(rest) {
+        if fax.text.has_byte("/?#", b) { break }
+        // A user, a port and an escape have other characters.
+        if !fax.text.is_alnum(b) && b != '.' && b != '-' { return false }
+        host.push_char(std.text.Char(b.to_u32()))
+    }
+    fax.text.lower(host).ends_with(".googleusercontent.com")
+}
+
+/// The format of an image that is in the limits.
+pub fn photo_check(bytes: [u8]) -> PhotoFormat fails { fax.net.Error } {
+    if bytes.len > PHOTO_BYTES { fail .Other("The photo is too large") }
+    let .Some((format, width, height)) = photo_size(bytes) else { fail .Other("The photo is not a PNG or a JPEG") }
+    if width < 1 || width > PHOTO_SIDE || height < 1 || height > PHOTO_SIDE { fail .Other("The photo is too large") }
+    format
+}
+
+/// The number of `count` bytes at `at`, the high byte first.
+fn photo_number(bytes: [u8], at: u64, count: u64) -> Option<u32> {
+    if at + count > bytes.len { return .None }
+    let n: u32 = 0
+    for i in at..at + count { n = n * 256 + bytes[i].to_u32() }
+    .Some(n)
+}
+
+fn photo_begins(bytes: [u8], at: u64, text: [u8]) -> bool { at + text.len <= bytes.len && bytes[at..at + text.len] == text }
+
+/// The format, the width and the height from the header of a PNG or a JPEG.
+pub fn photo_size(bytes: [u8]) -> Option<(PhotoFormat, u32, u32)> {
+    if photo_begins(bytes, 0, b"\x89PNG\r\n\x1a\n") {
+        if !photo_begins(bytes, 12, b"IHDR") { return .None }
+        return .Some((PhotoFormat.Png, photo_number(bytes, 16, 4)?, photo_number(bytes, 20, 4)?))
+    }
+    if !photo_begins(bytes, 0, b"\xff\xd8") { return .None }
+    // The segments of a JPEG, up to the first start of frame.
+    let at: u64 = 2
+    while true {
+        while photo_begins(bytes, at, b"\xff\xff") { at += 1 }
+        let marker = photo_number(bytes, at, 2)?
+        if marker < 0xff00 { return .None }
+        if marker >= 0xffc0 && marker <= 0xffcf && marker != 0xffc4 && marker != 0xffc8 && marker != 0xffcc {
+            return .Some((PhotoFormat.Jpeg, photo_number(bytes, at + 7, 2)?, photo_number(bytes, at + 5, 2)?))
+        }
+        let length = photo_number(bytes, at + 2, 2)?
+        if length < 2 { return .None }
+        at += 2 + length.to_u64()
+    }
+    .None
+}

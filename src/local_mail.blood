@@ -1,0 +1,286 @@
+namespace fax.local_mail
+
+pub fn is_label(source: fax.gmail.Source, label: str) -> bool {
+    match source { .Label(id) => id == label, _ => false }
+}
+
+/// The requests that reverse `ops`.
+pub fn undo_of(ops: Vec<fax.gmail.Op>) -> Vec<fax.gmail.Op> {
+    let out: Vec<fax.gmail.Op> = []
+    let i = ops.len()
+    while i > 0 {
+        i -= 1
+        out.push(match ops[i] {
+            .Labels { add, remove } => .Labels { add: remove.clone(), remove: add.clone() }
+            .Message { id, add, remove } => .Message { id: id.clone(), add: remove.clone(), remove: add.clone() }
+            .Trash => .Untrash
+            .Untrash => .Trash
+        })
+    }
+    out
+}
+
+/// The requests move the thread to Trash or to Spam.
+pub fn throws_away(ops: Vec<fax.gmail.Op>) -> bool {
+    for op in ops {
+        match op {
+            .Trash => { return true }
+            .Labels { add, .. } => { if fax.gmail.contains(add, fax.gmail.SPAM) { return true } }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// The name of the stored list of `source`: the label id, or `ALL`. The store keeps no list of a
+/// search, of Trash and of Spam.
+pub fn view_key(source: fax.gmail.Source) -> Option<str> {
+    match source {
+        .Label(id) => if id == fax.gmail.TRASH || id == fax.gmail.SPAM { .None } else { .Some(id.clone()) }
+        .All => .Some("ALL")
+        .Search(_) => .None
+    }
+}
+
+// ---- tickets ----
+
+/// A fetch takes a ticket (`tick`) before it begins, and its data goes into the store only when
+/// the ticket is still valid. Clear, the end of the session and a confirmed move to Trash or Spam
+/// make the older tickets invalid, so that a late answer cannot put old data back.
+pub struct Tickets {
+    /// Counts the events that make older tickets invalid. The ticket of a fetch that begins now.
+    pub tick: u64 = 0
+    /// The tick of the last clear or session end. An older ticket writes nothing.
+    cleared: u64 = 0
+    /// The tick at which a thread went to Trash or Spam. An older ticket does not write it again.
+    gone: Map<str, u64> = []
+    /// The id of the caching run. A new run, a view change and the end of the session change it,
+    /// and the run that has an older id stops.
+    pub run: u64 = 0
+    /// The account of the stored list that shows before Gmail gives the address.
+    pub shown: Option<str> = .None
+    /// The tick at the start of the session.
+    session: u64 = 0
+}
+
+/// A fetch with `ticket` can write the thread `id`.
+pub fn Tickets.valid(t: Tickets, ticket: u64, id: str) -> bool {
+    if ticket < t.cleared { return false }
+    match t.gone.get_view(id) { .Some(at) => ticket >= at.to_owned(), .None => true }
+}
+
+/// Makes the tickets before now invalid: at a clear, and at the end of the session.
+pub fn Tickets.clear(mut t: Tickets) {
+    t.tick += 1
+    t.cleared = t.tick
+    t.gone = []
+    t.shown = .None
+    t.run += 1
+}
+
+/// These threads went to Trash or Spam, or Gmail no longer has them. A fetch that began before
+/// cannot write one again.
+pub fn Tickets.throw(mut t: Tickets, ids: Vec<str>) {
+    t.tick += 1
+    for id in ids { t.gone.put(id.clone(), t.tick) }
+}
+
+/// A session starts.
+pub fn Tickets.start(mut t: Tickets) {
+    t.clear()
+    t.session = t.tick
+}
+
+// ---- the local mail store ----
+
+/// At the start, shows the stored list of the open view of the account that signed in last.
+/// `account_known` checks the account when Gmail gives the address.
+pub fn show_stored(mut b: fax.mailbox.Mailbox, mut store: fax.mail_store.MailStore) needs { std.sys.Fs } {
+    let .Some(account) = store.last_account() else { return }
+    show_from_disk(mut b, mut store, account)
+    b.tickets.shown = .Some(account)
+}
+
+/// Shows the stored list of the open view of `account`, with the threads that the session or the
+/// store has and that are still in the view. Each of them loads its bodies on demand.
+pub fn show_from_disk(mut b: fax.mailbox.Mailbox, mut store: fax.mail_store.MailStore, account: str) needs { std.sys.Fs } {
+    let list = fax.mail_store.List { threads: [], history_id: "" }
+    if view_key(b.loaded) is .Some(key) {
+        if store.list(account, key) is .Some(l) { list = l }
+    }
+    let heads: Map<str, fax.mailbox.Stored> = Map.new()
+    for h in store.heads(account, list.threads) { heads.put(h.thread.id.clone(), fax.mailbox.Stored { thread: h.thread.clone(), history_id: h.history_id.clone(), bodies: false }) }
+    b.listed = []
+    b.data = []
+    for r in list.threads {
+        let held: Option<fax.mailbox.Stored> = b.store.remove(r.id)
+        if held is .None { held = heads.remove(r.id) }
+        // A row without data loads when it comes near. The list stays complete, so that a history
+        // sync can start at its base.
+        let .Some(h) = held else { b.listed.push(r.clone()); continue }
+        if fax.mailbox.in_view(h.thread, b.loaded) {
+            b.listed.push(r.clone())
+            b.data.insert(r.id.clone(), h)
+        } else {
+            b.store.insert(r.id.clone(), h)
+        }
+    }
+    b.base = if list.history_id.is_empty() { .None } else { .Some(list.history_id.clone()) }
+    b.epoch += 1
+    b.settle()
+}
+
+/// Gmail gave the address `me` of the session. False when the stored list of another account
+/// showed: it is gone, and the normal start must run. Else the headers of the threads that the
+/// view loaded before go into the store.
+pub fn account_known(mut b: fax.mailbox.Mailbox, mut store: fax.mail_store.MailStore, me: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let shown = b.tickets.shown.clone()
+    b.tickets.shown = .None
+    if shown is .Some(account) {
+        if account != me {
+            b.listed = []
+            b.data = []
+            b.store = []
+            b.lists = []
+            b.selected = .None
+            b.next_page = .None
+            b.base = .None
+            b.seen = 0
+            b.epoch += 1
+            return false
+        }
+    }
+    let heads: Vec<fax.mail_store.Versioned> = []
+    for id in b.ids() {
+        let .Some(x) = b.data.get_view(id) else { continue }
+        if fax.mail_store.thrown_away(x.thread) || !b.tickets.valid(b.tickets.session, id) { continue }
+        heads.push(fax.mail_store.Versioned { thread: x.thread.clone(), history_id: x.history_id.clone() })
+    }
+    if !heads.is_empty() { store.put_heads(me, heads) }
+    true
+}
+
+/// Keeps the list of the open view after a sync whose last piece took `ticket`. Only a list of
+/// the account of the session goes in, and not after a clear.
+pub fn save_list(b: fax.mailbox.Mailbox, mut store: fax.mail_store.MailStore, me: str, ticket: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if me.is_empty() || b.tickets.shown is .Some(_) || ticket < b.tickets.cleared { return }
+    let .Some(key) = view_key(b.loaded) else { return }
+    let threads: Vec<fax.gmail.ThreadRef> = []
+    for r in b.listed {
+        if threads.len() >= fax.gmail.MAX_RESULTS { break }
+        threads.push(r.clone())
+    }
+    store.put_list(me, key, fax.mail_store.List { threads, history_id: b.base.clone() ?? "" })
+}
+
+/// Keeps threads that Gmail gave to a fetch with `ticket`: the threads with bodies, the labels of
+/// a stored thread whose headers loaded, and the headers of the lists. A thread in Trash or Spam
+/// leaves the store. The result is the bytes written.
+pub fn keep_on_disk(t: Tickets, mut store: fax.mail_store.MailStore, me: str, fetched: Vec<fax.gmail.Fetched>, ticket: u64) -> u64
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if me.is_empty() { return 0 }
+    let gone: Vec<str> = []
+    let full: Vec<fax.mail_store.Versioned> = []
+    let heads: Vec<fax.mail_store.Versioned> = []
+    for f in fetched {
+        if fax.mail_store.thrown_away(f.thread) { gone.push(f.thread.id.clone()); continue }
+        if !t.valid(ticket, f.thread.id) { continue }
+        if f.full { full.push(fax.mail_store.Versioned { thread: f.thread.clone(), history_id: f.history_id.clone() }) }
+        heads.push(fax.mail_store.Versioned { thread: f.thread.clone(), history_id: f.history_id.clone() })
+    }
+    if !gone.is_empty() { store.remove(me, gone) }
+    let bytes: u64 = if full.is_empty() { 0 } else { store.put(me, full) }
+    for f in fetched {
+        if f.full || fax.mail_store.thrown_away(f.thread) || !t.valid(ticket, f.thread.id) { continue }
+        store.relabel(me, f.thread, f.history_id)
+    }
+    if !heads.is_empty() { store.put_heads(me, heads) }
+    bytes
+}
+
+/// Gmail no longer has these threads.
+pub fn forget_on_disk(mut store: fax.mail_store.MailStore, me: str, ids: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } {
+    if !me.is_empty() && !ids.is_empty() { store.remove(me, ids) }
+}
+
+/// Gmail confirmed that the threads went to Trash or Spam. They leave the store, and a fetch that
+/// began before cannot put one back.
+pub fn thrown_on_disk(mut t: Tickets, mut store: fax.mail_store.MailStore, me: str, ids: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } {
+    t.throw(ids)
+    forget_on_disk(mut store, me, ids)
+}
+
+/// The user opens `id`. When it has no bodies in memory, the bodies of the store show at once.
+/// When the store has the history id that the list has, the thread is complete and no request goes
+/// to Gmail. Else its load replaces them.
+pub fn open_from_disk(mut b: fax.mailbox.Mailbox, mut store: fax.mail_store.MailStore, me: str, id: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if me.is_empty() { return }
+    store.opened(me, id, fax.mail_store.now())
+    if !b.partial(id) { return }
+    let .Some(stored) = store.get(me, id) else { return }
+    let .Some(x) = b.data.get_cloned(id) else { return }
+    let filled: u64 = 0
+    for m in mut x.thread.messages {
+        for old in stored.thread.messages {
+            if old.id != m.id { continue }
+            m.body = old.body.clone()
+            m.html = old.html.clone()
+            // An attachment that had its bytes in the message has none in the store.
+            if stored.complete {
+                m.attachments = old.attachments.clone()
+                m.has_attachment = old.has_attachment
+            }
+            filled += 1
+            break
+        }
+    }
+    let all = filled == x.thread.messages.len()
+    b.data.insert(id.clone(), x)
+    let current = b.listed.any({ r => r.id == id && r.history_id == stored.history_id })
+    if stored.complete && current && all { b.has_bodies(id) }
+}
+
+// ---- the caching run ----
+
+/// The threads of the view that the caching run loads: those that the store does not have with
+/// their listed history id, newest first. A load that runs, and a thread in Trash or
+/// Spam, are left out.
+pub fn caching_plan(b: fax.mailbox.Mailbox, mut store: fax.mail_store.MailStore, me: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for r in store.missing(me, b.listed) {
+        let thrown = if b.data.get_view(r.id) is .Some(x) { fax.mail_store.thrown_away(x.thread) } else { false }
+        if b.loading.contains(r.id) || thrown { continue }
+        out.push(r.id.clone())
+    }
+    out
+}
+
+/// The caching run still needs `id`: the user did not open it meanwhile, and no other load stored
+/// it.
+pub fn wants_bodies(b: fax.mailbox.Mailbox, mut store: fax.mail_store.MailStore, me: str, id: str) -> bool needs { std.sys.Fs } {
+    let .Some(at) = b.listed.find_index({ r => r.id == id }) else { return false }
+    !b.loading.contains(id) && !store.missing(me, [b.listed[at].clone()]).is_empty()
+}
+
+/// What the answer for one thread did.
+@derive(Copy, Eq, Show)
+pub enum Cached {
+    /// The bytes written. The run goes on.
+    Wrote(u64)
+    /// Another run, a view change or the end of the session stopped the run.
+    Stopped
+    /// Gmail gave an error, and the run ends.
+    Failed
+}
+
+/// Takes the answer of the caching run `run` for `id`. `.None` means that Gmail no longer has the
+/// thread. Only an answer of the run that still runs writes.
+pub fn take_cached(t: Tickets, mut store: fax.mail_store.MailStore, me: str, run: u64, ticket: u64, id: str, result: Result<Option<fax.gmail.Fetched>, fax.net.Error>) -> Cached
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if t.run != run { return .Stopped }
+    match result {
+        .Ok(.Some(f)) => .Wrote(keep_on_disk(t, mut store, me, [fax.gmail.Fetched { thread: f.thread.clone(), history_id: f.history_id.clone(), full: f.full }], ticket))
+        .Ok(.None) => { forget_on_disk(mut store, me, [id.clone()]); .Wrote(0) }
+        .Err(_) => .Failed
+    }
+}

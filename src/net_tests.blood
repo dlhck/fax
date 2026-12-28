@@ -1,0 +1,246 @@
+namespace fax.net
+
+fn google(code: u16, reason: str, message: str) -> str {
+    "{\"error\": {\"errors\": [{\"domain\": \"usageLimits\", \"reason\": \"$reason\", \"message\": \"$message\"}], \"code\": $code, \"message\": \"$message\"}}"
+}
+
+fn rate_limit() -> str { google(403, "rateLimitExceeded", "Rate Limit Exceeded") }
+
+/// Without jitter.
+layer NoJitter: std.sys.Random { fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } { Vec.filled(n, 0) } }
+
+bundle Fake = { fax.os.Http.Script, std.sys.Clock.Test, NoJitter, std.sys.Stdio.Null }
+
+fn answer(status: u16, body: str) needs { fax.os.HttpTape } {
+    fax.os.HttpTape.push(.Some(fax.os.Reply { status, body: std.bytes.of_str(body) }))
+}
+fn wait_answer(seconds: u64) needs { fax.os.HttpTape } {
+    fax.os.HttpTape.push(.Some(fax.os.Reply { status: 429, retry_after: .Some("$seconds") }))
+}
+
+/// The status or the error, the seconds of all waits, and the tries.
+fn run(repeatable: bool, wait: Wait) -> (Result<u16, Error>, i64, u64)
+    needs { fax.os.Http, fax.os.HttpTape, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let tally = Tally {}
+    let before = fax.os.HttpTape.sent().len()
+    let result = try call(repeatable, wait, mut tally, fax.os.Request { url: "https://example.com/" })
+    let status: Result<u16, Error> = match result { .Ok(r) => .Ok(r.status), .Err(e) => .Err(e.clone()) }
+    (status, tally.retry_wait_ms / 1000, fax.os.HttpTape.sent().len() - before)
+}
+
+fn unsure(r: Result<u16, Error>) -> Option<str> {
+    if r is .Err(e) && e is .Unsure { text, .. } { .Some(text.clone()) } else { .None }
+}
+
+test "an http error is a sentence with the text before it" {
+    assert plain("HTTP 429 rateLimitExceeded: User-rate limit exceeded") == .Some("Gmail gets too many requests. Try again in a minute.")
+    assert plain("HTTP 403 userRateLimitExceeded: x") == .Some("Gmail gets too many requests. Try again in a minute.")
+    assert plain("Not sent: HTTP 503") == .Some("Not sent: Gmail has a problem. Try again later.")
+    assert plain("Synced 09:30") == .None
+    assert plain("HTTP x") == .None
+}
+
+test "encode and decode round trip" {
+    let raw = "http://127.0.0.1:5000/?a=b c&ü"
+    assert decode(encode(raw)) == raw
+    assert encode("a b/c") == "a%20b%2Fc"
+    assert decode("4%2F0Ab+c") == "4/0Ab c"
+}
+
+test "retries rate limits and server errors" {
+    assert classify(403, rate_limit()) == .NotAccepted
+    assert classify(403, google(403, "userRateLimitExceeded", "User Rate Limit Exceeded")) == .NotAccepted
+    assert classify(403, "{\"error\": {\"code\": 429, \"message\": \"Quota exceeded\", \"status\": \"RESOURCE_EXHAUSTED\"}}") == .NotAccepted
+    assert classify(429, "Too many requests") == .NotAccepted
+    assert classify(500, google(500, "backendError", "Backend Error")) == .ServerError
+    assert classify(502, "") == .ServerError
+    assert classify(503, "") == .ServerError
+}
+
+test "does not retry other failures" {
+    assert classify(403, google(403, "dailyLimitExceeded", "Daily Limit Exceeded")) == .No
+    assert classify(403, google(403, "domainPolicy", "The domain administrators have disabled Gmail apps.")) == .No
+    assert classify(403, google(403, "insufficientPermissions", "Insufficient Permission")) == .No
+    assert classify(403, "not json") == .No
+    assert classify(403, "") == .No
+    assert classify(401, google(401, "authError", "Invalid Credentials")) == .No
+    assert classify(400, google(400, "badRequest", "Bad")) == .No
+    assert classify(404, "") == .No
+    assert classify(504, "") == .No
+}
+
+test "backs off by doubling" {
+    assert backoff(0, .None, 0.0) == std.time.seconds(1)
+    assert backoff(1, .None, 0.0) == std.time.seconds(2)
+    assert backoff(2, .None, 0.0) == std.time.seconds(4)
+    // Jitter adds at most half of the delay.
+    assert backoff(1, .None, 0.5) == std.time.millis(2500)
+    assert backoff(2, .None, 0.999).ns < std.time.seconds(6).ns
+}
+
+test "honors retry after" {
+    assert backoff(0, .Some(std.time.seconds(7)), 0.0) == std.time.seconds(7)
+    // A shorter value than the backoff changes nothing.
+    assert backoff(2, .Some(std.time.seconds(1)), 0.0) == std.time.seconds(4)
+    assert backoff(0, .Some(std.time.seconds(120)), 0.0) == std.time.seconds(120)
+}
+
+test "reads a retry after of seconds and of a date" {
+    let now = std.time.Timestamp { ns: 1_445_412_420_000_000_000 }
+    assert parse_retry_after(" 7 ", now) == .Some(std.time.seconds(7))
+    assert parse_retry_after("Wed, 21 Oct 2015 07:28:00 GMT", now) == .Some(std.time.seconds(60))
+    assert parse_retry_after("Wed, 21 Oct 2015 07:26:00 GMT", now) == .None
+    assert parse_retry_after("soon", now) == .None
+    assert parse_mail_date("21 Oct 2015 09:28 +0200") == .Some(1_445_412_480)
+}
+
+test "a user does not wait for a long retry after" {
+    provide { Fake } {
+        wait_answer(120)
+        assert run(true, .Short) == (.Err(.Other("HTTP 429. Gmail asks to wait 120 s")), 0, 1)
+        // A short wait is fine.
+        wait_answer(9)
+        answer(200, "{}")
+        assert run(true, .Short) == (.Ok(200), 9, 2)
+    }
+}
+
+test "a view load shows the wait of a rate limit" {
+    provide { Fake } {
+        wait_answer(9)
+        assert run(true, .Shown) == (.Err(.Limited(.Some(std.time.seconds(9)))), 0, 1)
+    }
+}
+
+test "background work waits for the full retry after" {
+    provide { Fake } {
+        wait_answer(120)
+        wait_answer(120)
+        answer(200, "{}")
+        assert run(true, .Long) == (.Ok(200), 240, 3)
+        // It stops, and starts again later, when the wait is very long.
+        wait_answer(3600)
+        let result = run(true, .Long)
+        assert result.0 is .Err(_) && result.1 == 0
+    }
+}
+
+test "a missing object is not found and not tried again" {
+    provide { Fake } {
+        answer(404, "")
+        assert run(true, .Long) == (.Err(.NotFound("HTTP 404")), 0, 1)
+    }
+}
+
+test "a post that may have run says so" {
+    provide { Fake } {
+        // A server error, also a 504 that no retry covers.
+        for status in [500u16, 503, 504] {
+            answer(status, "")
+            let result = run(false, .Long)
+            assert unsure(result.0) == .Some("HTTP $status") && result.2 == 1
+        }
+        // The connection broke. The cause stays readable.
+        let lost = run(false, .Long).0
+        assert unsure(lost) == .Some("connection reset")
+        assert lost is .Err(e) && e.not_reached()
+        // An answer of Gmail is not a lost connection.
+        answer(400, "")
+        let refused = run(false, .Long).0
+        assert refused is .Err(e) && !e.not_reached()
+        answer(503, "")
+        let broken = run(false, .Long).0
+        assert broken is .Err(e) && !e.not_reached()
+        // A request that is safe to repeat shows the plain error.
+        assert unsure(run(true, .Long).0) == .None
+        // Gmail did not take a rejected post, so the dialog can say "not sent".
+        answer(403, google(403, "insufficientPermissions", "Denied"))
+        assert unsure(run(false, .Long).0) == .None
+        for _ in 0..4 { answer(429, "") }
+        assert unsure(run(false, .Long).0) == .None
+    }
+}
+
+test "retries until it works" {
+    provide { Fake } {
+        answer(403, rate_limit())
+        answer(503, "")
+        answer(200, "{}")
+        assert run(true, .Long) == (.Ok(200), 3, 3)
+    }
+}
+
+test "stops after four tries" {
+    provide { Fake } {
+        for _ in 0..4 { answer(403, rate_limit()) }
+        assert run(true, .Long) == (.Err(.Other("HTTP 403 rateLimitExceeded: Rate Limit Exceeded")), 7, 4)
+    }
+}
+
+test "does not wait on a permanent failure" {
+    provide { Fake } {
+        answer(403, google(403, "insufficientPermissions", "Insufficient Permission"))
+        let result = run(true, .Long)
+        assert result.0 is .Err(_) && result.1 == 0 && result.2 == 1
+    }
+}
+
+test "a request that may have run is not sent twice" {
+    provide { Fake } {
+        // A 503 may come after Gmail sent the mail.
+        answer(503, "")
+        assert run(false, .Long).2 == 1
+        // A rate limit means that Gmail did not take the mail, so a second try is safe.
+        answer(429, "")
+        answer(403, rate_limit())
+        answer(200, "{}")
+        assert run(false, .Long) == (.Ok(200), 3, 3)
+    }
+}
+
+test "a project without the gmail api has a clear error" {
+    let body = "{\"error\": {\"code\": 403, \"message\": \"Gmail API has not been used in project 123456 before or it is disabled.\", \"errors\": [{\"reason\": \"accessNotConfigured\"}], \"status\": \"PERMISSION_DENIED\"}}"
+    assert error_text(Reply { status: 403, body }) == GMAIL_OFF
+}
+
+test "writes a short error" {
+    assert error_text(Reply { status: 403, body: rate_limit() }) == "HTTP 403 rateLimitExceeded: Rate Limit Exceeded"
+    assert error_text(Reply { status: 500, body: google(500, "backendError", "Backend Error") }) == "HTTP 500 backendError: Backend Error"
+    let exhausted = "{\"error\": {\"code\": 429, \"message\": \"Quota exceeded\", \"status\": \"RESOURCE_EXHAUSTED\"}}"
+    assert error_text(Reply { status: 429, body: exhausted }) == "HTTP 429 RESOURCE_EXHAUSTED: Quota exceeded"
+    assert error_text(Reply { status: 403, body: "{\"error\": {\"code\": 403}}" }) == "HTTP 403"
+}
+
+test "keeps a body that is not json" {
+    assert error_text(Reply { status: 502, body: " Bad Gateway \n" }) == "HTTP 502: Bad Gateway"
+    assert error_text(Reply { status: 502 }) == "HTTP 502"
+    assert error_text(Reply { status: 502, body: "x".repeat(500) }).len() == "HTTP 502: ".len() + 200
+}
+
+test "a view load gets the short retries for a server error" {
+    provide { Fake } {
+        answer(403, rate_limit())
+        assert run(true, .Shown).0 == .Err(.Limited(.None))
+        answer(503, "")
+        answer(200, "{}")
+        assert run(true, .Shown) == (.Ok(200), 1, 2)
+    }
+}
+
+test "a calendar limit names calendar and a gmail limit names gmail" {
+    assert (Tally {}).limit_line(429, "rateLimitExceeded", "3s", .Short) == "fax: gmail limit: HTTP 429 rateLimitExceeded retry_after=3s mode=Short"
+    assert (Tally { calendar: true }).limit_line(429, "rateLimitExceeded", "3s", .Short) == "fax: calendar limit: HTTP 429 rateLimitExceeded retry_after=3s mode=Short"
+}
+
+test "counts the requests and the waits" {
+    provide { Fake } {
+        answer(503, "")
+        wait_answer(3)
+        answer(200, "{}")
+        let tally = Tally {}
+        let result = try call(true, .Long, mut tally, fax.os.Request { url: "https://example.com/" })
+        assert result is .Ok(_)
+        tally.budget_wait_ms += 1500
+        assert tally.line() == "requests=3 retries=2 retry_wait=4.0s budget_wait=1.5s"
+    }
+}

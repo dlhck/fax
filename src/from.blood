@@ -1,0 +1,69 @@
+/// The From address of a message, for the composer and the reply box: the send-as address that
+/// an answer uses, the headers of an address, and the state of the list that chooses it.
+namespace fax.from
+
+/// The send-as address for an answer to `original`: the first address of the user in its From,
+/// To or Cc, or else the default address.
+pub fn alias_for(aliases: Vec<fax.gmail.Alias>, original: fax.gmail.Message) -> Option<fax.gmail.Alias> {
+    if find(aliases, original.from_email) is .Some(alias) { return .Some(alias) }
+    for header in [original.to.clone(), original.cc.clone()] {
+        for recipient in fax.reply.addresses(header) {
+            if find(aliases, recipient.email) is .Some(alias) { return .Some(alias) }
+        }
+    }
+    fax.gmail.default_alias(aliases)
+}
+
+/// The send-as address with this email.
+pub fn find(aliases: Vec<fax.gmail.Alias>, email: str) -> Option<fax.gmail.Alias> {
+    for alias in aliases { if alias.email.eq_ignore_ascii_case(email) { return .Some(alias.clone()) } }
+    .None
+}
+
+/// The `From` header item and the `Reply-To` address of `alias`.
+pub fn headers(alias: Option<fax.gmail.Alias>) -> (Option<str>, Option<str>) {
+    let .Some(a) = alias else { return (.None, .None) }
+    let from = fax.compose.address(fax.compose.Recipient { name: a.name.clone(), email: a.email.clone() })
+    (.Some(from), a.reply_to.clone())
+}
+
+/// `Name <email>`, or the email alone.
+pub fn label(alias: fax.gmail.Alias) -> str {
+    if alias.name.is_empty() { alias.email.clone() } else { "${alias.name} <${alias.email}>" }
+}
+
+/// The open list of the send-as addresses. The signature menu has the same keys.
+@derive(Copy, Eq, Show)
+pub struct Picker {
+    /// The From address when the list opened. It has the check.
+    selected: u64
+    /// The row that Enter chooses.
+    highlighted: u64
+}
+
+/// What a key in the open list does.
+@derive(Copy, Eq, Show)
+pub enum Key {
+    /// The key moved the highlight.
+    Moved
+    Pick(u64)
+    Close
+}
+
+/// Open the list with the address `selected` highlighted.
+pub fn Picker.open(selected: u64) -> Picker { Picker { selected, highlighted: selected } }
+
+pub fn Picker.key(mut picker: Picker, key: str, count: u64) -> Option<Key> {
+    let n = std.num.max(count, 1)
+    if key == "up" {
+        picker.highlighted = (picker.highlighted + n - 1) % n
+        return .Some(.Moved)
+    }
+    if key == "down" {
+        picker.highlighted = (picker.highlighted + 1) % n
+        return .Some(.Moved)
+    }
+    if key == "enter" { return .Some(.Pick(picker.highlighted)) }
+    if key == "escape" { return .Some(.Close) }
+    .None
+}

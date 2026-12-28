@@ -1,0 +1,73 @@
+/// Fakes of the platform services for tests: a network that answers from a list, and a keychain
+/// in memory.
+namespace fax.os
+
+/// What the tests see of `Http.Script`.
+pub shareable service HttpTape {
+    /// The next answer. `.None` is a request without an answer.
+    fn push(reply: Option<Reply>)
+    /// The requests so far, `GET https://…` and the body on the next line.
+    fn sent() -> Vec<str>
+    fn requests() -> Vec<Request>
+}
+
+struct Tape { replies: Vec<Option<Reply>>, sent: Vec<Request> }
+
+/// Answers with the replies of `HttpTape.push` in their order. Then each request fails.
+pub layer Http.Script: Http, HttpTape {
+    let tape: std.sync.Shared<std.sync.Mutex<Tape>> = std.sync.Shared.new_mutex<Tape>(Tape { replies: [], sent: [] })
+    fn send(r: Request) -> Reply fails { NoAnswer } {
+        let next = std.sync.Shared.with_mutex<Tape, Option<Reply>>(tape, |mut t: Tape| -> Option<Reply> {
+            t.sent.push(r.clone())
+            t.replies.remove(0) ?? .None
+        })
+        match next {
+            .Some(reply) => reply.clone(),
+            .None => fail NoAnswer { cause: "connection reset" },
+        }
+    }
+    fn push(reply: Option<Reply>) {
+        std.sync.Shared.with_mutex<Tape, ()>(tape, |mut t: Tape| -> () { t.replies.push(reply.clone()) })
+    }
+    fn sent() -> Vec<str> {
+        std.sync.Shared.with_mutex<Tape, Vec<str>>(tape, |mut t: Tape| -> Vec<str> {
+            let out: Vec<str> = []
+            for r in t.sent { out.push("${r.method} ${r.url}\n${std.text.from_utf8_lossy(r.body)}") }
+            out
+        })
+    }
+    fn requests() -> Vec<Request> {
+        std.sync.Shared.with_mutex<Tape, Vec<Request>>(tape, |mut t: Tape| -> Vec<Request> { t.sent.clone() })
+    }
+}
+
+/// Lets a test make the keychain refuse each change.
+pub shareable service KeychainControl { fn refuse(on: bool) }
+
+struct Secrets { items: Vec<(str, str)>, refuses: bool }
+
+pub layer Keychain.Memory: Keychain, KeychainControl {
+    let state: std.sync.Shared<std.sync.Mutex<Secrets>> = std.sync.Shared.new_mutex<Secrets>(Secrets { items: [], refuses: false })
+    fn get(name: str) -> Option<str> {
+        std.sync.Shared.with_mutex<Secrets, Option<str>>(state, |mut s: Secrets| -> Option<str> {
+            for item in s.items { if item.0 == name { return .Some(item.1.clone()) } }
+            .None
+        })
+    }
+    fn set(name: str, value: str) -> bool {
+        std.sync.Shared.with_mutex<Secrets, bool>(state, |mut s: Secrets| -> bool {
+            if s.refuses { return false }
+            s.items.retain(|item: (str, str)| -> bool { item.0 != name })
+            s.items.push((name.clone(), value.clone()))
+            true
+        })
+    }
+    fn delete(name: str) -> bool {
+        std.sync.Shared.with_mutex<Secrets, bool>(state, |mut s: Secrets| -> bool {
+            if s.refuses { return false }
+            s.items.retain(|item: (str, str)| -> bool { item.0 != name })
+            true
+        })
+    }
+    fn refuse(on: bool) { std.sync.Shared.with_mutex<Secrets, ()>(state, |mut s: Secrets| -> () { s.refuses = on }) }
+}

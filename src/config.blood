@@ -1,0 +1,233 @@
+/// The Google OAuth client, the Jev key and the settings in `config.json`.
+namespace fax.config
+
+/// The error of `load` without a Google client.
+pub const NO_CLIENT: str = "No Google OAuth client"
+
+/// The names of the keychain items.
+const CLIENT_SECRET: str = "google-client-secret"
+const OWN_SECRET: str = "google-account-client-secret"
+const JEV_KEY: str = "typesafe-api-key"
+
+/// The source of a secret. Fax can remove only a secret in the keychain.
+@derive(Eq, Show, Copy)
+pub enum KeySource {
+    Env, File, Keychain,
+    /// The Google client of the app bundle.
+    Build,
+}
+
+/// The Google OAuth client and the Jev key.
+@derive(Eq)
+pub struct Config {
+    pub google_client_id: str
+    pub google_client_secret: str
+    pub client_from: KeySource
+    /// The client is of this account only. The other accounts keep theirs.
+    pub own: bool
+    /// The TypeSafe API key for Jev. Without it, threads stay unsorted.
+    pub typesafe_api_key: Option<str>
+    pub jev_key_from: Option<KeySource>
+}
+
+@derive(Eq, Show)
+pub enum Error { NotSaved }
+pub fn Error.text(_e: Error) -> str { "The configuration was not saved" }
+
+pub fn path() -> str needs { std.sys.Env } { std.path.join(fax.os.config_dir(), "config.json") }
+/// The file of the Google client of one account. Its secret is in the keychain.
+pub fn own_path(a: fax.accounts.Account) -> str needs { std.sys.Env } { std.path.join(a.dir(), "client.json") }
+
+/// The fields of the file at `path`. A file that is not there or is not JSON has none.
+fn fields(path: str) -> std.json.Value needs { std.sys.Fs } {
+    let text = fax.os.read(path) ?? ""
+    let parsed: Option<std.json.Value> = try std.json.Value.parse(text)
+    if parsed is .Some(v) && v is .Object { .. } { v.clone() } else { std.json.object().finish() }
+}
+
+/// A text that is not empty.
+fn set(value: Option<str>) -> Option<str> {
+    let v = (value?).clone()
+    if v.trim().is_empty() { .None } else { .Some(v) }
+}
+
+fn text_of(file: std.json.Value, name: str) -> Option<str> {
+    let v = file.get_view(name)?
+    let s = v.as_str()?
+    set(.Some(s.clone()))
+}
+
+/// Loads the configuration of `account` from the files at `path` and `own_path`. For the Google
+/// client, the environment variables come first, then the client of the account, then
+/// `config.json` with the secret in the keychain. The id and the secret come from the same
+/// source. For the Jev key, the environment variable comes first, then `config.json`, then the
+/// keychain.
+pub fn load(path: str, own_path: str, account: fax.accounts.Account) -> Config
+    needs { std.sys.Fs, std.sys.Env, fax.os.Keychain } fails { fax.config.Problem } {
+    let file = fields(path)
+    let client = client_of(file, own_path, account)?
+    let env_key = set(std.sys.Env.var("TYPESAFE_API_KEY"))
+    let file_key = text_of(file, "typesafe_api_key")
+    let key: (Option<str>, Option<KeySource>) = if env_key is .Some(_) {
+        (env_key, .Some(.Env))
+    } else if file_key is .Some(_) {
+        (file_key, .Some(.File))
+    } else {
+        let stored = set(fax.os.Keychain.get(JEV_KEY))
+        let from: Option<KeySource> = if stored is .Some(_) { .Some(.Keychain) } else { .None }
+        (stored, from)
+    }
+    Config {
+        google_client_id: client.id, google_client_secret: client.secret, client_from: client.from, own: client.own,
+        typesafe_api_key: key.0.clone(), jev_key_from: key.1,
+    }
+}
+
+/// Why there is no Google client.
+@derive(Eq, Show)
+pub struct Problem { pub text: str }
+
+struct Client { id: str, secret: str, from: KeySource, own: bool }
+
+fn client_of(file: std.json.Value, own_path: str, account: fax.accounts.Account) -> Client
+    needs { std.sys.Fs, std.sys.Env, fax.os.Keychain } fails { Problem } {
+    if set(std.sys.Env.var("FAX_GOOGLE_CLIENT_ID")) is .Some(id) {
+        let .Some(secret) = set(std.sys.Env.var("FAX_GOOGLE_CLIENT_SECRET")) else {
+            fail Problem { text: "FAX_GOOGLE_CLIENT_ID is set, but FAX_GOOGLE_CLIENT_SECRET is not" }
+        }
+        return Client { id, secret, from: .Env, own: false }
+    }
+    if text_of(fields(own_path), "google_client_id") is .Some(id) {
+        let .Some(secret) = set(fax.os.Keychain.get(account.keychain_name(OWN_SECRET))) else {
+            fail Problem { text: "This account has a client ID, but the keychain has no client secret for it" }
+        }
+        return Client { id, secret, from: .Keychain, own: true }
+    }
+    let .Some(id) = text_of(file, "google_client_id") else {
+        let .Some(id) = set(std.sys.Env.var("FAX_BUILD_CLIENT_ID")) else { fail Problem { text: NO_CLIENT } }
+        let .Some(secret) = set(std.sys.Env.var("FAX_BUILD_CLIENT_SECRET")) else { fail Problem { text: "This build has a client ID, but no client secret" } }
+        return Client { id, secret, from: .Build, own: false }
+    }
+    // A secret in the file is one that `migrate` did not move. It comes first.
+    if text_of(file, "google_client_secret") is .Some(secret) { return Client { id, secret, from: .File, own: false } }
+    let .Some(secret) = set(fax.os.Keychain.get(CLIENT_SECRET)) else {
+        fail Problem { text: "config.json has a client ID, but the keychain has no client secret" }
+    }
+    Client { id, secret, from: .Keychain, own: false }
+}
+
+/// Moves a client secret in the file into the keychain. When a step fails, the file keeps the
+/// secret, and the next start tries again.
+pub fn migrate(path: str) needs { std.sys.Fs, fax.os.Keychain } fails { Error } {
+    let .Some(secret) = text_of(fields(path), "google_client_secret") else { return }
+    if !fax.os.Keychain.set(CLIENT_SECRET, secret.trim()) { fail .NotSaved }
+    write_fields(path, [("google_client_secret", .None)])?
+}
+
+/// Saves the Google client of the app.
+pub fn save_client(path: str, id: str, secret: str) needs { std.sys.Fs, fax.os.Keychain } fails { Error } {
+    save_client_to(path, CLIENT_SECRET, id, secret)?
+}
+
+/// Saves the Google client of `account` only.
+pub fn save_own_client(path: str, account: fax.accounts.Account, id: str, secret: str)
+    needs { std.sys.Fs, fax.os.Keychain } fails { Error } {
+    save_client_to(path, account.keychain_name(OWN_SECRET), id, secret)?
+}
+
+/// Writes the secret, then the id. When the write of the id fails, the keychain gets its old
+/// secret again, so that the id and the secret stay one client.
+fn save_client_to(path: str, item: str, id: str, secret: str) needs { std.sys.Fs, fax.os.Keychain } fails { Error } {
+    let old = fax.os.Keychain.get(item)
+    if !fax.os.Keychain.set(item, secret.trim()) { fail .NotSaved }
+    let written = try write_fields(path, [("google_client_id", .Some(.Str(id.trim().clone()))), ("google_client_secret", .None)])
+    if written is .Err(e) {
+        let _ = if old is .Some(value) { fax.os.Keychain.set(item, value) } else { fax.os.Keychain.delete(item) }
+        fail e.clone()
+    }
+}
+
+/// Removes the Google client of the app. The secret goes first: when that fails, nothing changes.
+pub fn remove_client(path: str) needs { std.sys.Fs, fax.os.Keychain } fails { Error } {
+    if !fax.os.Keychain.delete(CLIENT_SECRET) { fail .NotSaved }
+    write_fields(path, [("google_client_id", .None), ("google_client_secret", .None)])?
+}
+
+/// Removes the Google client of `account` only, if it has one.
+pub fn remove_own_client(path: str, account: fax.accounts.Account) needs { std.sys.Fs, fax.os.Keychain } fails { Error } {
+    if (try std.sys.Fs.exists(path)) != .Ok(true) { return }
+    if !fax.os.Keychain.delete(account.keychain_name(OWN_SECRET)) { fail .NotSaved }
+    if (try std.sys.Fs.remove(path)) is .Err(_) { fail .NotSaved }
+}
+
+pub fn store_jev_key(key: str) needs { fax.os.Keychain } fails { Error } {
+    if !fax.os.Keychain.set(JEV_KEY, key.trim()) { fail .NotSaved }
+}
+pub fn delete_jev_key() needs { fax.os.Keychain } fails { Error } {
+    if !fax.os.Keychain.delete(JEV_KEY) { fail .NotSaved }
+}
+
+/// The settings of the user in `config.json`.
+@derive(Eq)
+pub struct Settings {
+    /// The automatic update check.
+    pub check_for_updates: bool = true
+    /// `true` offers previews too, `false` full releases only. Without a choice, it is the kind
+    /// of the running version. See `fax.update`.
+    pub preview_updates: Option<bool> = .None
+    /// The Undo Send hold. 0 is off. See `fax.hold.seconds`.
+    pub undo_send_seconds: Option<u64> = .None
+    /// An open mail loads its remote images.
+    pub show_images: bool = true
+    pub notify_new_mail: bool = true
+    /// The Dock icon shows the count of unread inbox threads.
+    pub dock_badge: bool = true
+    pub sound_new_mail: bool = false
+    pub sound_sent: bool = false
+    /// Only the mail that Jev puts in "Action required" shows a notification.
+    pub notify_action_only: bool = false
+    /// The id of the theme. See `fax.theme.scheme`.
+    pub theme: str = ""
+}
+
+fn flag(f: std.json.Value, name: str, otherwise: bool) -> bool {
+    if f.get_view(name) is .Some(v) { v.as_bool() ?? otherwise } else { otherwise }
+}
+
+pub fn settings(path: str) -> Settings needs { std.sys.Fs } {
+    let f = fields(path)
+    Settings {
+        check_for_updates: flag(f, "check_for_updates", true),
+        preview_updates: if f.get_view("preview_updates") is .Some(v) { v.as_bool() } else { .None },
+        undo_send_seconds: if f.get_view("undo_send_seconds") is .Some(v) { v.as_u64() } else { .None },
+        show_images: flag(f, "show_images", true),
+        notify_new_mail: flag(f, "notify_new_mail", true),
+        dock_badge: flag(f, "dock_badge", true),
+        sound_new_mail: flag(f, "sound_new_mail", false),
+        sound_sent: flag(f, "sound_sent", false),
+        notify_action_only: flag(f, "notify_action_only", false),
+        theme: text_of(f, "theme") ?? "",
+    }
+}
+
+/// Saves one setting, such as `save(path, "dock_badge", .Bool(false))`.
+pub fn save(path: str, name: str, value: std.json.Value) needs { std.sys.Fs } fails { Error } {
+    write_fields(path, [(name.clone(), .Some(value.clone()))])?
+}
+
+/// Sets these fields in the file at `path`, or removes a field with `.None`, and keeps its other
+/// fields.
+fn write_fields(path: str, values: [(str, Option<std.json.Value>)]) needs { std.sys.Fs } fails { Error } {
+    let out = std.json.object()
+    if fields(path) is .Object { keys, values: old } {
+        for i in 0..keys.len() {
+            let changed = false
+            for v in values { if v.0 == keys[i] { changed = true } }
+            if !changed { out.push(keys[i].clone(), old[i].clone()) }
+        }
+    }
+    for v in values { if v.1 is .Some(value) { out.push(v.0.clone(), value.clone()) } }
+    let raw = out.finish().encode()
+    let text = std.json.format_pretty(raw) ?? raw
+    if (try fax.os.write_private(path, std.bytes.of_str(text))) is .Err(_) { fail .NotSaved }
+}

@@ -1,0 +1,136 @@
+/// The Gmail filters. Gmail does their work on its server.
+namespace fax.filter_ui
+
+pub struct Part {
+    pub open: bool = false
+    /// `.None` while the list loads.
+    pub filters: Option<Vec<fax.filters.Filter>> = .None
+    pub error: str = ""
+    /// The filters that demo mode made. It has no Gmail.
+    created: Vec<fax.filters.Filter> = []
+}
+
+@derive(Copy)
+pub enum Msg { Open, Close }
+
+/// The work in the background.
+pub enum Work { List, Create(fax.filters.Filter) }
+
+pub enum Event {
+    Listed(Vec<fax.filters.Filter>),
+    NotListed(fax.net.Error),
+    Created,
+    NotCreated(fax.net.Error),
+}
+
+pub fn perform(g: fax.gmail.Gmail, w: Work) -> Event needs { fax.gmail.Web } {
+    match w {
+        .List => match try g.filters() {
+            .Ok(values) => {
+                let filters: Vec<fax.filters.Filter> = []
+                for x in values { if fax.filters.of_value(x) is .Some(f) { filters.push(f) } }
+                .Listed(filters)
+            }
+            .Err(e) => .NotListed(e)
+        }
+        .Create(f) => match try g.create_filter(f.value()) { .Ok(_) => .Created, .Err(e) => .NotCreated(e) }
+    }
+}
+
+pub fn take(mut s: fax.app.State, e: Event) {
+    match e {
+        .Listed(filters) => s.filters.filters = .Some(filters.clone())
+        .NotListed(x) => s.filters.error = x.text()
+        .Created => { open(mut s); s.mail.status = "Gmail filter created" }
+        .NotCreated(x) => s.mail.status = "Gmail filter not created: ${x.text()}"
+    }
+}
+
+pub fn update(mut s: fax.app.State, m: Msg, mut cmds: ui.Cmds<fax.app.Msg>) needs { fax.app.World } {
+    let _ = cmds
+    match m {
+        .Open => open(mut s)
+        .Close => { let _ = close(mut s) }
+    }
+}
+
+fn open(mut s: fax.app.State) {
+    if !s.signed_in() { return }
+    s.filters.open = true
+    s.filters.error = ""
+    s.filters.filters = .None
+    if s.is_demo() {
+        let all = fax.demo.filters()
+        all.append_cloned(s.filters.created)
+        s.filters.filters = .Some(all)
+    } else { s.work.push(.Filters(.List)) }
+}
+
+/// Make a Gmail filter, and show it in the list.
+pub fn create(mut s: fax.app.State, f: fax.filters.Filter) {
+    if s.is_demo() {
+        s.filters.created.push(f.clone())
+        open(mut s)
+        s.mail.status = "Gmail filter created"
+        return
+    }
+    s.mail.status = "Creating the Gmail filter…"
+    s.work.push(.Filters(.Create(f.clone())))
+}
+
+/// Escape. The result is true when something closed.
+pub fn close(mut s: fax.app.State) -> bool {
+    let was = s.filters.open
+    s.filters.open = false
+    was
+}
+
+/// The keys while no dialog is open and a list shows.
+pub fn keys(s: fax.app.State, mut v: ui.View<fax.app.Msg>) {
+    if !(s.view is .Scheduled) { v.key(.Char { ch: 'f' }, ui.Mods { shift: true }, .Filters(.Open)) }
+}
+
+pub fn covers(s: fax.app.State) -> bool { s.filters.open }
+
+pub fn draw(s: fax.app.State, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    if !s.filters.open { return }
+    fax.control.dialog(mut v, p, "filters", "Filters", fax.control.Frame { w: 520.0, top: 96.0, subtle: true }, .Filters(.Close), { mut v, p =>
+        v.row("head", ui.Box { w: .Fill, h: .Fixed(43.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+            fax.draw.icon(mut v, "icon", "funnel", fax.draw.ICON, p.text_tertiary)
+            v.row("title", ui.Box { w: .Fill, h: .Hug }) { mut v => fax.draw.text(mut v, "text", "Filters", fax.draw.Ink { color: p.text, face: ui.FACE_SEMIBOLD }) }
+            if s.filters.filters is .Some(all) { fax.draw.text(mut v, "count", "${all.len()}", fax.draw.Ink { color: p.text_tertiary }) }
+        }
+        fax.draw.hline(mut v, p)
+        rows(s, p, mut v)
+        fax.draw.hline(mut v, p)
+        v.row("foot", ui.Box { w: .Fill, h: .Hug, gap: 12.0, pad: ui.Insets.xy(16.0, 10.0) }) { mut v =>
+            fax.control.paragraph(mut v, "note", "Gmail applies filters to new mail on its server, also while Fax is closed. To change them, use Gmail on the web.", p.text_tertiary, 12.0, ui.FACE_REGULAR, 404.0)
+            v.row("close", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                fax.draw.text(mut v, "text", "Close", fax.draw.Ink { color: p.text_tertiary, pt: 12.0 })
+                fax.draw.kbd(mut v, p, "Esc")
+            }
+        }
+    })
+}
+
+fn rows(s: fax.app.State, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    let (line, color) = if !s.filters.error.is_empty() { ("Filters not loaded: ${s.filters.error}", p.destructive_text) }
+        else if s.filters.filters is .Some(all) { (if all.is_empty() { "No filters" } else { "" }, p.text_tertiary) }
+        else { ("Loading filters…", p.text_tertiary) }
+    if !line.is_empty() {
+        v.row("line", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(16.0, 12.0) }) { mut v => fax.control.paragraph(mut v, "text", line, color) }
+        return
+    }
+    let .Some(all) = s.filters.filters else { return }
+    v.scroll("rows", ui.Box { w: .Fill, h: .Hug, max_h: 360.0, pad: ui.Insets.xy(0.0, 4.0) }) { mut v =>
+        for i in 0..all.len() {
+            v.col("filter $i", ui.Box { w: .Fill, h: .Hug, gap: 2.0, pad: ui.Insets.xy(16.0, 8.0) }) { mut v =>
+                fax.control.paragraph(mut v, "criteria", all[i].criteria_text(), p.text)
+                v.row("action", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                    v.row("arrow", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { top: 5.0 } }) { mut v => fax.draw.icon(mut v, "icon", "arrow-right", 9.75, p.text_quaternary) }
+                    fax.control.paragraph(mut v, "text", all[i].action_text({ id => fax.smart_ui.label_name(s, id) }), p.text_tertiary)
+                }
+            }
+        }
+    }
+}

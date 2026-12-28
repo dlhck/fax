@@ -1,0 +1,357 @@
+/// The template picker (`⌘⇧T`): the templates with a filter, a row that saves the text of the
+/// message as a template, and the prompts to rename and to delete one. The composer shows it above
+/// its footer, and the reply box shows it in a dialog.
+namespace fax.template_ui
+
+@derive(Copy, Eq, Show)
+pub enum Mode {
+    Pick,
+    /// The name of a new template.
+    Save,
+    /// The new name of the template with this index.
+    Rename(u64),
+    /// The question before a delete.
+    Delete(u64),
+}
+
+pub struct Picker {
+    /// The filter, or the name in a prompt.
+    pub text: str = ""
+    pub highlight: u64 = 0
+    pub mode: Mode = .Pick
+    /// The text of the message for a save. The editor gives it after a moment.
+    pub body: Option<str> = .None
+    pub subject: str = ""
+    /// Why the last change failed.
+    pub note: Option<str> = .None
+}
+
+pub struct Part {
+    pub store: fax.templates.Templates = fax.templates.Templates {}
+    pub picker: Picker = Picker {}
+    /// The dialog of the reply box is open.
+    pub open: bool = false
+}
+
+pub enum Msg {
+    /// Open the dialog of the reply box.
+    Open,
+    Close,
+    Text(str),
+    Step(bool),
+    Highlight(u64),
+    Enter,
+    /// A click on a row: the last one saves.
+    Pick(u64),
+    /// Without an index, the highlighted template.
+    Rename(Option<u64>),
+    Delete(Option<u64>),
+    /// Escape or Cancel.
+    Back,
+}
+
+/// The templates of this Mac. They are not mail, so a sign-out keeps them.
+pub fn load(mut s: fax.app.State) needs { fax.app.World } {
+    s.templates.store = fax.templates.load(std.path.join(fax.os.config_dir(), "templates.json"))
+}
+
+/// Start with an empty filter.
+pub fn start(mut s: fax.app.State) { s.templates.picker = Picker {} }
+
+/// The path of the filter below `base`.
+pub fn field(base: ui.Id) -> ui.Id { base.child("templates").child("header").child("input") }
+
+fn Part.rows(t: Part) -> Vec<u64> { t.store.matching(t.picker.text) }
+
+/// The template of the highlighted row.
+fn Part.highlighted(t: Part) -> Option<u64> {
+    let rows = t.rows()
+    if t.picker.mode == .Pick && t.picker.highlight < rows.len() { .Some(rows[t.picker.highlight]) } else { .None }
+}
+
+pub fn update(mut s: fax.app.State, m: Msg, mut cmds: ui.Cmds<fax.app.Msg>) needs { fax.app.World } {
+    // The field keeps the keys, except in the question before a delete. A focus that it has already stops its typing.
+    let asked = s.templates.picker.mode is .Delete(_)
+    match m {
+        .Open => {
+            if s.templates.open || s.thread() is .None { return }
+            start(mut s)
+            s.templates.open = true
+        }
+        .Close => { hide(mut s, mut cmds); return }
+        .Text(text) => {
+            let picker = s.templates.picker.text.trim() != text.trim()
+            if picker && s.templates.picker.mode == .Pick { s.templates.picker.highlight = 0 }
+            s.templates.picker.text = text.clone()
+            s.templates.picker.note = .None
+            return
+        }
+        .Step(down) => {
+            if s.templates.picker.mode != .Pick { return }
+            // The last row saves.
+            let count = s.templates.rows().len() + 1
+            s.templates.picker.highlight = (s.templates.picker.highlight + if down { 1 } else { count - 1 }) % count
+            return
+        }
+        .Highlight(row) => { s.templates.picker.highlight = row; return }
+        .Enter => if enter(mut s, mut cmds) || !asked { return }
+        .Pick(row) => {
+            s.templates.picker.highlight = row
+            if enter(mut s, mut cmds) { return }
+        }
+        .Rename(at) => {
+            let .Some(i) = (if at is .Some(_) { at } else { s.templates.highlighted() }) else { return }
+            let .Some(t) = s.templates.store.get(i) else { return }
+            s.templates.picker.mode = .Rename(i)
+            s.templates.picker.note = .None
+            s.templates.picker.text = t.name.clone()
+            if at is .None { return }
+        }
+        .Delete(at) => {
+            let .Some(i) = (if at is .Some(_) { at } else { s.templates.highlighted() }) else { return }
+            s.templates.picker.mode = .Delete(i)
+            s.templates.picker.note = .None
+        }
+        .Back => {
+            if !back(mut s) { hide(mut s, mut cmds); return }
+            if !asked { return }
+        }
+    }
+    if s.templates.picker.mode is .Delete(_) { cmds.focus(ui.NO_KEY); return }
+    let root = ui.key("root")
+    cmds.focus(field(if s.templates.open { root.child("reply templates").child("box") } else { root.child("compose popup") }))
+}
+
+fn hide(mut s: fax.app.State, mut cmds: ui.Cmds<fax.app.Msg>) needs { fax.app.World } {
+    if s.templates.open {
+        s.templates.open = false
+        fax.reply_ui.focus(mut s, mut cmds)
+    } else { fax.composer_ui.update(mut s, .Escape, mut cmds) }
+}
+
+/// Back from a prompt to the list. It is false in the list.
+pub fn back(mut s: fax.app.State) -> bool {
+    if s.templates.picker.mode == .Pick { return false }
+    start(mut s)
+    true
+}
+
+/// Do what the prompt or the highlighted row says. True when the picker closed.
+fn enter(mut s: fax.app.State, mut cmds: ui.Cmds<fax.app.Msg>) -> bool needs { fax.app.World } {
+    let picker = s.templates.picker.mode
+    let name = s.templates.picker.text.trim()
+    let result: Result<(), fax.templates.Problem> = match picker {
+        .Pick => {
+            if s.templates.highlighted() is .Some(i) {
+                if s.templates.store.get(i) is .Some(t) { insert(mut s, t, mut cmds); return true }
+                return false
+            }
+            save(mut s)
+            return false
+        }
+        .Save => {
+            // Without the text, Enter waits.
+            let .Some(body) = s.templates.picker.body.clone() else { return false }
+            let subject = s.templates.picker.subject.clone()
+            try s.templates.store.add(name, subject, body)
+        }
+        .Rename(i) => try s.templates.store.rename(i, name)
+        .Delete(i) => try s.templates.store.remove(i)
+    }
+    if result is .Err(e) { s.templates.picker.note = .Some(e.text.clone()); return false }
+    start(mut s)
+    if picker is .Delete(_) { return false }
+    // The saved or renamed template is highlighted.
+    let rows = s.templates.rows()
+    for i in 0..rows.len() { if s.templates.store.get(rows[i]) is .Some(t) { if t.name == name { s.templates.picker.highlight = i } } }
+    false
+}
+
+/// Ask for the name of a new template. The filter is the first name.
+fn save(mut s: fax.app.State) {
+    s.templates.picker.mode = .Save
+    s.templates.picker.body = .None
+    s.templates.picker.note = .None
+    let subject: str = ""
+    if s.templates.open { fax.reply_ui.with(mut s) { mut e => e.ask(.Body) } }
+    else { fax.composer_ui.with(mut s) { mut c => c.editor.ask(.Body); subject = c.template_subject() } }
+    s.templates.picker.subject = subject
+}
+
+/// The editor gave the text of the message.
+pub fn take_body(mut s: fax.app.State, body: str) {
+    if s.templates.picker.mode == .Save { s.templates.picker.body = .Some(body.clone()) }
+}
+
+fn insert(mut s: fax.app.State, t: fax.templates.Template, mut cmds: ui.Cmds<fax.app.Msg>) needs { fax.app.World } {
+    if !s.templates.open { fax.composer_ui.update(mut s, .Insert(t.clone()), mut cmds); return }
+    s.templates.open = false
+    // The thread gives the subject of a reply, so that of the template does not go in.
+    fax.reply_ui.focus(mut s, mut cmds)
+    fax.reply_ui.with(mut s) { mut e => e.insert(t.body) }
+}
+
+/// Escape. The result is true when something closed.
+pub fn close(mut s: fax.app.State) -> bool {
+    let was = s.templates.open
+    if was && !back(mut s) { s.templates.open = false; fax.editor_view.focus(mut s, .Reply) }
+    was
+}
+
+/// The keys while no dialog is open and a list shows.
+pub fn keys(s: fax.app.State, mut v: ui.View<fax.app.Msg>) { let _ = (s.w, v.node_count()) }
+
+pub fn covers(s: fax.app.State) -> bool { s.templates.open }
+
+/// The dialog of the reply box.
+pub fn draw(s: fax.app.State, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    if !s.templates.open { return }
+    fax.control.dialog(mut v, p, "reply templates", "Templates", fax.control.Frame { w: W, top: 96.0, subtle: true }, .Templates(.Close)) { mut v, p =>
+        content(s, p, mut v)
+        // In the dialog, because its scrim blocks the keys outside.
+        picker_keys(s, mut v)
+    }
+}
+
+const W: f32 = 440.0
+const ROW: f32 = 32.0
+
+/// The picker of the composer.
+pub fn picker(s: fax.app.State, palette: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    let p = fax.draw.over(palette, palette.menu)
+    let style = fax.menu_ui.card_style(mut v, p)
+    v.col("card", ui.Box { w: .Fixed(W), h: .Hug, style }) { mut v =>
+        v.on_click(.Nothing)
+        v.describe_click_label("Templates")
+        content(s, p, mut v)
+    }
+}
+
+/// The keys while no field has them: the question before a delete.
+pub fn picker_keys(s: fax.app.State, mut v: ui.View<fax.app.Msg>) {
+    v.key(.Escape, ui.Mods {}, .Templates(.Back))
+    if s.templates.picker.mode is .Delete(_) { v.key(.Enter, ui.Mods {}, .Templates(.Enter)) }
+}
+
+fn content(s: fax.app.State, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    let t = s.templates.picker
+    let ink = fax.draw.Ink { color: p.text }
+    v.col("templates", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+        v.row("header", ui.Box { w: .Fill, h: .Fixed(43.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+            fax.draw.icon(mut v, "icon", "file-text", fax.draw.ICON, p.text_tertiary)
+            if t.mode is .Delete(i) {
+                fax.draw.text(mut v, "question", fax.draw.fit(mut v, "Delete the template “${name(s, i)}”?", ink, W - 32.0 - 8.0 - fax.draw.ICON), ink)
+                return
+            }
+            let style = fax.control.bare_style(mut v, p, p.menu, if t.text.is_empty() { p.text_tertiary } else { p.text }, ui.Font.sized(14.0, ui.FACE_REGULAR))
+            let label = if t.mode == .Pick { "Filter templates…" } else { "Template name" }
+            v.field("input", label, t.text, ui.FieldSpec { w: .Fill, h: .Fixed(24.0), style }) { move text => .Templates(.Text(text)) }
+            let cmd = ui.Mods { cmd: true }
+            v.on_key(.Up, ui.Mods {}, .Templates(.Step(false)))
+            v.on_key(.Down, ui.Mods {}, .Templates(.Step(true)))
+            v.on_key(.Enter, ui.Mods {}, .Templates(.Enter))
+            v.on_key(.Escape, ui.Mods {}, .Templates(.Back))
+            if t.mode == .Pick {
+                v.on_key(.Char { ch: 'r' }, cmd, .Templates(.Rename(.None)))
+                v.on_key(.Char { ch: 'd' }, cmd, .Templates(.Delete(.None)))
+            }
+        }
+        fax.draw.hline(mut v, p)
+        match t.mode {
+            .Pick => {
+                list(s, p, mut v)
+                note(t, p, mut v)
+                if s.templates.store.matching("").is_empty() { hints(mut v, p, [("Close", "Esc")]) }
+                else { hints(mut v, p, [("Insert", "↵"), ("Rename", "⌘R"), ("Delete", "⌘D"), ("Close", "Esc")]) }
+            }
+            .Delete(_) => {
+                line(mut v, "about", "Fax deletes it from this Mac. There is no Undo.", p.text_secondary, 8.0)
+                note(t, p, mut v)
+                v.row("buttons", ui.Box { w: .Fill, h: .Hug, gap: 6.5, justify: .End, pad: ui.Insets { left: 16.0, right: 16.0, bottom: 12.0 } }) { mut v =>
+                    fax.control.button(mut v, p, "cancel", fax.control.Button { label: "Cancel", look: .Ghost }, .Templates(.Back))
+                    fax.control.button(mut v, p, "delete", fax.control.Button { label: "Delete", look: .Destructive }, .Templates(.Enter))
+                }
+            }
+            _ => {
+                let about = if t.mode is .Rename(i) { "Rename the template “${name(s, i)}”." }
+                    else if !t.subject.is_empty() { "Save the subject and the text of the message as a template. The signature and the quote stay out." }
+                    else { "Save the text of the message as a template. The signature and the quote stay out." }
+                line(mut v, "about", about, p.text_secondary, 8.0)
+                if !t.subject.is_empty() { line(mut v, "subject", fax.draw.fit(mut v, "Subject: ${t.subject}", ink, W - 32.0), p.text_tertiary, 0.0) }
+                note(t, p, mut v)
+                hints(mut v, p, [("Save", "↵"), ("Back", "Esc")])
+            }
+        }
+    }
+}
+
+fn name(s: fax.app.State, i: u64) -> str { if s.templates.store.get(i) is .Some(t) { t.name.clone() } else { "" } }
+
+fn line(mut v: ui.View<fax.app.Msg>, key: str, text: str, color: ui.Color, top: f32) {
+    v.col(key, ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 16.0, right: 16.0, top, bottom: 8.0 } }) { mut v => fax.control.paragraph(mut v, "text", text, color, 14.0, ui.FACE_REGULAR, W - 32.0) }
+}
+
+fn note(t: Picker, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) { if t.note is .Some(text) { line(mut v, "note", text, p.destructive_text, 0.0) } }
+
+/// The keys of the picker, in one line below it.
+fn hints(mut v: ui.View<fax.app.Msg>, p: fax.theme.Palette, keys: Vec<(str, str)>) {
+    fax.draw.hline(mut v, p)
+    v.row("hints", ui.Box { w: .Fill, h: .Hug, gap: 9.75, align: .Center, pad: ui.Insets.xy(16.0, 8.0) }) { mut v =>
+        for k in keys {
+            v.row(k.0, ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                fax.draw.text(mut v, "label", k.0, fax.draw.Ink { color: p.text_tertiary, pt: 12.0 })
+                fax.draw.kbd(mut v, p, k.1)
+            }
+        }
+    }
+}
+
+/// The subject names a template better than the first line of its text.
+fn preview(t: fax.templates.Template) -> str {
+    if !t.subject.is_empty() { return "Subject: ${t.subject}" }
+    for line in fax.markdown.to_text(t.body).split("\n") { if !line.trim().is_empty() { return line.trim() } }
+    ""
+}
+
+fn list(s: fax.app.State, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    let rows = s.templates.rows()
+    let at = s.templates.picker.highlight
+    v.scroll("list", ui.Box { w: .Fill, h: .Hug, max_h: 7.0 * ROW + 8.0, pad: ui.Insets.xy(4.0, 4.0) }) { mut v =>
+        for i in 0..rows.len() {
+            let .Some(t) = s.templates.store.get(rows[i]) else { continue }
+            let on = i == at
+            row(mut v, p, "template $i", i, on, t.name) { mut v =>
+                let (name_ink, ink) = (fax.draw.Ink { color: p.text }, fax.draw.Ink { color: p.text_tertiary })
+                let name = fax.draw.fit(mut v, t.name, name_ink, 180.0)
+                let room = W - 8.0 - 24.0 - v.measure_text(name, fax.draw.font(name_ink)) - 10.0 - if on { 2.0 * 34.0 } else { 0.0 }
+                fax.draw.text(mut v, "name", name, name_ink)
+                v.row("preview", ui.Box { w: .Fill, h: .Hug }) { mut v => fax.draw.text(mut v, "text", fax.draw.fit(mut v, preview(t), ink, room), ink) }
+                if on {
+                    fax.draw.icon_button(mut v, p, "pencil", "Rename", "⌘R", p.text_tertiary, .Templates(.Rename(.Some(rows[i]))), 24.0)
+                    fax.draw.icon_button(mut v, p, "trash", "Delete", "⌘D", p.text_tertiary, .Templates(.Delete(.Some(rows[i]))), 24.0)
+                }
+            }
+        }
+        if rows.is_empty() {
+            let none = s.templates.store.matching("").is_empty()
+            v.col("empty", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(12.0, 10.0) }) { mut v =>
+                fax.control.paragraph(mut v, "text", if none { "No templates yet. Write the text in the message, then save it here." } else { "No template matches" }, p.text_tertiary, 14.0, ui.FACE_REGULAR, W - 32.0)
+            }
+        }
+        row(mut v, p, "save", rows.len(), at == rows.len(), "Save message as template") { mut v =>
+            v.row("plus", fax.draw.slot(16.0, 16.0)) { mut v => fax.draw.icon(mut v, "icon", "plus", fax.draw.ICON, p.text_tertiary) }
+            fax.draw.text(mut v, "label", "Save message as template", fax.draw.Ink { color: p.text_secondary })
+        }
+    }
+}
+
+fn row(mut v: ui.View<fax.app.Msg>, p: fax.theme.Palette, key: str, i: u64, on: bool, label: str, body: (mut ui.View<fax.app.Msg>) -> ()) {
+    let style = v.style(ui.Style { bg: if on { .Some(p.selected) } else { .None }, radius: fax.theme.RADIUS_6 })
+    v.row(key, ui.Box { w: .Fill, h: .Fixed(ROW), gap: 10.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style }) { mut v =>
+        v.on_click(.Templates(.Pick(i)))
+        v.describe_click_label(label)
+        body(mut v)
+    }
+    // The highlight follows the pointer.
+    v.on_input { move e => if e.kind is .Move && !on { .Send(.Templates(.Highlight(i))) } else { .Pass } }
+}

@@ -1,0 +1,43 @@
+/// What the scenes of the setup put into the state.
+namespace fax.scenes
+
+pub enum Screen {
+    /// The start without a Google client.
+    Start,
+    /// The sign-in after the import of a client file of Google Cloud.
+    Finish,
+    /// The first sync failed because the Gmail API is off, and there is no Jev key.
+    GmailOff,
+    JevOff,
+    /// "Only for Action required" and both sounds are on. No sound plays, as a click would do.
+    ActionOnly,
+}
+
+fn set_up(mut s: fax.app.State, screen: Screen) needs { std.sys.Clock } {
+    match screen {
+        .Start => { s.fixture = .None; s.session.problem = fax.config.NO_CLIENT.clone() }
+        .Finish => {
+            s.fixture = .None
+            s.mail.status = ""
+            s.session.config = config(fax.setup_file_ui.DEMO_ID, false)
+            s.setup.own_client = true
+        }
+        .GmailOff => {
+            s.setup.demo_key = .None
+            s.setup.gmail_off = true
+            s.fixture = .Some([])
+            s.mail = fax.mailbox.Mailbox {}
+            s.show(.Inbox)
+            s.mail.status = fax.net.GMAIL_OFF.clone()
+        }
+        .ActionOnly => { s.config.notify_action_only = true; s.config.sound_new_mail = true; s.config.sound_sent = true }
+        .JevOff => s.setup.demo_key = .None
+    }
+}
+
+/// The dialog of a file with this text.
+fn read_text(text: str, google: bool) -> fax.setup_file_ui.Dialog {
+    let bytes = std.bytes.of_str(text)
+    let file = if google { try fax.setup_file.parse_google(bytes) } else { try fax.setup_file.parse(bytes) }
+    match file { .Ok(f) => .Confirm(f.clone()), .Err(e) => .Error(e.text.clone()) }
+}

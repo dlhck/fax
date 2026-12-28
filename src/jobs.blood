@@ -1,0 +1,273 @@
+/// The background work of the app: worker threads take a `Task` from a queue and put an `Event`
+/// into another one. Then they wake the window loop, which gives the events to the state.
+namespace fax.jobs
+
+/// Everything that the workers need.
+pub bundle World = { fax.login.World, fax.os.LimitedHttp, std.tasks.Tasks, std.sys.Fs, fax.update_ui.World, fax.files_ui.World }
+
+/// Threads of a piece that load at the same time.
+const LANES: u64 = 6
+/// The quota units of a message of the outbox: the create of its draft and the send.
+const UNSENT_UNITS: u32 = 110
+
+/// What the requests of a change are for: the action with this number, the undo of one, or an edit
+/// without an undo, such as a read mark.
+@derive(Copy, Eq, Show)
+pub enum Why { Action(u64), Undo, Edit }
+
+/// The work of the background.
+pub enum Work {
+    /// The jobs of `fax.mailbox`.
+    Mail(fax.mailbox.Job),
+    Change { why: Why, id: str, ops: Vec<fax.gmail.Op> },
+    /// The labels, and the address of the account with `me`.
+    Labels { me: bool },
+    /// The display name of the account.
+    Aliases,
+    /// The photo of the account.
+    Photo,
+    SignIn { attempt: u64, config: fax.config.Config },
+    Triage(fax.jobs.Reading),
+    /// The bodies of threads for the local mail store. See `fax.storage`.
+    Cache { run: u64, ticket: u64, ids: Vec<str> },
+    /// Makes the local mail store smaller.
+    Evict(fax.mail_store.Eviction),
+    /// The requests of a change that waited for a connection.
+    Replay(fax.mail_store.Queued),
+    /// Save, send, open or delete a draft.
+    Draft(fax.draft_work.Work),
+    /// The recipients of the mail that the user sent after this time.
+    Contacts { me: str, after: Option<u64> },
+    /// The bytes of an attachment that the composer with this number forwards.
+    Attachment { composer: u64, message: str, file: fax.gmail.Attachment },
+    Smart(fax.smart_ui.Work),
+    Filters(fax.filter_ui.Work),
+    Sync(fax.sync_ui.Work),
+    Invite(fax.invite_ui.Work),
+    Bulk(fax.bulk.Ask),
+    Label(fax.label_job.Ask),
+    Find(fax.find_job.Ask),
+    /// The history id of the mailbox, for `fax.poll`.
+    Check,
+    Update(fax.update_ui.Work),
+    Files(fax.files_ui.Work),
+    Logo(fax.logo_ui.Work),
+}
+
+/// A thread that Jev reads, with all that `fax.jev_job` needs.
+pub struct Reading {
+    pub key: str
+    pub me: str
+    /// The ids of the `Fax/*` labels by name.
+    pub labels: std.Map<str, str>
+    pub job: fax.jev_job.Job
+    pub texts: std.Map<str, fax.smart.ExampleText>
+}
+
+/// The answers.
+pub enum Event {
+    Listed { run: u64, listed: Vec<fax.gmail.ThreadRef>, next: Option<str> },
+    /// `.None` when Gmail has no history from the start on.
+    Changes { run: u64, changes: Option<fax.gmail.Changes> },
+    ListFailed { run: u64, error: fax.net.Error },
+    Piece { run: u64, asked: u64, fetched: Vec<fax.gmail.Fetched>, error: Option<fax.net.Error> },
+    /// The quota of the last minute has no room for the piece.
+    Wait { run: u64, wait: std.time.Duration },
+    Resume { run: u64 },
+    Body { id: str, epoch: u64, answer: Option<fax.gmail.Fetched> },
+    BodyFailed { id: str, error: fax.net.Error },
+    Changed { why: Why, id: str, ops: Vec<fax.gmail.Op>, error: Option<fax.net.Error> },
+    Labels { me: Option<str>, labels: Vec<fax.gmail.Label> },
+    LabelsFailed(fax.net.Error),
+    Aliases(Vec<fax.gmail.Alias>),
+    AliasesFailed(fax.net.Error),
+    Photo(Option<fax.gmail.Photo>), PhotoFailed,
+    SignedIn { config: fax.config.Config, token: fax.login.Token },
+    NotSignedIn { attempt: u64, error: fax.net.Error },
+    Read { id: str, last: str, asked: fax.jev_job.Asked },
+    NotRead { id: str, last: str, error: fax.net.Error },
+    Cached { run: u64, ticket: u64, result: Result<Vec<(str, Option<fax.gmail.Fetched>)>, fax.net.Error> },
+    Replayed { queued: fax.mail_store.Queued, error: Option<fax.net.Error> },
+    /// The work has no answer.
+    Done,
+    Draft(fax.draft_work.Event),
+    Contacts { newer: fax.contacts.Contacts, until: Option<u64> },
+    ContactsFailed(fax.net.Error),
+    Attachment { composer: u64, message: str, part: str, result: Result<Vec<u8>, str> },
+    Smart(fax.smart_ui.Event),
+    Filters(fax.filter_ui.Event),
+    Sync(fax.sync_ui.Event),
+    Invite(fax.invite_ui.Event),
+    Bulk(fax.bulk.Answer),
+    Label(fax.label_job.Answer),
+    Found(fax.find_job.Answer),
+    Checked { id: Option<str>, error: Option<fax.net.Error> },
+    /// The IMAP connection of the session has news.
+    Instant(fax.imap_idle.Event),
+    /// It belongs to the app, not to a session.
+    Update(fax.update_ui.Event),
+    Files(fax.files_ui.Event),
+    Logo(fax.logo_ui.Event),
+}
+
+/// What a running job must know of the state of the window: it changes while the job runs.
+pub struct Now {
+    /// The sync that runs. The work of an older one stops.
+    pub run: u64 = 0
+    /// The run that loads bodies for the local mail store.
+    pub cache: u64 = 0
+    /// The last sign-in.
+    pub attempt: u64 = 0
+    /// The query of the palette.
+    pub find: u64 = 0
+    /// The threads that the user took out of the inbox. Jev must not label them again.
+    pub removed: std.Set<str> = []
+    /// The session ended.
+    pub ended: bool = false
+}
+
+/// Does `work`.
+pub fn perform(g: fax.gmail.Gmail, work: Work, now: std.sync.Shared<std.sync.Mutex<Now>>) -> Event needs { World } {
+    match work {
+        .Mail(job) => run(g, job, now)
+        .Change { why, id, ops } => {
+            let error: Option<fax.net.Error> = match try g.change_thread(id, ops) { .Ok(_) => .None, .Err(e) => .Some(e.clone()) }
+            .Changed { why, id: id.clone(), ops: ops.clone(), error }
+        }
+        .Cache { run, ticket, ids } => {
+            let tally = fax.net.Tally {}
+            .Cached { run, ticket, result: try g.threads_later(ids, { => std.sync.Shared.with_mutex(now) { mut n => n.cache } == run }, mut tally) }
+        }
+        .Evict(e) => { e.run(); .Done }
+        .Replay(queued) => {
+            let error: Option<fax.net.Error> = match try fax.offline.send(g, queued) { .Ok(_) => .None, .Err(e) => .Some(e.clone()) }
+            .Replayed { queued: queued.clone(), error }
+        }
+        .Labels { me } => match try labels(g, me) { .Ok(e) => e, .Err(e) => .LabelsFailed(e) }
+        .Bulk(ask) => .Bulk(fax.bulk.perform(g, ask))
+        .Label(ask) => .Label(fax.label_job.perform(g, ask))
+        .Find(ask) => .Found(fax.find_job.perform(g, ask, { => std.sync.Shared.with_mutex(now) { mut n => n.find } == ask.number }))
+        .Aliases => match try g.aliases() { .Ok(a) => .Aliases(a), .Err(e) => .AliasesFailed(e) }
+        .Check => match try g.history_id() { .Ok(id) => .Checked { id: .Some(id), error: .None }, .Err(e) => .Checked { id: .None, error: .Some(e) } }
+        .Photo => match try g.photo() { .Ok(p) => .Photo(p), .Err(_) => .PhotoFailed }
+        .SignIn { attempt, config } => {
+            match try fax.login.run(config, { => std.sync.Shared.with_mutex(now) { mut n => n.attempt } == attempt }) {
+                .Ok(token) => .SignedIn { config: config.clone(), token }
+                .Err(error) => .NotSignedIn { attempt, error }
+            }
+        }
+        .Draft(asked) => {
+            // Other background work waits while the outbox goes.
+            let outbox = asked.of_outbox()
+            if outbox { g.busy() }
+            defer if outbox { g.idle() }
+            while asked is .Prepare(_) && g.bulk_wait(UNSENT_UNITS) is .Some(ns) { std.sys.Clock.sleep(std.time.Duration { ns: ns.to_i64() }) }
+            provide { fax.autosave.Store.Gmail(g) } {
+                .Draft(fax.draft_work.perform(asked, { => let n: Option<u64> = try g.draft_count(); n }))
+            }
+        }
+        .Contacts { me, after } => match try g.sent_recipients(after) {
+            .Ok(sent) => .Contacts { newer: fax.contacts.Contacts.from_headers(sent.headers, me), until: sent.until }
+            .Err(e) => .ContactsFailed(e)
+        }
+        .Attachment { composer, message, file } => {
+            let result: Result<Vec<u8>, str> = match try g.attachment(message, file) { .Ok(b) => .Ok(b.clone()), .Err(e) => .Err(e.text()) }
+            .Attachment { composer, message: message.clone(), part: file.part_id.clone(), result }
+        }
+        .Smart(w) => .Smart(fax.smart_ui.perform(g, w))
+        .Filters(w) => .Filters(fax.filter_ui.perform(g, w))
+        .Sync(w) => .Sync(fax.sync_ui.perform(g, w))
+        .Invite(w) => .Invite(fax.invite_ui.perform(g, w))
+        .Triage(r) => {
+            let id = r.job.thread.id.clone()
+            let last = r.job.thread.last().id.clone()
+            match try fax.jev_job.triage_thread(g, r.key, r.me, r.labels, r.job, r.texts, { => std.sync.Shared.with_mutex(now) { mut n => n.removed.contains(id) } }) {
+                .Ok(asked) => .Read { id, last, asked }
+                .Err(error) => .NotRead { id, last, error }
+            }
+        }
+        .Update(w) => .Update(fax.update_ui.perform(w))
+        .Files(w) => .Files(fax.files_ui.perform(g, w))
+        .Logo(w) => .Logo(fax.logo_ui.perform(w))
+    }
+}
+
+fn labels(g: fax.gmail.Gmail, me: bool) -> Event needs { fax.gmail.Web } fails { fax.net.Error } {
+    let address: Option<str> = .None
+    if me { address = .Some(g.profile_email()?) }
+    let required: Vec<str> = []
+    for c in fax.jev.ALL { required.push(c.label()) }
+    .Labels { me: address, labels: g.labels(required)? }
+}
+
+/// Does the work of one job. The job of a sync that is not the one of `now` stops between its
+/// requests.
+pub fn run(g: fax.gmail.Gmail, job: fax.mailbox.Job, now: std.sync.Shared<std.sync.Mutex<Now>>) -> Event needs { fax.gmail.Web, std.tasks.Tasks } {
+    let tally = fax.net.Tally {}
+    match job {
+        .List { run, source, size, page } => match try g.thread_refs(source, size, page, mut tally) {
+            .Ok((listed, next)) => .Listed { run, listed, next },
+            .Err(error) => .ListFailed { run, error },
+        },
+        .Changes { run, start } => match try g.history(start, mut tally) {
+            .Ok(changes) => .Changes { run, changes },
+            .Err(error) => .ListFailed { run, error },
+        },
+        .Threads { run, wanted } => threads(g, run, wanted, now),
+        .Body { id, epoch } => match try g.thread(id, true, mut tally) {
+            .Ok(answer) => .Body { id: id.clone(), epoch, answer },
+            .Err(error) => .BodyFailed { id: id.clone(), error },
+        },
+        .Resume { run, wait } => { std.sys.Clock.sleep(wait); .Resume { run } }
+    }
+}
+
+/// The threads of a piece, several at once. What arrived before an error counts.
+fn threads(g: fax.gmail.Gmail, run: u64, wanted: Vec<fax.mailbox.Wanted>, now: std.sync.Shared<std.sync.Mutex<Now>>) -> Event needs { fax.gmail.Web, std.tasks.Tasks } {
+    let units: u32 = 0
+    for w in wanted { units += fax.gmail.thread_cost(w.full) }
+    if g.view_wait(units) is .Some(ns) { return .Wait { run, wait: std.time.Duration { ns: ns.to_i64() } } }
+    let each = (wanted.len() + LANES - 1) / LANES
+    let lanes = std.tasks.for_n_bounded(LANES, LANES) { lane => load(g, run, wanted, std.num.min(lane * each, wanted.len()), std.num.min((lane + 1) * each, wanted.len()), now) }
+    let fetched: Vec<fax.gmail.Fetched> = []
+    let error: Option<fax.net.Error> = .None
+    for lane in move lanes {
+        fetched.append_move(move lane.fetched)
+        if error is .None { error = lane.error.clone() }
+    }
+    .Piece { run, asked: wanted.len(), fetched, error }
+}
+
+struct Lane { fetched: Vec<fax.gmail.Fetched>, error: Option<fax.net.Error> }
+
+/// The threads `from` to `to` of a piece, one after the other. It stops at the first error.
+fn load(g: fax.gmail.Gmail, run: u64, wanted: Vec<fax.mailbox.Wanted>, from: u64, to: u64, now: std.sync.Shared<std.sync.Mutex<Now>>) -> Lane needs { fax.gmail.Web } {
+    let tally = fax.net.Tally {}
+    let fetched: Vec<fax.gmail.Fetched> = []
+    for i in from..to {
+        let active = std.sync.Shared.with_mutex(now) { mut n => n.run }
+        if active != run { return Lane { fetched, error: .Some(.Other("The run stopped")) } }
+        match try g.view_thread(wanted[i].id, wanted[i].full, mut tally) {
+            .Ok(answer) => if answer is .Some(f) { fetched.push(f.clone()) },
+            .Err(error) => return Lane { fetched, error: .Some(error) },
+        }
+    }
+    Lane { fetched, error: .None }
+}
+
+/// Gives an answer to the list. The result says if the open mail must draw again. `jitter` is in
+/// `0..1`.
+pub fn take(mut b: fax.mailbox.Mailbox, e: Event, jitter: f64) -> bool {
+    match e {
+        .Listed { run, listed, next } => b.take_list(run, listed, next),
+        .ListFailed { run, error } => b.failed(run, error, jitter),
+        .Piece { run, asked, fetched, error } => b.take_piece(run, asked, fetched, error, jitter),
+        .Wait { run, wait } => b.take_wait(run, wait),
+        .Resume { run } => b.resume(run),
+        .Body { id, epoch, answer } => return b.take_thread(id, epoch, answer),
+        .BodyFailed { id, error } => b.not_loaded(id, error),
+        // The others are for `fax.session`.
+        _ => (),
+    }
+    false
+}

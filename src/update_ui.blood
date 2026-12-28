@@ -1,0 +1,310 @@
+/// Updates in the window: the automatic check, the check on demand (`⌘⇧U`), the notice in the
+/// sidebar with the install and the restart, and the rows of the settings page. The install runs
+/// only after an action of the user.
+namespace fax.update_ui
+
+pub enum Stage {
+    Idle, Checking,
+    /// A newer version. `problem` is the reason why Fax cannot install it. Then the notice offers
+    /// the release page only.
+    Available { update: fax.update.Update, problem: Option<str> },
+    Installing(fax.update.Update),
+    /// The new version is in place at `app`. It runs after a restart.
+    Installed { update: fax.update.Update, app: str },
+}
+
+/// Why a check gave no answer.
+@derive(Copy, Eq, Show)
+pub enum Failed { Quiet, Network }
+
+pub struct Part {
+    pub stage: Stage = .Idle
+    /// The stage before the check that runs.
+    pub before: Stage = .Idle
+    /// The user asked for the check that runs, so the status line tells the result.
+    pub shown: bool = false
+    /// The user closed the notice of this version.
+    pub dismissed: Option<fax.update.Version> = .None
+}
+
+pub enum Msg {
+    /// The automatic check: at the start and then each day.
+    Tick,
+    Check,
+    /// `⌘⇧U`: install the update on offer, or open its release page when Fax cannot install it.
+    /// After the install, restart. Else check now.
+    Key,
+    Notes, Install, Restart, Dismiss,
+    Channel(fax.update.Channel),
+    /// Scenes only: show this stage of the notice in demo mode.
+    Demo(str),
+}
+
+/// The work of the background.
+pub enum Work { Check(fax.update.Channel), Install(fax.update.Update), Relaunch(str) }
+
+pub enum Event {
+    Checked { channel: fax.update.Channel, found: Option<fax.update.Update>, problem: Option<str>, failed: Option<Failed> },
+    Installed { update: fax.update.Update, app: str },
+    NotInstalled { update: fax.update.Update, error: str },
+    /// The new version starts when this one ends.
+    Relaunched,
+    NotRelaunched(str),
+}
+
+pub bundle World = { fax.os.Http, fax.os.LimitedHttp, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, fax.update.Access }
+
+pub fn perform(work: Work) -> Event needs { World } {
+    match work {
+        .Check(channel) => {
+            let failed: Option<Failed> = .None
+            let found: Option<fax.update.Update> = fax.update.check(channel) catch {
+                fax.update.Quiet => { failed = .Some(.Quiet); .None }
+                fax.net.Error.NotReached(_) | fax.net.Error.Unsure { .. } | fax.net.Error.Unauthorized(_) | fax.net.Error.NotFound(_) | fax.net.Error.Limited(_) | fax.net.Error.Parse | fax.net.Error.Other(_) => { failed = .Some(.Network); .None }
+            }
+            let problem: Option<str> = .None
+            if found is .Some(u) {
+                if u.files is .None { problem = .Some("The release has no signed archive.") }
+                else { let target = try fax.update.target(); if target is .Err(e) { problem = .Some(e.text.clone()) } }
+            }
+            .Checked { channel, found, problem, failed }
+        }
+        .Install(update) => match try fax.update.install(update) {
+            .Ok(app) => .Installed { update: update.clone(), app: app.clone() }
+            .Err(e) => .NotInstalled { update: update.clone(), error: e.text.clone() }
+        }
+        .Relaunch(app) => match try fax.update.relaunch(app) {
+            .Ok(_) => .Relaunched
+            .Err(e) => .NotRelaunched(e.kind.message())
+        }
+    }
+}
+
+pub fn take(mut s: fax.app.State, e: Event, mut cmds: ui.Cmds<fax.app.Msg>) {
+    match e {
+        .Checked { channel, found, problem, failed } => {
+            s.updates.stage = std.mem.replace(mut s.updates.before, .Idle)
+            let shown = s.updates.shown
+            // The user chose another channel, so this answer is of no use.
+            if channel != channel_of(s) { s.updates.stage = .Idle; check(mut s, shown); return }
+            if found is .Some(u) { offer(mut s, u, problem, shown) }
+            if !shown { return }
+            s.mail.status = if failed == .Some(.Network) { "Fax could not reach GitHub to check for updates" }
+                else if failed is .Some(_) || found is .Some(_) { "" }
+                else { "Fax ${fax.update.VERSION} is the newest version" }
+        }
+        .Installed { update, app } => { s.updates.stage = .Installed { update: update.clone(), app: app.clone() }; s.mail.status = "" }
+        .NotInstalled { update, error } => {
+            s.updates.stage = .Available { update: update.clone(), problem: .None }
+            s.mail.status = "Update not installed: $error"
+        }
+        .Relaunched => cmds.quit()
+        .NotRelaunched(error) => s.mail.status = "No restart: $error. Quit and open Fax."
+    }
+}
+
+pub fn channel_of(s: fax.app.State) -> fax.update.Channel {
+    if s.config.preview_updates ?? fax.update.running().is_preview() { .Preview } else { .Stable }
+}
+
+/// The version that the notice is about.
+fn current(s: fax.app.State) -> Option<fax.update.Update> {
+    match s.updates.stage {
+        .Idle => .None
+        .Checking => .None
+        .Available { update, .. } => .Some(update.clone())
+        .Installing(update) => .Some(update.clone())
+        .Installed { update, .. } => .Some(update.clone())
+    }
+}
+
+/// Ask GitHub for a newer release. An automatic check never shows an error. A check does not
+/// interrupt an install.
+fn check(mut s: fax.app.State, shown: bool) {
+    let free = s.updates.stage is .Idle || s.updates.stage is .Available { .. }
+    if !free { return }
+    let channel = channel_of(s)
+    // Demo mode sends no request. It offers the next minor version, or its first preview.
+    if s.is_demo() {
+        let next = fax.update.running().next_minor()
+        let version = if channel == .Preview { next.first_preview() } else { next }
+        let update = fax.update.Update { version, signed_version: version.text(), page: "https://github.com/dlhck/fax/releases/tag/v${version.text()}", files: .None }
+        offer(mut s, update, .None, shown)
+        return
+    }
+    s.updates.before = std.mem.replace(mut s.updates.stage, .Checking)
+    s.updates.shown = shown
+    if shown { s.mail.status = "Checking for updates…" }
+    s.work.push(.Update(.Check(channel)))
+}
+
+fn offer(mut s: fax.app.State, update: fax.update.Update, problem: Option<str>, shown: bool) {
+    // A check on demand shows a version again that the user closed.
+    if shown { s.updates.dismissed = .None }
+    s.updates.stage = .Available { update: update.clone(), problem: problem.clone() }
+}
+
+pub fn update(mut s: fax.app.State, m: Msg, mut cmds: ui.Cmds<fax.app.Msg>) needs { fax.app.World } {
+    match m {
+        .Tick => {
+            if s.is_demo() { return }
+            if s.config.check_for_updates { check(mut s, false) }
+            cmds.after(std.time.Duration { ns: fax.update.EVERY * 1_000_000_000 }, .Updates(.Tick))
+        }
+        .Check => check(mut s, true)
+        .Key => {
+            if !s.signed_in() { return }
+            match s.updates.stage {
+                .Idle => check(mut s, true)
+                .Available { problem, .. } => update(mut s, if problem is .None { .Install } else { .Notes }, mut cmds)
+                .Installed { .. } => restart(mut s)
+                .Checking => ()
+                .Installing(_) => ()
+            }
+        }
+        .Notes => if current(s) is .Some(u) { fax.os.Desktop.open(u.page) }
+        .Install => install(mut s)
+        .Restart => restart(mut s)
+        .Dismiss => if current(s) is .Some(u) { s.updates.dismissed = .Some(u.version) }
+        .Channel(channel) => {
+            if channel == channel_of(s) { return }
+            let preview = channel == .Preview
+            if !fax.settings.save(mut s, "preview_updates", .Bool { value: preview }) { return }
+            s.config.preview_updates = .Some(preview)
+            // An update of the other channel is no longer on offer. An install that runs goes on.
+            if s.updates.stage is .Available { .. } { s.updates.stage = .Idle }
+            check(mut s, true)
+        }
+        .Demo(stage) => {
+            if !s.is_demo() { return }
+            check(mut s, false)
+            let .Some(u) = current(s) else { return }
+            s.updates.stage = match stage {
+                "link" => .Available { update: u, problem: .Some("Fax runs from a read-only place. Move it to Applications.") }
+                "installing" => .Installing(u)
+                _ => .Installed { update: u, app: "/Applications/Fax.app" }
+            }
+        }
+    }
+}
+
+fn install(mut s: fax.app.State) {
+    let .Available { update, problem: .None } = s.updates.stage else { return }
+    let u = update.clone()
+    s.updates.stage = .Installing(u.clone())
+    s.mail.status = "Installing Fax ${u.version.text()}…"
+    // Demo mode writes no file.
+    if !s.is_demo() { s.work.push(.Update(.Install(u))) }
+}
+
+/// Quit and start the new version. A message that the user writes blocks it.
+fn restart(mut s: fax.app.State) {
+    let .Installed { app, .. } = s.updates.stage else { return }
+    let path = app.clone()
+    if blocked(s) is .Some(text) { s.mail.status = text; return }
+    if s.is_demo() { s.mail.status = "Demo mode does not restart"; return }
+    s.work.push(.Update(.Relaunch(path)))
+}
+
+/// Each account can block the restart.
+fn blocked(s: fax.app.State) -> Option<str> {
+    if !fax.account_ui.has_others(s) { return restart_block(s) }
+    if named_block(s, s) is .Some(text) { return .Some(text) }
+    for o in s.accounts.hub.others { if named_block(s, o) is .Some(text) { return .Some(text) } }
+    .None
+}
+
+/// Why the account of `o` blocks the restart, with its address.
+fn named_block(s: fax.app.State, o: fax.app.State) -> Option<str> {
+    let text = restart_block(o)?
+    let name = if s.accounts.hub.directory.get(o.session.account) is .Some(e) { e.title() } else { "" }
+    .Some("$name: $text")
+}
+
+/// Why an account cannot restart now.
+fn restart_block(s: fax.app.State) -> Option<str> {
+    if s.composer.composer is .Some(_) || s.reply.open { return .Some("Send or close the message first, then restart") }
+    if fax.draft_ui.send_held(s) || fax.later_ui.sends(s) { return .Some("Wait until the message is sent, then restart") }
+    if s.later.schedule.asked() is .Some(_) { return .Some("Answer the question about the late message first") }
+    fax.sync_ui.blocks_restart(s)
+}
+
+/// The keys while no dialog is open.
+pub fn keys(_s: fax.app.State, mut v: ui.View<fax.app.Msg>) {
+    v.key(.Char { ch: 'u' }, ui.Mods { cmd: true, shift: true }, .Updates(.Key))
+}
+
+/// The notice at the bottom of the sidebar while a newer version is on offer, loads or waits for
+/// the restart.
+pub fn line(s: fax.app.State, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    let .Some(u) = current(s) else { return }
+    if s.updates.dismissed == .Some(u.version) { return }
+    let version = u.version.text()
+    let installing = s.updates.stage is .Installing(_)
+    let (title, text): (str, str) = match s.updates.stage {
+        .Available { problem, .. } => ("Fax $version is available", problem.clone() ?? "You have ${fax.update.VERSION}.")
+        .Installing(_) => ("Installing Fax $version…", "Fax checks the signature of the download first.")
+        _ => ("Fax $version is installed", "Restart Fax to use it.")
+    }
+    v.col("update", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 6.5, right: 6.5, bottom: 6.5 } }) { mut v =>
+        let style = v.style(ui.Style { bg: .Some(p.panel), border: .Some(p.border), border_w: 1.0, radius: fax.theme.RADIUS_12 })
+        // A ghost button at the start of the last row has a padding of 10, so that its text lines
+        // up with the text above.
+        let left = ui.Insets { left: 10.0, right: 6.0 }
+        v.col("card", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style, pad: ui.Insets { left: 3.0, right: 7.0, top: 11.0, bottom: if installing { 11.0 } else { 7.0 } } }) { mut v =>
+            v.row("head", ui.Box { w: .Fill, h: .Hug, gap: 6.5, pad: ui.Insets { left: 10.0 } }) { mut v =>
+                v.row("icon", fax.draw.slot(fax.draw.ICON, 19.5)) { mut v => fax.draw.icon(mut v, "icon", "circle-arrow-down", fax.draw.ICON, p.text_secondary) }
+                // The version of a preview is long, so the title can have two lines.
+                let bold = v.style(ui.Style { color: .Some(p.text), font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD) })
+                v.row("title", ui.Box { w: .Fill, h: .Hug }) { mut v => v.text_box("text", title, .Fill, .Hug, bold) }
+                if !installing { fax.draw.icon_button(mut v, p, "x", "Hide", "", p.text_tertiary, .Updates(.Dismiss), 19.5) }
+            }
+            v.row("line", ui.Box { w: .Fill, h: .Hug, pad: left }) { mut v => fax.control.paragraph(mut v, "text", text, p.text_tertiary, 12.0) }
+            if installing { return }
+            v.row("actions", ui.Box { w: .Fill, h: .Hug, gap: 3.25, align: .Center, pad: ui.Insets { left: if s.updates.stage is .Installed { .. } { 10.0 } else { 0.0 } } }) { mut v =>
+                if s.updates.stage is .Installed { .. } {
+                    fax.control.button(mut v, p, "restart", fax.control.Button { label: "Restart", look: .Primary, small: true }, .Updates(.Restart))
+                    fax.draw.tip(mut v, "Restart", "⌘⇧U")
+                    return
+                }
+                fax.control.button(mut v, p, "notes", fax.control.Button { label: "Release notes", look: .Ghost, small: true }, .Updates(.Notes))
+                if s.updates.stage is .Available { problem: .Some(_), .. } { fax.draw.tip(mut v, "Release notes", "⌘⇧U"); return }
+                fax.control.button(mut v, p, "install", fax.control.Button { label: "Install", look: .Primary, small: true }, .Updates(.Install))
+                fax.draw.tip(mut v, "Install", "⌘⇧U")
+            }
+        }
+    }
+}
+
+// ---- the rows of the settings page ----
+
+pub fn version_row(s: fax.app.State, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    let help: str = match s.updates.stage {
+        .Available { update, .. } => "Fax ${update.version.text()} is available."
+        .Installing(update) => "Installing Fax ${update.version.text()}…"
+        .Installed { update, .. } => "Fax ${update.version.text()} is installed. Restart Fax to use it."
+        .Checking => "Checking…"
+        .Idle => ""
+    }
+    fax.settings.row(mut v, p, fax.settings.Row { icon: "circle-arrow-down", title: "Version ${fax.update.VERSION}", help }, { mut v =>
+        fax.control.button(mut v, p, "check", fax.control.Button { label: "Check now" }, .Updates(.Check))
+        fax.draw.tip(mut v, "Check now", "⌘⇧U")
+    }, { mut _v => () })
+}
+
+pub fn channel_row(s: fax.app.State, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    let chosen = channel_of(s)
+    let help: str = if chosen == .Stable && fax.update.running().is_preview() { "You have a preview. Fax updates it when the full release is out." }
+        else { "Preview gives you new versions before the full release. They can have more bugs." }
+    fax.settings.row(mut v, p, fax.settings.Row { icon: "git-branch", title: "Update channel", help }, { mut v =>
+        fax.control.segments(mut v, p, "channels", { mut v =>
+            fax.control.segment(mut v, p, "Stable", chosen == .Stable, .Updates(.Channel(.Stable)), { mut _v => () })
+            fax.control.segment(mut v, p, "Preview", chosen == .Preview, .Updates(.Channel(.Preview)), { mut _v => () })
+        })
+    }, { mut _v => () })
+}
+
+pub fn auto_row(s: fax.app.State, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    let help = "The check asks api.github.com for the newest release. GitHub sees your IP address and the version of Fax."
+    fax.settings.flag(mut v, p, fax.settings.Row { icon: "clock", title: "Check for updates at the start and once a day", help }, "check_for_updates", s.config.check_for_updates)
+}

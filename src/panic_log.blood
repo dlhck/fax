@@ -1,0 +1,82 @@
+/// A small log of panics, for the next crash report.
+///
+/// `panic.log` in the support folder of the app has the place of each panic, the newest first. The
+/// hooks of `panic_mac.m` write a note when the app stops, and the next start makes an entry of it.
+///
+/// An entry has the time, the version, the source file with the line, and the name of the
+/// thread. It never has the message of the panic: a message can hold mail text or an address.
+///
+/// A stop of the app because of an Objective-C exception, from AppKit or WebKit, gives an entry
+/// that ends with `abort` and the name of the exception, such as `exception=NSRangeException`. The
+/// reason text of the exception is not in the log, because it can hold data.
+namespace fax.panic_log
+
+/// The file keeps this number of entries.
+const KEEP: u64 = 5
+
+/// Writes `entry` to the log of the app.
+fn record(entry: str) needs { std.sys.Fs, std.sys.Env } { write(std.path.join(fax.os.config_dir(), "panic.log"), entry) }
+
+/// The file of the notes.
+pub fn notes() -> str needs { std.sys.Env } { std.path.join(fax.os.config_dir(), "panic.new") }
+
+/// Put the notes of the last run into the log. A note has a tab between its parts: version, time,
+/// place, thread, exception and kind.
+pub fn collect() needs { std.sys.Fs, std.sys.Env } {
+    let .Some(text) = fax.os.read(notes()) else { return }
+    for line in text.split("\n") {
+        let parts = line.split("\t")
+        if parts.len() != 6 { continue }
+        let time: Option<u64> = try std.num.parse_u64(parts[1])
+        let (file, at) = fax.text.split_once(parts[2], ":") ?? (parts[2].clone(), "0")
+        let number: Option<u32> = try std.num.parse_u32(at)
+        let entry = format_entry(parts[0], time ?? 0, file, number ?? 0, parts[3])
+        record(if parts[5] == "abort" { abort_entry(entry, if parts[4].is_empty() { .None } else { .Some(parts[4].clone()) }) } else { entry })
+    }
+    let _gone: Option<()> = try std.sys.Fs.remove(notes())
+}
+
+/// An entry of a panic. `time` is in Unix seconds.
+fn format_entry(version: str, time: u64, file: str, line: u32, thread: str) -> str {
+    "$time ${name(version)} ${source(file)}:$line thread=${name(thread)}"
+}
+
+/// The entry of a stop of the app, with the name of the Objective-C exception that caused it.
+fn abort_entry(entry: str, exception: Option<str>) -> str {
+    match exception { .Some(e) => "$entry abort exception=${name(e)}", .None => "$entry abort" }
+}
+
+/// The path of a source file without the folders of the computer that built it. The files of this
+/// package have a relative path. An absolute path can contain the name of a user, so it keeps its
+/// last four parts.
+fn source(file: str) -> str {
+    if !file.starts_with("/") { return file.clone() }
+    let parts: Vec<str> = []
+    for p in file.split("/") { if !p.is_empty() { parts.push(p.clone()) } }
+    let from = if parts.len() > 4 { parts.len() - 4 } else { 0 }
+    let out: Vec<str> = []
+    for i in from..parts.len() { out.push(parts[i].clone()) }
+    std.text.join(out, "/")
+}
+
+/// A name, such as of a thread, with letters, digits, `.`, `-` and `_` only.
+fn name(thread: str) -> str {
+    let out: str = ""
+    for b in std.bytes.of_str(thread) {
+        if out.len() < 48 && (fax.text.is_alnum(b) || fax.text.has_byte(".-_", b)) { out.push_char(std.text.Char(b.to_u32())) }
+    }
+    out
+}
+
+/// Put `line` first in the file at `path`, and keep `KEEP` entries. The file has mode 0600. An
+/// error stops the write and is ignored.
+fn write(path: str, line: str) needs { std.sys.Fs } {
+    let text = "$line\n"
+    let kept: u64 = 1
+    for old in (fax.os.read(path) ?? "").split("\n") {
+        if old.is_empty() || kept == KEEP { continue }
+        text.push("$old\n")
+        kept += 1
+    }
+    let _done: Option<()> = try fax.os.write_private(path, std.bytes.of_str(text))
+}

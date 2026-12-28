@@ -1,0 +1,565 @@
+namespace fax.gmail
+
+fn b64(text: str) -> str { std.enc.base64_str(std.bytes.of_str(text), .UrlNoPad) }
+fn json(text: str) -> std.json.Value fails { std.json.Bad } { std.json.Value.parse(text)? }
+fn message_of(text: str) -> Message fails { std.json.Bad } { parse_message(std.json.decode<RawMessage>(text)?) }
+fn thread_of(text: str) -> Thread fails { std.json.Bad } {
+    let .Some(t) = parse_thread(std.json.decode<RawThread>(text)?) else { return Thread { id: "none", messages: [] } }
+    t
+}
+
+fn thread_json() -> str {
+    "{\"id\": \"t1\", \"messages\": [{\"id\": \"m1\", \"threadId\": \"t1\", \"labelIds\": [\"INBOX\", \"UNREAD\"], \"snippet\": \"Can you sign &amp; return it? It&#39;s due Friday\", \"internalDate\": \"1700000000000\", \"payload\": {\"mimeType\": \"multipart/alternative\", \"headers\": [{\"name\": \"From\", \"value\": \"\\\"Lee, Ann\\\" <ann@example.com>\"}, {\"name\": \"To\", \"value\": \"me@example.com\"}, {\"name\": \"subject\", \"value\": \"Contract\"}, {\"name\": \"Message-ID\", \"value\": \"<abc@example.com>\"}], \"body\": {\"size\": 0}, \"parts\": [{\"mimeType\": \"text/plain\", \"body\": {\"data\": \"${b64("Can you sign it?\n")}\"}}, {\"mimeType\": \"text/html\", \"body\": {\"data\": \"${b64("<p>Can you sign it?</p>")}\"}}]}}]}"
+}
+
+/// A `threads.get` answer with `format=metadata`: no body, no parts.
+fn metadata_json(kind: str) -> str {
+    "{\"id\": \"t1\", \"historyId\": \"9001\", \"messages\": [{\"id\": \"m1\", \"threadId\": \"t1\", \"labelIds\": [\"INBOX\", \"UNREAD\"], \"snippet\": \"Can you sign &amp; return it?\", \"internalDate\": \"1700000000000\", \"payload\": {\"mimeType\": \"multipart/alternative\", \"headers\": [{\"name\": \"From\", \"value\": \"\\\"Lee, Ann\\\" <ann@example.com>\"}, {\"name\": \"To\", \"value\": \"me@example.com\"}, {\"name\": \"Cc\", \"value\": \"Bob <bob@example.com>\"}, {\"name\": \"Subject\", \"value\": \"Contract\"}, {\"name\": \"Message-ID\", \"value\": \"<abc@example.com>\"}, {\"name\": \"References\", \"value\": \"<old@example.com>\"}, {\"name\": \"Reply-To\", \"value\": \"team@example.com\"}, {\"name\": \"Content-Type\", \"value\": \"$kind\"}]}, \"sizeEstimate\": 4096}]}"
+}
+
+fn part(id: str, kind: str, name: str, headers: str, body: str) -> str {
+    "{\"partId\": \"$id\", \"mimeType\": \"$kind\", \"filename\": \"$name\", \"headers\": [$headers], \"body\": {$body}}"
+}
+fn group(id: str, kind: str, parts: str) -> str {
+    "{\"partId\": \"$id\", \"mimeType\": \"$kind\", \"filename\": \"\", \"headers\": [${header("Content-Type", "$kind; boundary=a")}], \"body\": {\"size\": 0}, \"parts\": [$parts]}"
+}
+fn header(name: str, value: str) -> str { "{\"name\": \"$name\", \"value\": \"$value\"}" }
+fn mail(payload: str) -> str { "{\"id\": \"m1\", \"internalDate\": \"1\", \"payload\": $payload}" }
+
+fn related() -> str {
+    let text = part("0.0.0", "text/plain", "", "", "\"size\": 3, \"data\": \"${b64("Hi\n")}\"")
+    let html = part("0.0.1", "text/html", "", "", "\"size\": 30, \"data\": \"${b64("<p>Hi</p><img src=\"cid:logo@x\">")}\"")
+    let logo = part("0.1", "image/png", "logo.png", "${header("Content-Disposition", "inline; filename=logo.png")}, ${header("Content-ID", "<logo@x>")}", "\"size\": 2048, \"attachmentId\": \"ATT-logo\"")
+    group("0", "multipart/related", "${group("0.0", "multipart/alternative", "$text, $html")}, $logo")
+}
+
+/// `multipart/mixed` with `multipart/related` (HTML and a `cid:` image) inside, and
+/// `multipart/alternative` inside that. Then a PDF, a part without a file name, a name in
+/// RFC 2231 form, and an attached message.
+fn nested_json() -> str {
+    let pdf = part("1", "application/pdf", "report.pdf", header("Content-Disposition", "attachment; filename=report.pdf"), "\"size\": 120000, \"attachmentId\": \"ATT-pdf\"")
+    let ics = part("2", "text/calendar", "", header("Content-Type", "text/calendar; method=REQUEST"), "\"size\": 5, \"data\": \"${b64("BEGIN")}\"")
+    let text = part("3", "text/plain", "", header("Content-Disposition", "attachment; filename*=UTF-8''Gr%C3%BC%C3%9Fe.txt"), "\"size\": 4, \"data\": \"${b64("text")}\"")
+    let eml = part("4", "message/rfc822", "", header("Content-Type", "message/rfc822"), "\"size\": 900, \"attachmentId\": \"ATT-eml\"")
+    mail(group("", "multipart/mixed", "${related()}, $pdf, $ics, $text, $eml"))
+}
+
+/// An invite from Google Calendar: the inline `text/calendar` part has no file name, and
+/// `invite.ics` has its bytes when `size` is 32.
+fn invite_json(size: u64) -> str {
+    let text = part("0.0", "text/plain", "", "", "\"size\": 3, \"data\": \"${b64("Hi\n")}\"")
+    let inline = part("0.1", "text/calendar", "", header("Content-Type", "text/calendar; method=REQUEST"), "\"size\": 32, \"attachmentId\": \"ATT-inline\"")
+    let file = part("1", "application/ics", "invite.ics", header("Content-Disposition", "attachment; filename=invite.ics"), "\"size\": $size, \"attachmentId\": \"ATT-file\"")
+    mail(group("", "multipart/mixed", "${group("0", "multipart/alternative", "$text, $inline")}, $file"))
+}
+
+fn names(list: Vec<Attachment>) -> str {
+    let out: Vec<str> = []
+    for a in list { out.push(a.name.clone()) }
+    std.text.join(out, " ")
+}
+fn labels(add: [str], remove: [str]) -> Op {
+    let a: Vec<str> = []
+    let r: Vec<str> = []
+    for l in add { a.push(l.clone()) }
+    for l in remove { r.push(l.clone()) }
+    .Labels { add: a, remove: r }
+}
+
+test "parses a thread" {
+    let t = thread_of(thread_json())?
+    let m = t.last()
+    assert m.from_name == "Lee, Ann" && m.from_email == "ann@example.com"
+    assert m.subject == "Contract"
+    assert m.body == "Can you sign it?"
+    assert m.html == .Some("<p>Can you sign it?</p>")
+    assert m.snippet == "Can you sign & return it? It's due Friday"
+    assert m.date == 1_700_000_000_000
+    assert t.unread() && t.has_label("INBOX")
+    assert m.attachments.is_empty() && !t.has_attachment()
+}
+
+test "parses a metadata thread" {
+    let raw = std.json.decode<RawThread>(metadata_json("text/plain"))?
+    assert raw.history_id == "9001"
+    let t = thread_of(metadata_json("text/plain"))?
+    let m = t.last()
+    assert m.from_name == "Lee, Ann" && m.to == "me@example.com" && m.cc == "Bob <bob@example.com>"
+    assert m.rfc_id == "<abc@example.com>" && m.references == "<old@example.com>" && m.reply_to == "team@example.com"
+    assert m.snippet == "Can you sign & return it?"
+    assert m.unread && m.body == "" && m.html == .None
+    assert !t.has_attachment()
+    // The paperclip comes from the content type.
+    let mixed = thread_of(metadata_json("multipart/mixed; boundary=b"))?
+    assert mixed.has_attachment() && mixed.last().attachments.is_empty()
+}
+
+test "parses addresses" {
+    assert parse_address("Ann Lee <ann@example.com>") == ("Ann Lee", "ann@example.com")
+    assert parse_address("ann@example.com") == ("", "ann@example.com")
+}
+
+test "parses the attachments of nested mail" {
+    let m = message_of(nested_json())?
+    assert m.body == "Hi"
+    assert names(m.attachments) == "logo.png report.pdf attachment.ics Grüße.txt message.eml"
+    let logo = m.attachments[0]
+    assert logo.content_id == .Some("logo@x") && logo.inline && logo.body == .Id("ATT-logo")
+    let pdf = m.attachments[1]
+    assert pdf.part_id == "1" && pdf.size == 120000 && !pdf.inline
+    assert m.attachments[2].body == .Data(std.bytes.of_str("BEGIN"))
+    // The logo shows in the HTML, so the list leaves it out.
+    assert names(fax.attachments.listed(m)) == "report.pdf attachment.ics Grüße.txt message.eml"
+    assert m.has_attachment
+}
+
+test "an invite lists its calendar file once" {
+    let same = message_of(invite_json(32))?
+    assert names(same.attachments) == "invite.ics" && same.has_attachment
+    let other = message_of(invite_json(900))?
+    assert names(other.attachments) == "attachment.ics invite.ics"
+    assert fax.attachments.listed(other).len() == 2
+}
+
+test "inline images alone show no paperclip" {
+    let m = message_of(mail(group("", "multipart/mixed", related())))?
+    assert m.attachments.len() == 1 && !m.has_attachment
+}
+
+test "applies a change to the local thread" {
+    let t = thread_of(thread_json())?
+    let second = t.messages[0].clone()
+    second.id = "m2"
+    t.messages.push(second)
+    t.apply(.Message { id: "m2", add: [STARRED], remove: [] })
+    assert t.starred() && !t.messages[0].has_label(STARRED)
+    t.apply(labels([], [STARRED, UNREAD]))
+    assert !t.starred() && !t.unread()
+    t.apply(labels([UNREAD], []))
+    assert t.messages[0].unread && t.messages[1].unread
+    t.apply(.Trash)
+    assert t.has_label(TRASH) && t.has_label(INBOX)
+    t.apply(.Untrash)
+    assert !t.has_label(TRASH)
+}
+
+test "builds the request of each change" {
+    let spam = labels([SPAM], [INBOX]).request("t1")
+    assert spam.units == 10 && spam.path == "/threads/t1/modify" && spam.body == "{\"addLabelIds\":[\"SPAM\"],\"removeLabelIds\":[\"INBOX\"]}"
+    let star = (Op.Message { id: "m2", add: [STARRED], remove: [] }).request("t1")
+    assert star.units == 5 && star.path == "/messages/m2/modify"
+    // Gmail wants an empty body. It is never a permanent delete.
+    let trash = Op.Trash.request("t1")
+    assert trash.units == 20 && trash.path == "/threads/t1/trash" && trash.body == "{}"
+    let untrash = Op.Untrash.request("t1")
+    assert untrash.units == 10 && untrash.path == "/threads/t1/untrash" && untrash.body == "{}"
+    let back: Vec<Op> = [.Untrash, labels([INBOX], [])]
+    assert Op.cost(back) == 20
+}
+
+test "parses labels" {
+    let colored = json("{\"id\": \"Label_7\", \"name\": \"To Do\", \"type\": \"user\", \"color\": {\"backgroundColor\": \"#ffad46\", \"textColor\": \"#ffffff\"}}")?
+    assert parse_label(colored) == .Some(Label { id: "Label_7", name: "To Do", user: true, color: .Some("#ffad46") })
+    assert parse_label(json("{\"id\": \"INBOX\", \"name\": \"INBOX\", \"type\": \"system\"}")?) == .Some(Label { id: "INBOX", name: "INBOX" })
+    assert parse_label(json("{\"name\": \"no id\"}")?) == .None
+}
+
+test "parses the lists of messages and threads" {
+    let messages = parse_message_refs(json("{\"messages\": [{\"id\": \"m1\", \"threadId\": \"t1\"}, {\"id\": \"m2\"}]}")?)
+    assert messages.len() == 1 && messages[0] == MessageRef { id: "m1", thread: "t1" }
+    assert parse_message_refs(json("{\"resultSizeEstimate\": 0}")?).is_empty()
+    let threads = parse_refs(json("{\"threads\": [{\"id\": \"t1\", \"historyId\": \"9001\"}, {\"id\": \"t2\", \"historyId\": \"77\"}, {\"snippet\": \"no id\"}]}")?)
+    assert threads.len() == 2 && threads[1] == ThreadRef { id: "t2", history_id: "77" }
+}
+
+test "finds the threads that changed" {
+    let have: std.Map<str, str> = std.Map.new()
+    have.insert("same", "1")
+    have.insert("edited", "2")
+    have.insert("empty", "")
+    let listed: Vec<ThreadRef> = [ThreadRef { id: "same", history_id: "1" }, ThreadRef { id: "edited", history_id: "3" }, ThreadRef { id: "new", history_id: "4" }, ThreadRef { id: "empty" }]
+    let ids: str = ""
+    for t in changed(listed, have) { ids.push("${t.id} ") }
+    // An entry without a history id always counts as changed.
+    assert ids == "edited new empty "
+}
+
+test "parses the records of the history" {
+    let page = json("{\"history\": [{\"id\": \"11\", \"messages\": [{\"id\": \"m1\", \"threadId\": \"t1\"}], \"messagesAdded\": [{\"message\": {\"id\": \"m1\", \"threadId\": \"t1\"}}]}, {\"id\": \"12\", \"labelsAdded\": [{\"message\": {\"id\": \"m1\", \"threadId\": \"t1\"}, \"labelIds\": [\"STARRED\"]}], \"labelsRemoved\": [{\"message\": {\"id\": \"m1\", \"threadId\": \"t1\"}, \"labelIds\": [\"UNREAD\", \"INBOX\"]}]}, {\"id\": \"13\", \"messagesDeleted\": [{\"message\": {\"id\": \"m0\", \"threadId\": \"t0\"}}]}, {\"id\": \"14\", \"labelsAdded\": [{\"message\": {\"id\": \"m2\"}, \"labelIds\": [\"X\"]}]}], \"historyId\": \"15\"}")?
+    let out: Vec<Change> = []
+    parse_history(page, mut out)
+    // A message without a thread id is left out.
+    assert out.len() == 4
+    assert out[0] == Change { id: "11", thread: "t1", message: "m1", kind: .Added }
+    assert out[1].kind == .Labels { add: ["STARRED"], remove: [] }
+    assert out[2].kind == .Labels { add: [], remove: ["UNREAD", "INBOX"] }
+    assert out[3] == Change { id: "13", thread: "t0", message: "m0", kind: .Deleted }
+}
+
+fn aliases_of(items: str) -> Vec<Alias> fails { std.json.Bad } { parse_aliases(json("{\"sendAs\": [$items]}")?) }
+fn signature_of(items: str) -> Option<str> fails { std.json.Bad } {
+    if default_alias(aliases_of(items)?) is .Some(a) { a.signature.clone() } else { .None }
+}
+
+test "picks the default signature and falls back to the primary one" {
+    let primary = "{\"sendAsEmail\": \"a@example.com\", \"isPrimary\": true, \"signature\": \"<b>Primary</b>\"}"
+    assert signature_of("$primary, {\"sendAsEmail\": \"b@example.com\", \"isDefault\": true, \"signature\": \"<i>Default</i>\"}")? == .Some("<i>Default</i>")
+    assert signature_of("{\"sendAsEmail\": \"b@example.com\", \"signature\": \"<i>Alias</i>\"}, $primary")? == .Some("<b>Primary</b>")
+    assert signature_of("{\"sendAsEmail\": \"a@example.com\", \"isDefault\": true, \"signature\": \"\"}")? == .None
+    assert signature_of("")? == .None
+}
+
+test "reads the aliases that can send" {
+    let list = aliases_of("{\"sendAsEmail\": \"me@example.com\", \"displayName\": \"Ann\\nLee\", \"isPrimary\": true, \"verificationStatus\": \"accepted\"}, {\"sendAsEmail\": \"team@example.com\", \"isDefault\": true, \"replyToAddress\": \"help@example.com\"}, {\"sendAsEmail\": \"new@example.com\", \"verificationStatus\": \"pending\"}, {\"sendAsEmail\": \"not an address\"}, {\"sendAsEmail\": \"odd@example.com\", \"replyToAddress\": \"x\\r\\nBcc: evil@example.com\"}")?
+    assert list.len() == 3
+    assert list[0].email == "me@example.com" && list[0].name == "Ann Lee"
+    assert list[1].reply_to == .Some("help@example.com")
+    assert list[2].email == "odd@example.com" && list[2].reply_to == .None
+}
+
+fn query_text(s: Source) -> str {
+    let out: str = ""
+    for q in list_query(s, 50, .None) { out.push("${q.0}=${q.1}&") }
+    out
+}
+
+test "a list asks for spam and trash only when they are named" {
+    assert !query_text(.Label(INBOX)).contains("includeSpamTrash") && !query_text(.Label(STARRED)).contains("includeSpamTrash")
+    assert query_text(.Label(SPAM)) == "maxResults=50&labelIds=SPAM&includeSpamTrash=true&"
+    assert query_text(.Label(TRASH)).contains("includeSpamTrash=true")
+    // All Mail has no label and leaves out spam and trash.
+    assert query_text(.All) == "maxResults=50&"
+    // A search goes to Gmail unchanged.
+    let text = "from:maya \"in:trash\" has:attachment -in:spam"
+    assert query_text(.Search(text.clone())) == "maxResults=50&q=$text&"
+    for q in ["in:trash invoice", "IN:Spam", "(in:anywhere movie)", "label:trash"] { assert query_text(.Search(q.clone())).contains("includeSpamTrash") }
+    let next = list_query(.All, 120, .Some("p2"))
+    assert next[1] == ("pageToken", "p2")
+}
+
+test "finds the places of a query" {
+    assert std.text.join(query_places("in:inbox from:x \"in:spam\" -in:trash {label:Work in:sent}"), " ") == "inbox work sent"
+    // The log shows no query.
+    assert (Source.Search("from:ann@example.com")).name() == "SEARCH"
+}
+
+test "builds and reads a batch of threads" {
+    let ids: Vec<str> = ["t1", "t2"]
+    assert batch_body(ids) == "--=_fax_batch_-\r\nContent-Type: application/http\r\nContent-ID: <0>\r\n\r\nGET /gmail/v1/users/me/threads/t1?format=full\r\n\r\n--=_fax_batch_-\r\nContent-Type: application/http\r\nContent-ID: <1>\r\n\r\nGET /gmail/v1/users/me/threads/t2?format=full\r\n\r\n--=_fax_batch_---\r\n"
+    let answers = parse_batch(batch_answer_text())
+    assert answers.len() == 3
+    assert answers[0].index == 1 && answers[0].status == 404
+    assert answers[1].index == 0 && answers[1].status == 200
+    assert answers[2].index == 2 && answers[2].status == 429
+}
+
+/// Gmail answers in another order. The third call has a rate limit, and the fourth has no answer.
+fn batch_answer_text() -> str {
+    "--batch_abc\r\nContent-Type: application/http\r\nContent-ID: <response-1>\r\n\r\nHTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\n\r\n{\"error\": {\"code\": 404}}\r\n--batch_abc\r\nContent-Type: application/http\r\nContent-ID: <response-0>\r\n\r\nHTTP/1.1 200 OK\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${metadata_json("text/plain")}\r\n--batch_abc\r\nContent-Type: application/http\r\nContent-ID: <response-2>\r\n\r\nHTTP/1.1 429 Too Many Requests\r\n\r\n{}\r\n--batch_abc--\r\n"
+}
+
+// ---- drafts ----
+
+fn draft(body: str) -> Draft { Draft { to: ["ann@example.com"], subject: "Hi", body: body.clone() } }
+
+test "builds a threaded reply" {
+    let d = draft("Signed. Grüße")
+    d.to = ["ann@example.com\r\nBcc: evil@example.com"]
+    d.subject = "Re: Contract ✓"
+    d.reply_id = "<abc@example.com>"
+    let raw = d.rfc822()
+    let .Some((head, body)) = fax.text.split_once(raw, "\r\n\r\n") else { return }
+    assert head.contains("To: ann@example.com  Bcc: evil@example.com\r\n")
+    assert head.contains("In-Reply-To: <abc@example.com>\r\nReferences: <abc@example.com>\r\n")
+    assert head.contains("Subject: =?UTF-8?B?") && head.contains("Content-Type: text/plain; charset=UTF-8\r\n")
+    assert !head.contains("Cc:") && !head.contains("\r\nBcc:")
+    assert std.text.from_utf8_lossy(std.enc.base64_decode_vec(std.bytes.of_str(body.trim()), .Standard)?) == "Signed. Grüße"
+}
+
+test "keeps the plain message unchanged" {
+    assert draft("Hello").rfc822() == "To: ann@example.com\r\nSubject: Hi\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\nSGVsbG8=\r\n"
+}
+
+test "a multipart message reads back" {
+    let d = draft("Hällo")
+    d.html = .Some("<p>Hällo</p>")
+    d.cc = ["bob@example.com", "Cy <cy@example.com>"]
+    d.bcc = ["dee@example.com"]
+    let raw = d.rfc822()
+    assert raw.contains("\r\nCc: bob@example.com, Cy <cy@example.com>\r\n") && raw.contains("\r\nBcc: dee@example.com\r\n")
+    let m = parse_rfc822(raw)
+    assert m.body == "Hällo" && m.html == .Some("<p>Hällo</p>")
+}
+
+test "writes the sender and the reply address on one line" {
+    let d = draft("Hi")
+    d.from = .Some("\"A\r\nBcc: evil@example.com\" <team@example.com>")
+    d.reply_address = .Some("help@example.com\r\nBcc: evil@example.com")
+    let raw = d.rfc822()
+    assert raw.starts_with("From: \"A  Bcc: evil@example.com\" <team@example.com>\r\nReply-To: help@example.com  Bcc: evil@example.com\r\n")
+    assert !raw.contains("\r\nBcc:")
+}
+
+test "reads the list of drafts" {
+    let (drafts, complete) = parse_drafts(json("{\"drafts\": [{\"id\": \"r1\", \"message\": {\"id\": \"m1\", \"threadId\": \"t1\"}}, {\"id\": \"broken\"}]}")?)
+    assert complete && drafts.len() == 1 && drafts[0] == DraftRef { id: "r1", message_id: "m1", thread_id: "t1" }
+    assert !parse_drafts(json("{\"drafts\": [], \"nextPageToken\": \"x\"}")?).1
+}
+
+test "the body of a request has the draft id and the thread" {
+    assert draft_body(.None, .None, .None).encode() == "{\"message\":{}}"
+    assert draft_body(.Some("r1"), .Some("t1"), .None).encode() == "{\"id\":\"r1\",\"message\":{\"threadId\":\"t1\"}}"
+}
+
+test "a scheduled send has no marker header" {
+    let raw = "From: me@example.com\r\nx-fax-draft: v=1; token=abc;\r\n kind=reply\r\nSubject: Hi\r\n\r\nBody\r\nX-Fax-Draft: text of the body\r\n"
+    assert without_marker(raw) == "From: me@example.com\r\nSubject: Hi\r\n\r\nBody\r\nX-Fax-Draft: text of the body\r\n"
+    assert without_marker("Subject: Hi\r\n\r\n") == "Subject: Hi\r\n\r\n"
+}
+
+fn draft_json() -> str {
+    "{\"id\": \"r1\", \"message\": {\"id\": \"m9\", \"threadId\": \"t1\", \"labelIds\": [\"DRAFT\"], \"payload\": {\"mimeType\": \"text/html\", \"headers\": [${header("To", "ann@example.com")}, ${header("Bcc", "bo@example.com")}, ${header("In-Reply-To", "<a@example.com>")}, ${header("X-Fax-Draft", "v=1; token=abc; kind=reply; quote=open")}], \"body\": {\"data\": \"${b64("<p>Hi</p>")}\"}}}}"
+}
+
+test "opens a draft with its headers" {
+    let .Some(o) = parse_opened(json(draft_json())?) else { return }
+    assert o.reference == DraftRef { id: "r1", message_id: "m9", thread_id: "t1" }
+    assert o.bcc == "bo@example.com" && o.in_reply_to == "<a@example.com>"
+    assert o.marker == .Some("v=1; token=abc; kind=reply; quote=open")
+    assert o.message.html == .Some("<p>Hi</p>") && o.message.is_draft()
+}
+
+// ---- the quota budget ----
+
+const SECOND: u64 = 1_000_000_000
+
+test "background calls wait for the quota" {
+    let b = Budget {}
+    // The user's calls never wait, and they count.
+    assert b.reserve(0, 2000, false) == .None && b.reserve(0, 2000, false) == .None && b.reserve(SECOND, 1000, false) == .None
+    // A background call of 60 must wait until the first two calls leave the minute. Nothing was
+    // recorded for the call that waited, so it is the same again.
+    assert b.reserve(2 * SECOND, 60, true) == .Some(WINDOW - 2 * SECOND)
+    assert b.reserve(2 * SECOND, 60, true) == .Some(WINDOW - 2 * SECOND)
+    assert b.reserve(WINDOW, 60, true) == .None
+}
+
+test "background calls run under the limit" {
+    let b = Budget {}
+    for _ in 0..60 { assert b.reserve(0, BACKGROUND_UNITS / 60, true) == .None }
+    assert b.reserve(0, 1, true) is .Some(_)
+    // A call that alone is above the limit runs when the window is empty.
+    let empty = Budget {}
+    assert empty.reserve(0, BACKGROUND_UNITS + 1, true) == .None
+}
+
+test "background calls give way to a view load" {
+    let b = Budget { held: 1 }
+    assert b.reserve(0, 60, true) == .Some(HOLD_POLL)
+    assert b.reserve(0, 40, false) == .None
+    b.held = 0
+    assert b.reserve(0, 60, true) == .None
+}
+
+test "a view load waits when it would go over the limit" {
+    let b = Budget {}
+    // The background work spent its share. A cold view of 50 threads still fits.
+    assert b.reserve(0, BACKGROUND_UNITS, true) == .None
+    let cold = THREADS_LIST + 50 * THREAD_METADATA
+    assert b.room(SECOND, cold) == .None && b.reserve(SECOND, cold, false) == .None
+    // A second cold view in the same minute waits.
+    assert b.room(2 * SECOND, 12 * THREAD_METADATA) == .Some(WINDOW - 2 * SECOND)
+    assert b.room(WINDOW, 12 * THREAD_METADATA) == .None
+}
+
+test "a thread with an older clock spends after a newer one" {
+    let b = Budget {}
+    assert b.reserve(2 * SECOND, 60, false) == .None && b.reserve(SECOND, 60, false) == .None
+    assert b.spent.len() == 2 && b.room(SECOND, 60) == .None
+}
+
+/// Spends the units of one bulk request, as `Gmail.send_request` does.
+fn spend_bulk(mut b: Budget, at: u64, units: u32) {
+    let _ = b.reserve(at, units, false)
+    b.bulk_spent.push(Spent { at, units })
+}
+
+test "a bulk action goes at once and leaves room for a view" {
+    let b = Budget { bulks: 1 }
+    for _ in 0..200 { assert b.bulk_room(0, THREAD_MODIFY) == .None; spend_bulk(mut b, 0, THREAD_MODIFY) }
+    // Background work waits while the bulk action runs.
+    assert b.reserve(0, 40, true) == .Some(HOLD_POLL)
+    assert b.room(0, THREADS_LIST + 50 * THREAD_METADATA) == .None
+    b.bulks = 0
+    assert b.reserve(0, 40, true) == .None
+}
+
+test "a bulk action waits for its share of the minute" {
+    let b = Budget {}
+    for _ in 0..(BULK_UNITS / THREAD_MODIFY) { assert b.bulk_room(0, THREAD_MODIFY) == .None; spend_bulk(mut b, 0, THREAD_MODIFY) }
+    assert b.bulk_room(SECOND, THREAD_MODIFY) == .Some(WINDOW - SECOND)
+    assert b.bulk_room(WINDOW, THREAD_MODIFY) == .None
+    b.held = 1
+    assert b.bulk_room(WINDOW, THREAD_MODIFY) == .Some(HOLD_POLL)
+}
+
+test "a bulk action keeps the minute under the limit of gmail" {
+    let b = Budget {}
+    assert b.reserve(0, BACKGROUND_UNITS, true) == .None
+    for _ in 0..((VIEW_UNITS - BACKGROUND_UNITS) / THREAD_MODIFY) { assert b.bulk_room(0, THREAD_MODIFY) == .None; spend_bulk(mut b, 0, THREAD_MODIFY) }
+    assert b.bulk_room(0, THREAD_MODIFY) is .Some(_)
+}
+
+// ---- the sent mail ----
+
+test "a refresh reads the oldest mail first and says how far it got" {
+    let ids: Vec<str> = ["m5", "m4", "m3", "m2", "m1"]
+    assert std.text.join(sent_ids(ids, .Some(1), 3), " ") == "m1 m2 m3"
+    assert std.text.join(sent_ids(ids, .Some(1), 5), " ") == "m5 m4 m3 m2 m1"
+    assert std.text.join(sent_ids(ids, .None, 3), " ") == "m5 m4 m3"
+    assert sent_until(1_699_990_000, 1_700_010_800_000) == 1_700_010_799
+    // More mail in one second than a refresh reads still moves on.
+    assert sent_until(1_699_999_999, 1_700_000_000_000) == 1_700_000_001
+}
+
+test "a list that goes on is read from the newest end" {
+    assert sent_plan(.Some(5), true) == (.Some(5), REFRESH_MESSAGES)
+    assert sent_plan(.Some(5), false) == (.None, SENT_MESSAGES)
+    assert sent_plan(.None, true) == (.None, SENT_MESSAGES)
+}
+
+// ---- the client ----
+
+layer NoRandom: std.sys.Random { fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } { Vec.filled(n, 0) } }
+bundle FakeWeb = { fax.os.Http.Script, std.sys.Clock.Test, NoRandom, std.sys.Stdio.Null }
+
+fn answer(status: u16, body: str) needs { fax.os.HttpTape } { fax.os.HttpTape.push(.Some(fax.os.Reply { status, body: std.bytes.of_str(body) })) }
+
+/// A session with a token. The first request of the tape is for that token.
+fn session() -> Gmail needs { fax.os.HttpTape } {
+    answer(200, "{\"access_token\": \"one\", \"expires_in\": 3600}")
+    connect(fax.oauth.auth(fax.config.Config { google_client_id: "client", google_client_secret: "secret", client_from: .Keychain, own: false, typesafe_api_key: .None, jev_key_from: .None }, "refresh"))
+}
+
+fn bearer(r: fax.os.Request) -> str {
+    for h in r.headers { if h.0 == "Authorization" { return h.1.clone() } }
+    ""
+}
+
+test "demo mode sends no request" {
+    provide { FakeWeb } {
+        let g = connect(fax.oauth.offline())
+        let result = try g.profile_email()
+        assert result == .Err(.Other("Demo mode has no network"))
+        assert fax.os.HttpTape.sent().is_empty()
+        g.release()
+    }
+}
+
+test "a refused token gets one more try with a new token" {
+    provide { FakeWeb } {
+        let g = session()
+        answer(401, "")
+        answer(200, "{\"access_token\": \"two\", \"expires_in\": 3600}")
+        answer(200, "{\"emailAddress\": \"me@example.com\"}")
+        assert (try g.profile_email()) == .Ok("me@example.com")
+        let sent = fax.os.HttpTape.requests()
+        assert sent.len() == 4 && bearer(sent[1]) == "Bearer one" && bearer(sent[3]) == "Bearer two"
+        // A second refusal is the error, also for a request that must not repeat.
+        answer(401, "")
+        answer(200, "{\"access_token\": \"three\", \"expires_in\": 3600}")
+        answer(401, "")
+        assert (try g.send(draft("Hi"), .None)) == .Err(.Unauthorized("HTTP 401"))
+        g.release()
+    }
+}
+
+test "a send that may have run says so and does not go again" {
+    provide { FakeWeb } {
+        let g = session()
+        answer(503, "")
+        let result = try g.send(draft("Hi"), .Some("t1"))
+        assert result is .Err(e) && e.text() == "Gmail may have sent the message. Check the Sent folder before you send it again (HTTP 503)"
+        assert fax.os.HttpTape.sent().len() == 2
+        assert fax.os.HttpTape.sent()[1].starts_with("POST https://gmail.googleapis.com/gmail/v1/users/me/messages/send\n{\"threadId\":\"t1\",\"raw\":")
+        g.release()
+    }
+}
+
+test "a message with a file goes as an upload" {
+    provide { FakeWeb } {
+        let g = session()
+        answer(200, "{\"id\": \"m1\"}")
+        let d = draft("Hi")
+        d.files = [fax.mime.File { name: "a.txt", mime_type: "text/plain", data: std.bytes.of_str("file") }]
+        assert (try g.send(d, .None)) is .Ok(_)
+        let sent = fax.os.HttpTape.sent()[1]
+        assert sent.contains("/upload/gmail/v1/users/me/messages/send?uploadType=multipart\n--=_fax_upload_-\r\n")
+        assert sent.contains("Content-Type: message/rfc822\r\n\r\nTo: ann@example.com") && sent.ends_with("\r\n--=_fax_upload_---\r\n")
+        g.release()
+    }
+}
+
+test "a batch reads its threads and asks alone for the ones that failed" {
+    provide { FakeWeb } {
+        let g = session()
+        let ids: Vec<str> = ["t1", "t2", "t3"]
+        answer(200, batch_answer_text())
+        answer(200, metadata_json("text/plain"))
+        let tally = fax.net.Tally {}
+        assert (try g.threads_later(ids, { => true }, mut tally)) is .Ok(out) && out.len() == 3 && out[0].1 is .Some(_) && out[1].1 is .None && out[2].1 is .Some(_)
+        assert fax.os.HttpTape.sent()[2].starts_with("GET https://gmail.googleapis.com/gmail/v1/users/me/threads/t3?format=full")
+        // The run stopped, and the session ended.
+        assert (try g.thread_later("t1", { => false }, mut tally)) is .Err(e) && e.text() == "The run stopped"
+        g.stop()
+        assert (try g.thread_later("t1", { => true }, mut tally)) is .Err(e) && e.text() == "The session ended"
+        g.release()
+    }
+}
+
+test "a missing thread and a missing draft are no errors" {
+    provide { FakeWeb } {
+        let g = session()
+        let tally = fax.net.Tally {}
+        answer(404, "")
+        assert (try g.thread("t1", true, mut tally)) is .Ok(.None)
+        answer(404, "")
+        assert (try g.draft_ref("r1", false)) == .Ok(.None)
+        answer(404, "")
+        assert (try g.delete_draft("r1")) is .Ok(_)
+        answer(404, "")
+        assert (try g.history("5", mut tally)) is .Ok(.None)
+        g.release()
+    }
+}
+
+test "finds the draft of a create that may have run" {
+    provide { FakeWeb } {
+        let g = session()
+        answer(200, "{\"drafts\": [{\"id\": \"r0\", \"message\": {\"id\": \"m0\"}}, {\"id\": \"r1\", \"message\": {\"id\": \"m9\", \"threadId\": \"t1\"}}]}")
+        answer(404, "")
+        answer(200, draft_json())
+        assert (try g.find_draft("abc", false)) == .Ok(.Some(DraftRef { id: "r1", message_id: "m9", thread_id: "t1" }))
+        g.release()
+    }
+}
+
+test "creates the labels that are missing" {
+    provide { FakeWeb } {
+        let g = session()
+        answer(200, "{\"labels\": [{\"id\": \"L1\", \"name\": \"Work\", \"type\": \"user\"}]}")
+        answer(200, "{\"id\": \"L2\", \"name\": \"Later\", \"type\": \"user\"}")
+        let required: Vec<str> = ["Work", "Later"]
+        assert (try g.labels(required)) is .Ok(labels) && labels.len() == 2 && labels[1].id == "L2"
+        assert fax.os.HttpTape.sent()[2].contains("\"labelListVisibility\":\"labelShow\"")
+        g.release()
+    }
+}
+
+test "a request that read the clock before another one does not stop the app" {
+    let b = Budget {}
+    assert b.reserve(SECOND, THREAD_FULL, false) == .None
+    spend_bulk(mut b, SECOND, THREAD_MODIFY)
+    assert b.reserve(0, THREAD_FULL, false) == .None
+    assert b.bulk_room(0, THREAD_MODIFY) == .None
+}

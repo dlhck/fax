@@ -1,0 +1,178 @@
+namespace fax.app
+
+/// The app without files, a keychain and a network, for the tests of all features.
+pub bundle Fake = { std.sys.Clock.Live, std.sys.Random.Live, std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null, fax.os.Keychain.Memory, fax.os.Desktop.None, fax.disk.Disk.Memory, fax.native.Native.None }
+
+pub fn play(mut s: State, msgs: Vec<Msg>) needs { World } {
+    let cmds = ui.Cmds.new<Msg>()
+    for m in msgs { update(mut s, m, mut cmds) }
+}
+
+fn open_id(s: State) -> str { s.mail.selected.clone() ?? "none" }
+
+test "a click opens a thread, marks it as read, and Escape closes it" {
+    provide { Fake } {
+        let s = State.demo()
+        assert s.rows.len() == 14 && s.list_w() == 1027.5
+        play(mut s, [.Open("contract")])
+        assert open_id(s) == "contract" && s.list_w() == LIST && s.thread() is .Some(t) && fax.fold.expanded(s, t).len() == 1
+        let .Some(t) = s.thread() else { assert false; return }
+        assert !t.unread()
+        play(mut s, [.Close])
+        assert open_id(s) == "none" && s.closed == .Some("contract")
+        play(mut s, [.Step(1)])
+        assert open_id(s) == "standup"
+    }
+}
+
+test "archive opens the next thread, and undo brings the thread back open" {
+    provide { Fake } {
+        let s = State.demo()
+        play(mut s, [.Open("roadmap"), .Act { kind: .Archive, id: .None }])
+        assert open_id(s) == "contract" && s.mail.listed.len() == 11
+        assert s.notice is .Some(n) && n.text == "Conversation archived"
+        play(mut s, [.Undo])
+        assert open_id(s) == "roadmap" && s.mail.listed.len() == 12
+        assert s.notice is .Some(n) && n.text == "Action undone" && n.undo is .None
+        // The notice goes after its time, but not a newer one.
+        play(mut s, [.NoticeEnds(1)])
+        assert s.notice is .Some(_)
+        play(mut s, [.NoticeEnds(2)])
+        assert s.notice is .None
+    }
+}
+
+test "an action in the row of another thread leaves the open thread open" {
+    provide { Fake } {
+        let s = State.demo()
+        play(mut s, [.Open("roadmap"), .Act { kind: .Delete, id: .Some("sale") }, .Show(.Label("TRASH"))])
+        assert s.mail.listed.len() == 2 && open_id(s) == "none"
+    }
+}
+
+test "the last thread of a view closes the pane when it leaves" {
+    provide { Fake } {
+        let s = State.demo()
+        play(mut s, [.Show(.Label("SPAM")), .Open("prize"), .Act { kind: .NotSpam, id: .None }])
+        assert open_id(s) == "none" && s.rows.is_empty()
+    }
+}
+
+test "a search looks in all mail but the junk" {
+    provide { Fake } {
+        let s = State.demo()
+        play(mut s, [.Show(.Search("from:skyline lisbon"))])
+        assert s.rows.len() == 2
+        play(mut s, [.Show(.Search("voucher"))])
+        assert s.rows.is_empty()
+    }
+}
+
+test "a step scrolls the row into view" {
+    provide { Fake } {
+        let s = State.demo()
+        play(mut s, [.Size { w: 1000.0, h: 400.0 }, .Open("roadmap")])
+        for _i in 0..11 { play(mut s, [.Step(1)]) }
+        let .Some(row) = s.row_of("flight") else { assert false; return }
+        assert open_id(s) == "flight" && s.list.offset() > 0 && s.top(row) >= s.list.offset()
+        assert s.top(row) + ui.engine.units(NARROW_ROW) <= s.list.offset() + ui.engine.units(s.list_h())
+    }
+}
+
+fn key_of(name: str) -> ui.KeyIn {
+    let chars = name.chars()
+    match name {
+        "enter" => .Enter
+        "escape" => .Escape
+        "up" => .Up
+        "down" => .Down
+        "tab" => .Tab
+        "backspace" => .Backspace
+        _ => .Char { ch: std.text.Char(chars.next() ?? ' ') }
+    }
+}
+
+struct Turn { s: State, sent: Vec<Msg> = [] }
+
+/// The window with its state, for the tests of keys, clicks and fields.
+pub struct Screen { pub w: ui.Scene<Msg> }
+
+pub fn Screen.open(s: State) -> Screen {
+    let x = Screen { w: ui.Scene.open<Msg>(64, 1280.0, 800.0) }
+    x.draw(s)
+    x
+}
+
+pub fn Screen.draw(mut x: Screen, s: State) {
+    x.w.invalidate()
+    let _ = x.w.step_with(s, mut ui.FakeShell {}, ui.OutlineText {}, { s, mut v => fax.draw.draw(s, mut v) })
+}
+
+pub fn Screen.send(mut x: Screen, mut s: State, ev: ui.Input) needs { World } {
+    let turn = Turn { s: s.clone() }
+    x.w.input_with(mut turn, ev, { t, mut v => fax.draw.draw(t.s, mut v) }, { mut t, move msg, move cmds => t.sent.push(move msg); cmds })
+    x.play(mut s, turn.sent)
+}
+
+/// As `play`, and the field that a message asks for gets the focus.
+pub fn Screen.play(mut x: Screen, mut s: State, msgs: Vec<Msg>) needs { World } {
+    let cmds = ui.Cmds.new<Msg>()
+    for m in msgs { update(mut s, m, mut cmds) }
+    x.draw(s)
+    while !cmds.is_empty() {
+        // In the order of the calls, as the window loop does it: the last focus stays.
+        let effects: Vec<ui.Effect<Msg>> = []
+        cmds.drain({ move e => effects.push(move e) })
+        for e in move effects {
+            let turn = Turn { s: s.clone() }
+            match move e {
+                .Send { msg } => { update(mut s, msg, mut cmds); x.draw(s) }
+                .Focus { key } => x.w.input_with(mut turn, .Focus(key), { t, mut v => fax.draw.draw(t.s, mut v) }, { mut _t, move _msg, move cmds => cmds })
+                _ => ()
+            }
+        }
+    }
+}
+
+/// Press keys such as `j`, `J`, `⌘a`, `⌃n` or `enter`, with spaces between them.
+pub fn Screen.press(mut x: Screen, mut s: State, keys: str) needs { World } {
+    for k in keys.split(" ") {
+        let cmd = k.starts_with("⌘")
+        let shift = k.starts_with("⇧")
+        let ctrl = k.starts_with("⌃")
+        let name = if cmd || shift || ctrl { k["⌘".len()..].clone() } else { k.clone() }
+        let capital = name.len() == 1 && name.byte(0) >= 'A' && name.byte(0) <= 'Z'
+        x.send(mut s, .Key { key: key_of(name), mods: ui.Mods { cmd, ctrl, shift: shift || capital } })
+    }
+}
+
+/// Type into the field with the focus.
+pub fn Screen.input(mut x: Screen, mut s: State, text: str) needs { World } { x.send(mut s, .Commit { text: text.clone() }) }
+
+pub fn press(mut s: State, keys: str) needs { World } {
+    let x = Screen.open(s)
+    x.press(mut s, keys)
+}
+
+/// Click the row of a thread, `dx` from the left edge of the list.
+pub fn Screen.click(mut x: Screen, mut s: State, id: str, dx: f32) needs { World } {
+    let .Some((_, top)) = s.place(id) else { return }
+    let at_x = SIDEBAR + dx
+    let y = INSET + HEADER + top.to_f32() / ui.engine.units(1.0).to_f32() + 30.0
+    x.send(mut s, .Move { x: at_x, y })
+    x.send(mut s, .Down { x: at_x, y })
+    x.send(mut s, .Up { x: at_x, y })
+}
+
+test "the keys answer a question" {
+    provide { Fake } {
+        let s = fax.session.signed_in(["a"])
+        let x = Screen.open(s)
+        x.play(mut s, [.Question(.Ask(.SignOut))])
+        x.press(mut s, "escape")
+        assert s.question is .None && s.signed_in()
+        x.play(mut s, [.Question(.Ask(.SignOut))])
+        x.press(mut s, "enter")
+        assert !s.signed_in()
+    }
+}

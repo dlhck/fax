@@ -1,0 +1,334 @@
+/// Requests to Google: the errors, the retries and percent encoding.
+namespace fax.net
+
+/// Why a request failed.
+@derive(Eq, Show)
+pub enum Error {
+    /// No HTTP answer. This is how a Mac without a network fails.
+    NotReached(str),
+    /// A request that must not repeat ended in a way that does not tell if Gmail did it: the
+    /// connection broke (`network`), or Gmail answered with a server error.
+    Unsure { text: str, network: bool },
+    /// Gmail refused the access token (HTTP 401), so it did nothing.
+    Unauthorized(str),
+    /// Gmail has no such object (HTTP 404).
+    NotFound(str),
+    /// Gmail limits the requests. The value is the `Retry-After` of the answer.
+    Limited(Option<std.time.Duration>),
+    /// The answer has another shape than Fax expects.
+    Parse,
+    Other(str),
+}
+
+pub fn Error.text(e: Error) -> str {
+    match e {
+        .NotReached(text) | .Unauthorized(text) | .NotFound(text) | .Other(text) => text.clone(),
+        .Unsure { text, .. } => text.clone(),
+        .Limited(_) => "Gmail limits the requests",
+        .Parse => "The answer is not readable",
+    }
+}
+
+/// The request failed without an HTTP answer. Gmail may have done a post that failed so.
+pub fn Error.not_reached(e: Error) -> bool {
+    match e {
+        .NotReached(_) => true,
+        .Unsure { network, .. } => network,
+        _ => false,
+    }
+}
+
+/// A response that a retry can look at.
+pub struct Reply {
+    pub status: u16
+    pub retry_after: Option<std.time.Duration> = .None
+    pub body: str = ""
+}
+
+/// Sends one request and reads the whole answer.
+pub fn send(r: fax.os.Request) -> Reply needs { fax.os.Http, std.sys.Clock } fails { Error } {
+    match try fax.os.Http.send(r) {
+        .Ok(reply) => {
+            let retry_after: Option<std.time.Duration> = if reply.retry_after is .Some(value) { parse_retry_after(value, std.sys.Clock.wall()) } else { .None }
+            Reply { status: reply.status, retry_after, body: std.text.from_utf8_lossy(reply.body) }
+        }
+        .Err(e) => fail .NotReached(e.cause.clone()),
+    }
+}
+
+/// `Retry-After` is a number of seconds, or an HTTP date such as `Wed, 21 Oct 2026 07:28:00 GMT`.
+pub fn parse_retry_after(value: str, now: std.time.Timestamp) -> Option<std.time.Duration> {
+    let number: Option<i64> = try std.num.parse_i64(value.trim())
+    if number is .Some(n) { return if n < 0 { .None } else { .Some(std.time.seconds(n)) } }
+    let at = parse_mail_date(value)?
+    if at < now.ns / 1_000_000_000 { return .None }
+    .Some(std.time.seconds(at - now.ns / 1_000_000_000))
+}
+
+const MONTHS: [str; 12] = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
+
+/// The Unix seconds of a date in the format of RFC 2822: `[Wed, ]21 Oct 2026 07:28[:00] +0200`.
+pub fn parse_mail_date(value: str) -> Option<i64> {
+    let words: Vec<str> = []
+    for w in value.replace(",", " ").split(" ") { if !w.trim().is_empty() { words.push(w.trim().clone()) } }
+    if words.is_empty() { return .None }
+    if !fax.text.is_digit(words[0].byte(0)) { let _ = try words.remove(0) }
+    if words.len() < 4 { return .None }
+    let day = number(words[0])?
+    let name = fax.text.lower_all(words[1])
+    let month: i64 = 0
+    for i in 0..12 { if name.starts_with(MONTHS[i]) { month = i.to_i64() + 1 } }
+    let year = number(words[2])?
+    let clock: Vec<i64> = []
+    for part in words[3].split(":") { clock.push(number(part)?) }
+    if month == 0 || clock.len() < 2 || day < 1 || day > 31 || year < 1 || year > 9999 { return .None }
+    let second = if clock.len() > 2 { clock[2] } else { 0 }
+    let days = std.time.days_from_civil(std.time.Date { year: year.to_i32(), month: std.time.Month(month.to_u8()), day: std.time.Day(day.to_u8()) })
+    .Some(days * 86400 + clock[0] * 3600 + clock[1] * 60 + second - offset_of(if words.len() > 4 { words[4] } else { "GMT" }))
+}
+
+fn number(s: str) -> Option<i64> {
+    let n: Option<i64> = try std.num.parse_i64(s)
+    n
+}
+
+/// The seconds east of UTC of `+0130`. A name of a zone counts as UTC.
+fn offset_of(zone: str) -> i64 {
+    if zone.len() != 5 || !fax.text.one_of(zone[0..1], ["+", "-"]) { return 0 }
+    let digits: Option<i64> = try std.num.parse_i64(zone[1..5])
+    let n = digits ?? 0
+    let seconds = (n / 100) * 3600 + (n % 100) * 60
+    if zone.starts_with("-") { -seconds } else { seconds }
+}
+
+/// Total tries for one request, the first one included.
+const TRIES: u32 = 4
+
+/// The longest wait that `Retry-After` can ask a request for.
+@derive(Eq, Show, Copy)
+pub enum Wait {
+    /// The user waits for the answer. It fails when Gmail asks for more than 10 s.
+    Short,
+    /// Background work. It waits for up to 5 min.
+    Long,
+    /// A view load. A rate limit ends the request at once with `Limited`, so that the view can
+    /// show the wait. Server errors get the retries of `Short`.
+    Shown,
+}
+
+fn Wait.limit(w: Wait) -> std.time.Duration { if w == .Long { std.time.seconds(300) } else { std.time.seconds(10) } }
+
+/// Counts of the requests of one sync or thread load, for the line on stderr. It never holds
+/// mail content.
+pub struct Tally {
+    /// The requests go to the Calendar API, not to Gmail.
+    pub calendar: bool = false
+    pub requests: u32 = 0
+    pub retries: u32 = 0
+    pub retry_wait_ms: i64 = 0
+    pub budget_wait_ms: i64 = 0
+}
+
+pub fn Tally.limit_line(t: Tally, status: u16, reason: str, after: str, wait: Wait) -> str {
+    let service = if t.calendar { "calendar" } else { "gmail" }
+    let mode = match wait { .Short => "Short", .Long => "Long", .Shown => "Shown" }
+    "fax: $service limit: HTTP $status $reason retry_after=$after mode=$mode"
+}
+
+pub fn Tally.line(t: Tally) -> str {
+    let retry_wait = tenths(t.retry_wait_ms)
+    let budget_wait = tenths(t.budget_wait_ms)
+    "requests=${t.requests} retries=${t.retries} retry_wait=${retry_wait}s budget_wait=${budget_wait}s"
+}
+
+fn tenths(ms: i64) -> str { "${ms / 1000}.${ms % 1000 / 100}" }
+
+/// The category of an error for the log: `http-404-notFound`, `auth`, `network`, `parse` or
+/// `other`. It never has the text of the error, which can hold mail data.
+pub fn reason(e: Error) -> str {
+    let text = e.text()
+    if e is .Unauthorized(_) || text == NEW_PERMISSION || text == REVOKED { return "auth" }
+    if text == GMAIL_OFF { return "gmail-off" }
+    if fax.text.strip_prefix(text, "HTTP ") is .Some(raw) {
+        let head = match fax.text.split_once(raw, ":") { .Some((head, _)) => head, .None => raw }
+        let words: Vec<str> = []
+        for w in head.split(" ") { words.push(w.clone()) }
+        let status = words[0]
+        let digits = status.len() == 3
+        for i in 0..status.len() { if !fax.text.is_digit(status.byte(i)) { digits = false } }
+        if digits {
+            let word = words.len() > 1 && !words[1].is_empty()
+            if word { for i in 0..words[1].len() { let b = words[1].byte(i); if !fax.text.is_alnum(b) && b != '_' { word = false } } }
+            return if word { "http-$status-${words[1]}" } else { "http-$status" }
+        }
+    }
+    if e is .Parse { "parse" } else if e.not_reached() { "network" } else { "other" }
+}
+
+/// The error when a stored token has fewer scopes than Fax asks for now.
+pub const NEW_PERMISSION: str = "Fax needs a new permission. Sign in again."
+/// The error when Google does not accept the refresh token any more.
+pub const REVOKED: str = "Google revoked the session. Sign in again."
+
+@derive(Eq, Show)
+pub enum Retry {
+    No,
+    /// Gmail did not accept the request, so a second try cannot do it twice.
+    NotAccepted,
+    /// Gmail may have done the request before it failed.
+    ServerError,
+}
+
+/// The `error` object of an answer of Google.
+struct GoogleError { message: Option<str>, reason: Option<str>, limited: bool }
+
+fn field(v: std.json.Value, name: str) -> Option<str> {
+    let found = v.get_view(name)?
+    let text = found.as_str()?
+    .Some(text.clone())
+}
+
+fn google_error(body: str) -> Option<GoogleError> {
+    let parsed: Option<std.json.Value> = try std.json.Value.parse(body)
+    let root = parsed?
+    let error = root.get_view("error")?
+    let status = field(error, "status")
+    let first: Option<str> = .None
+    let limited = status == .Some("RESOURCE_EXHAUSTED")
+    if error.get_view("errors") is .Some(list) {
+        for i in 0..list.len() {
+            let .Some(entry) = list.at_view(i) else { continue }
+            let .Some(reason) = field(entry, "reason") else { continue }
+            if fax.text.one_of(reason, ["rateLimitExceeded", "userRateLimitExceeded"]) { limited = true }
+            if first is .None { first = .Some(reason) }
+        }
+    }
+    .Some(GoogleError { message: field(error, "message"), reason: if first is .None { status } else { first }, limited })
+}
+
+/// Which failed response of the Gmail API a second try can fix.
+pub fn classify(status: u16, body: str) -> Retry {
+    match status {
+        429 => .NotAccepted,
+        403 => if google_error(body) is .Some(e) && e.limited { .NotAccepted } else { .No },
+        500 | 502 | 503 => .ServerError,
+        _ => .No,
+    }
+}
+
+/// The wait before retry number `retry` (0 for the first). `jitter` is in `0..1`.
+pub fn backoff(retry: u32, retry_after: Option<std.time.Duration>, jitter: f64) -> std.time.Duration {
+    let base: i64 = 1_000_000_000 << retry.to_i64()
+    let delay = base + (base.to_f64() * jitter / 2.0).to_i64()
+    let asked = if retry_after is .Some(after) { after.ns } else { 0 }
+    std.time.Duration { ns: std.num.max(delay, asked) }
+}
+
+/// The error when the project of the Google client does not have the Gmail API.
+pub const GMAIL_OFF: str = "The Gmail API is off for this Google client. Turn it on in Google Cloud, then sync again"
+
+/// `HTTP 403 rateLimitExceeded: Rate Limit Exceeded`. Other bodies go in as text.
+pub fn error_text(reply: Reply) -> str {
+    let out: str = "HTTP ${reply.status}"
+    match google_error(reply.body) {
+        .Some(e) => {
+            if e.message is .Some(m) && m.starts_with("Gmail API has not been used") { return GMAIL_OFF }
+            if e.reason is .Some(r) { out.push(" $r") }
+            if e.message is .Some(m) { out.push(": $m") }
+        }
+        .None => {
+            let body = reply.body.trim()
+            if !body.is_empty() { out.push(": ${body[0..body.floor_char_boundary(200)]}") }
+        }
+    }
+    out
+}
+
+/// `text` with its raw HTTP error as a sentence for the user, such as "Not sent: Gmail has a
+/// problem. Try again later." `.None` when `text` has no HTTP error. See `error_text`.
+pub fn plain(text: str) -> Option<str> {
+    let at = fax.text.find(text, "HTTP ", 0)?
+    if at > 0 && !fax.text.one_of(text[at - 1..at], [" ", "\n"]) { return .None }
+    if text.len() < at + 8 { return .None }
+    for i in at + 5..at + 8 { if !fax.text.is_digit(text.byte(i)) { return .None } }
+    let status: Option<i64> = try std.num.parse_i64(text[at + 5..at + 8])
+    let busy = "Gmail gets too many requests. Try again in a minute."
+    let sentence = match status ?? 0 {
+        401 => "Google did not accept the sign-in. Sign out and sign in again.",
+        429 => busy,
+        403 => if text[at..].contains("ateLimitExceeded") { busy } else { "Google does not permit this for your account." },
+        404 => "Gmail does not have it any more. Press ⌘R to sync.",
+        code if code >= 500 && code < 600 => "Gmail has a problem. Try again later.",
+        _ => "Gmail did not accept the request.",
+    }
+    .Some("${text[0..at]}$sentence")
+}
+
+/// Sends a request again after backoff when Gmail asks for it. `repeatable` is true when a
+/// request that may have run already is safe to send again. A wait that is longer than `wait`
+/// allows ends the request with an error at once.
+pub fn call(repeatable: bool, wait: Wait, mut tally: Tally, r: fax.os.Request) -> Reply
+    needs { fax.os.Http, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Error } {
+    let retries: u32 = 0
+    loop {
+        tally.requests += 1
+        let reply = match try send(r) {
+            .Ok(reply) => reply,
+            .Err(e) => {
+                if repeatable { fail e.clone() }
+                fail .Unsure { text: e.text(), network: e.not_reached() }
+            }
+        }
+        if reply.status >= 200 && reply.status < 300 { return reply }
+        let text = error_text(reply)
+        if reply.status == 401 { fail .Unauthorized(text) }
+        if reply.status == 404 { fail .NotFound(text) }
+        let class = classify(reply.status, reply.body)
+        if class == .NotAccepted {
+            let known = google_error(reply.body)
+            let reason = if known is .Some(e) { e.reason ?? "" } else { "" }
+            let after = if reply.retry_after is .Some(d) { "${d.ns / 1_000_000_000}s" } else { "none" }
+            std.sys.Stdio.eprintln(tally.limit_line(reply.status, reason, after, wait))
+            if wait == .Shown { fail .Limited(reply.retry_after) }
+        }
+        let again = class == .NotAccepted || (class == .ServerError && repeatable)
+        retries += 1
+        if !again || retries >= TRIES {
+            if !repeatable && reply.status >= 500 && reply.status < 600 { fail .Unsure { text, network: false } }
+            fail .Other(text)
+        }
+        let delay = backoff(retries - 1, reply.retry_after, jitter())
+        if delay.ns > wait.limit().ns { fail .Other("$text. Gmail asks to wait ${delay.ns / 1_000_000_000} s") }
+        tally.retries += 1
+        tally.retry_wait_ms += delay.ns / 1_000_000
+        std.sys.Clock.sleep(delay)
+    }
+}
+
+fn jitter() -> f64 needs { std.sys.Random } {
+    let bytes: Option<Vec<u8>> = try std.sys.Random.bytes(1)
+    if bytes is .Some(b) { b[0].to_f64() / 256.0 } else { 0.0 }
+}
+
+/// Percent-encodes everything except the unreserved characters of RFC 3986.
+pub fn encode(input: str) -> str {
+    let out: str = ""
+    for i in 0..input.len() {
+        let b = input.byte(i)
+        if fax.text.is_alnum(b) || b == '-' || b == '.' || b == '_' || b == '~' { out.push_scalar(b.to_u32()) } else { fax.text.push_percent(mut out, b) }
+    }
+    out
+}
+
+/// Also reads `+` as a space.
+pub fn decode(input: str) -> str { std.text.from_utf8_lossy(fax.text.percent_bytes(input.replace("+", " "))) }
+
+/// The body of a form post.
+pub fn form(fields: [(str, str)]) -> Vec<u8> {
+    let out: str = ""
+    for f in fields {
+        if !out.is_empty() { out.push("&") }
+        out.push("${f.0}=${encode(f.1)}")
+    }
+    std.bytes.of_str(out)
+}

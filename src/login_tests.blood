@@ -1,0 +1,42 @@
+namespace fax.login
+
+/// Answers in the place of the browser: a request for an icon, and then the one with the code.
+layer Person: fax.os.Desktop needs { std.sys.Net } {
+    fn open(url: str) {
+        let state = if fax.text.find(url, "state=", 0) is .Some(i) { url[i + 6..i + 6 + (fax.text.find(url[i + 6..], "&", 0) ?? url.len() - i - 6)].clone() } else { "" }
+        // A port of the system has five digits.
+        let number: Option<u64> = if fax.text.find(url, "127.0.0.1%3A", 0) is .Some(i) { try std.num.parse_u64(url[i + 12..i + 17]) } else { .None }
+        for path in ["/favicon.ico", "/?state=$state&code=c1"] {
+            let fd: Option<std.os.Fd> = move try std.sys.Net.connect(std.sys.SocketAddr.localhost((number ?? 0).to_u16()), .None)
+            if move fd is .Some(open) {
+                let _ = try std.sys.Net.send(open, std.bytes.of_str("GET $path HTTP/1.1\r\n\r\n"))
+                std.sys.Net.close_quiet(move open)
+            }
+        }
+    }
+    fn copy(_text: str) {}
+    fn paste() -> str { "" }
+    fn text_width(_text: str, _pt: f32, _face: u8) -> f32 { 0.0 }
+}
+
+fn reply(body: str) needs { fax.os.HttpTape } { fax.os.HttpTape.push(.Some(fax.os.Reply { status: 200, body: std.bytes.of_str(body) })) }
+fn config() -> fax.config.Config {
+    fax.config.Config { google_client_id: "id", google_client_secret: "secret", client_from: .Env, own: false, typesafe_api_key: .None, jev_key_from: .None }
+}
+
+test "the browser signs in through the loopback address" {
+    provide { fax.os.Http.Script, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Null, std.sys.Net.Live, Person } {
+        reply("{\"access_token\": \"a\", \"expires_in\": 3600, \"refresh_token\": \"r\"}")
+        reply("{\"access_token\": \"b\", \"expires_in\": 3600}")
+        reply("{\"emailAddress\": \"mara@example.com\"}")
+        assert (try run(config(), { => true })) == .Ok(Token { token: "r", address: "mara@example.com" })
+        assert fax.os.HttpTape.sent()[0].contains("code=c1")
+    }
+}
+
+test "a newer sign in and a silent browser end the wait" {
+    provide { fax.os.Http.Script, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Null, std.sys.Net.Live, fax.os.Desktop.None } {
+        assert (try run(config(), { => false })) == .Err(.Other("A newer sign-in started"))
+        assert (try run(config(), { => true })) == .Err(.Other("No answer from Google. Sign in again."))
+    }
+}

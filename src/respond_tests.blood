@@ -1,0 +1,16 @@
+namespace fax.respond
+
+const TOKEN: str = "0123456789abcdef0123456789abcdef"
+
+test "reads the links of the page" {
+    assert parse_link("fax:$TOKEN/reply-all/contract-0", TOKEN) == .Some((.ReplyAll, "contract-0"))
+    assert parse_link("fax:$TOKEN/forward/18c2f", TOKEN) == .Some((.Forward, "18c2f"))
+    for other in [
+        "fax:$TOKEN/delete/m1", "fax:$TOKEN/reply/", "fax:$TOKEN/reply/a b", "fax:$TOKEN/reply/../x"
+        // No token, a guessed token, an empty token.
+        "fax:reply/m1", "fax:00000000000000000000000000000000/reply/m1", "fax:/reply/m1"
+        "fax-attachment:$TOKEN/open/m1/1", "https://example.com/reply/m1"
+    ] { assert parse_link(other, TOKEN) is .None }
+    // A page without a token takes no link.
+    assert parse_link("fax:/reply/m1", "") is .None
+}

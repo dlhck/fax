@@ -1,0 +1,62 @@
+namespace fax.logo_ui
+
+/// The state of a real session whose list has one thread of each sender.
+fn listed(emails: Vec<str>) -> fax.app.State needs { fax.app.World, std.sys.Env.TestControl } {
+    std.sys.Env.Test.set("HOME", "/home")
+    let s = fax.app.State.new()
+    s.session.on = true
+    s.me = "alex@fernhill.example"
+    for i in 0..emails.len() {
+        let line = fax.views.Line { sender: "Sender", email: emails[i].clone(), subject: "", date: "" }
+        s.rows.push(.Thread { at: i, id: "t$i", line: .Some(line) })
+    }
+    s
+}
+
+fn domains(mut s: fax.app.State) -> str {
+    let out: Vec<str> = []
+    for w in std.mem.take(mut s.work) { if w is .Logo(l) { out.push(l.domain.clone()) } }
+    std.text.join(out, " ")
+}
+
+/// The start of a PNG of 64 × 64 pixels.
+const PNG: [u8; 24] = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52, 0, 0, 0, 64, 0, 0, 0, 64]
+
+test "each domain is asked once, four at the same time, and not the own one" {
+    // The files of the memory have the time of the test clock.
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null, fax.os.Keychain.Memory, fax.os.Desktop.None, fax.disk.Disk.Memory, fax.native.Native.None } {
+        let s = listed(["a@one.example", "b@mail.one.example", "c@gmail.com", "d@fernhill.example", "e@two.example", "f@three.example", "g@four.example", "h@five.example"])
+        load(mut s)
+        assert domains(mut s) == "one.example two.example three.example four.example"
+        load(mut s)
+        assert domains(mut s) == ""
+        // An answer makes room for the next one. Without an answer, the letter stays.
+        take(mut s, Event { domain: "one.example", bytes: .None })
+        assert domains(mut s) == "five.example" && s.logos.arrived.is_empty()
+        take(mut s, Event { domain: "two.example", bytes: .Some(PNG.to_vec()) })
+        assert s.logos.arrived.len() == 1 && s.logos.arrived[0].0 == "two.example"
+        // A domain without a logo has an empty answer.
+        take(mut s, Event { domain: "three.example", bytes: .Some([]) })
+        assert s.logos.arrived.len() == 1 && domains(mut s) == ""
+
+        // The next session reads the files and asks only for those without an answer.
+        end(mut s)
+        load(mut s)
+        assert domains(mut s) == "one.example four.example five.example" && s.logos.arrived.len() == 1
+        // Sign-out deletes the files.
+        fax.session.end(mut s, .SignOut)
+        assert fax.logos.saved(s.session.account, "two.example") is .None && s.logos.arrived.is_empty()
+    }
+}
+
+test "demo mode asks for no logo and has its own by address" {
+    provide { fax.app.Fake } {
+        let s = fax.app.State.demo()
+        fax.app.play(mut s, [.Open("weekly"), .Sync])
+        load(mut s)
+        assert domains(mut s) == "" && s.logos.arrived.len() == 7
+        s.logos.images.insert("news@example.com", ui.ImageId { raw: 3 })
+        s.logos.images.insert("one.example", ui.ImageId { raw: 4 })
+        assert of(s, "news@example.com") is .Some(_) && of(s, "hello@example.com") is .None && of(s, "a@mail.one.example") is .Some(_)
+    }
+}

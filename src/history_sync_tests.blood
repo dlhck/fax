@@ -1,0 +1,235 @@
+namespace fax.history_sync
+
+const ME: str = "me@example.com"
+
+bundle Memory = { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Stdio.Null }
+
+fn sample(id: str) -> fax.gmail.Thread {
+    fax.gmail.Thread { id: id.clone(), messages: [fax.gmail.Message {
+        id: "$id-1", from_name: "Ann Lee", from_email: "ann@example.com", to: ME, subject: "Subject $id"
+        date: 1_700_000_000_000, body: "First line\nSecond line", label_ids: ["INBOX"]
+    }] }
+}
+
+fn fetched(id: str, history_id: str, full: bool) -> fax.gmail.Fetched {
+    let thread = sample(id)
+    if !full { thread.messages[0].body = "" }
+    fax.gmail.Fetched { thread, history_id: history_id.clone(), full }
+}
+
+fn listed(id: str, history_id: str) -> fax.gmail.ThreadRef { fax.gmail.ThreadRef { id: id.clone(), history_id: history_id.clone() } }
+
+fn show(mut b: fax.mailbox.Mailbox, listed: Vec<fax.gmail.ThreadRef>, fetched: Vec<fax.gmail.Fetched>) {
+    b.set_listed(listed)
+    b.place(fetched)
+}
+
+fn rows(v: fax.mailbox.Mailbox) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in v.listed { out.push(r.id.clone()) }
+    out
+}
+
+/// The inbox with the threads "a", "b" and "c".
+fn inbox() -> fax.mailbox.Mailbox {
+    let v = fax.mailbox.Mailbox {}
+    show(mut v, [listed("a", "1"), listed("b", "1"), listed("c", "1")], [fetched("a", "1", true), fetched("b", "1", true), fetched("c", "1", true)])
+    v
+}
+
+/// The two orders that Gmail can use for a list of a label.
+@derive(Copy, Eq, Show)
+enum Order { Newest, NewestWithLabel }
+
+fn mail(id: str, date: i64, labels: Vec<str>) -> fax.gmail.Message {
+    let m = sample("t").messages[0].clone()
+    m.id = id.clone()
+    m.date = date
+    m.label_ids = labels.clone()
+    m.unread = fax.gmail.contains(labels, "UNREAD")
+    m
+}
+
+fn thread(id: str, messages: Vec<fax.gmail.Message>) -> fax.gmail.Thread { fax.gmail.Thread { id: id.clone(), messages: messages.clone() } }
+
+fn order_key(t: fax.gmail.Thread, order: Order) -> i64 {
+    let k = keys(t, "INBOX")
+    if order == .Newest { k.newest } else { k.newest_in }
+}
+
+/// The list that a full sync gives: the threads in the inbox, in the order of Gmail.
+fn full(mailbox: Vec<fax.gmail.Thread>, order: Order) -> Vec<str> {
+    let shown: Vec<fax.gmail.Thread> = []
+    for t in mailbox { if fax.mailbox.in_view(t, .Label("INBOX")) { shown.push(t.clone()) } }
+    shown.sort_by { a, b => if order_key(a, order) != order_key(b, order) { order_key(b, order).cmp(order_key(a, order)) } else { a.id.cmp(b.id) } }
+    let out: Vec<str> = []
+    for t in shown { out.push(t.id.clone()) }
+    out
+}
+
+fn change(id: str, thread: str, message: str, kind: fax.gmail.Kind) -> fax.gmail.Change {
+    fax.gmail.Change { id: id.clone(), thread: thread.clone(), message: message.clone(), kind: kind.clone() }
+}
+
+fn labels(add: Vec<str>, remove: Vec<str>) -> fax.gmail.Kind { .Labels { add: add.clone(), remove: remove.clone() } }
+
+fn find(mailbox: Vec<fax.gmail.Thread>, id: str) -> Option<fax.gmail.Thread> {
+    for t in mailbox { if t.id == id { return .Some(t.clone()) } }
+    .None
+}
+
+/// Applies `changes` to the list of `before` as a history sync does, with the data of the threads
+/// `have`, and the threads that it loads from `after`. The result is the list, or `.None` when the
+/// sync must ask for it. The data of each thread that changed must be the data of `after`.
+fn replay(before: Vec<fax.gmail.Thread>, after: Vec<fax.gmail.Thread>, changes: Vec<fax.gmail.Change>, order: Order, have: Vec<str>) -> Option<Vec<str>> {
+    let refs: Vec<fax.gmail.ThreadRef> = []
+    for id in full(before, order) { refs.push(listed(id, "1")) }
+    let data: Map<str, fax.gmail.Thread> = Map.new()
+    for r in refs {
+        if !fax.gmail.contains(have, r.id) { continue }
+        if find(before, r.id) is .Some(t) { data.put(r.id.clone(), t.clone()) }
+    }
+    let p = plan(fax.gmail.Changes { changes: changes.clone(), history_id: "9" }, "INBOX", refs, data)
+    for id in p.fetch.clone() {
+        let _ = data.remove(id)
+        match find(after, id) { .Some(t) => { data.put(id.clone(), t.clone()) }, .None => { p.gone.push(id.clone()) } }
+    }
+    for r in p.relabeled {
+        assert find(after, r.thread.id) == .Some(r.thread.clone())
+        data.put(r.thread.id.clone(), r.thread.clone())
+    }
+    settle(p, refs, data)
+}
+
+/// The inbox of the tests: "a" is newest. "c" has a sent reply that is newer than its inbox
+/// message, so the two orders differ for it.
+fn before_all() -> Vec<fax.gmail.Thread> {
+    [
+        thread("a", [mail("a1", 500, ["INBOX", "UNREAD"])])
+        thread("b", [mail("b1", 400, ["INBOX"])])
+        thread("c", [mail("c1", 200, ["INBOX"]), mail("c2", 300, ["SENT"])])
+        thread("d", [mail("d1", 100, ["INBOX"])])
+        thread("old", [mail("o1", 50, ["Label_1"])])
+    ]
+}
+
+/// Each case gives the list of a full sync, or asks for it. `certain` cases must not ask for it.
+fn agrees(after: Vec<fax.gmail.Thread>, changes: Vec<fax.gmail.Change>, have: Vec<str>, certain: bool) -> bool {
+    let orders: Vec<Order> = [.Newest, .NewestWithLabel]
+    for order in orders {
+        let result = replay(before_all(), after, changes, order, have)
+        match result {
+            .Some(list) => { if list != full(after, order) { return false } }
+            .None => { if certain { return false } }
+        }
+    }
+    true
+}
+
+const ALL: Vec<str> = ["a", "b", "c", "d"]
+
+test "new mail, replies and label changes give the list of a full sync" {
+    // New mail in a new thread.
+    let after = before_all()
+    after.push(thread("n", [mail("n1", 600, ["INBOX", "UNREAD"])]))
+    assert agrees(after, [change("10", "n", "n1", .Added)], ALL, true)
+
+    // A reply in a thread of the list moves it to the top.
+    let reply = before_all()
+    reply[3].messages.push(mail("d2", 700, ["INBOX"]))
+    assert agrees(reply, [change("10", "d", "d2", .Added)], ALL, true)
+
+    // Read, star and archive change the data, and send no request.
+    let labeled = before_all()
+    labeled[0].messages[0].label_ids = ["INBOX", "STARRED"]
+    labeled[0].messages[0].unread = false
+    labeled[1].messages[0].label_ids = []
+    assert agrees(labeled, [
+        change("10", "a", "a1", labels([], ["UNREAD"])), change("11", "a", "a1", labels(["STARRED"], [])), change("12", "b", "b1", labels([], ["INBOX"]))
+    ], ALL, true)
+
+    // Trash and a delete take the thread out.
+    let trashed = before_all()
+    trashed[1].messages[0].label_ids.push("TRASH")
+    trashed.retain { t => t.id != "d" }
+    assert agrees(trashed, [change("10", "b", "b1", labels(["TRASH"], [])), change("11", "d", "d1", .Deleted)], ALL, true)
+
+    // A mail that came and was archived in the same interval.
+    let archived = before_all()
+    archived.push(thread("n", [mail("n1", 600, [])]))
+    assert agrees(archived, [change("10", "n", "n1", .Added), change("11", "n", "n1", labels([], ["INBOX"]))], ALL, true)
+
+    // A label change of a row without data keeps the list.
+    let starred = before_all()
+    starred[3].messages[0].label_ids.push("STARRED")
+    assert agrees(starred, [change("10", "d", "d1", labels(["STARRED"], []))], ["a", "b", "c"], true)
+}
+
+test "a place that is not certain makes the list load" {
+    // A sent reply: the two orders differ.
+    let sent = before_all()
+    sent[1].messages.push(mail("b2", 800, ["SENT"]))
+    assert agrees(sent, [change("10", "b", "b2", .Added)], ALL, false)
+    assert replay(before_all(), sent, [change("10", "b", "b2", .Added)], .Newest, ALL) is .None
+
+    // An old thread comes back to the inbox.
+    let back = before_all()
+    back[4].messages[0].label_ids.push("INBOX")
+    assert agrees(back, [change("10", "old", "o1", labels(["INBOX"], []))], ALL, false)
+    assert replay(before_all(), back, [change("10", "old", "o1", labels(["INBOX"], []))], .Newest, ALL) is .None
+
+    // A new mail that is older than the top thread.
+    let late = before_all()
+    late.push(thread("n", [mail("n1", 450, ["INBOX"])]))
+    assert agrees(late, [change("10", "n", "n1", .Added)], ALL, false)
+}
+
+test "a history sync applies the changes and moves the base" {
+    provide { Memory } {
+        let v = inbox()
+        v.base = .Some("5")
+        assert start(v) == .Some("5")
+        // Archive "b": no request after the history.
+        let .Fetch(archive) = take_changes(mut v, fax.gmail.Changes { changes: [change("8", "b", "b-1", labels([], ["INBOX"]))], history_id: "9" }) else { assert false; return }
+        assert archive.fetch.is_empty()
+        let archived = settle_view(v, archive)
+        let .Some(list) = archived.listed else { assert false; return }
+        show(mut v, list, [])
+        v.base = .Some(archive.history_id.clone())
+        assert rows(v) == ["a", "c"] && v.base == .Some("9")
+
+        // New mail: its thread loads, and goes to the top.
+        let .Fetch(new) = take_changes(mut v, fax.gmail.Changes { changes: [change("10", "n", "n-1", .Added)], history_id: "11" }) else { assert false; return }
+        assert new.fetch == ["n"]
+        let n = fetched("n", "10", false)
+        n.thread.messages[0].date += 1000
+        v.place([n])
+        let came = settle_view(v, new)
+        let .Some(with_new) = came.listed else { assert false; return }
+        show(mut v, with_new, [])
+        assert rows(v) == ["n", "a", "c"] && v.ids() == ["n", "a", "c"]
+        assert v.listed[0].history_id == "10"
+        assert came.new_inbox.len() == 1 && came.new_inbox[0].id == "n"
+
+        // A thread whose place is not certain: the sync asks for the list.
+        let .Fetch(unsure) = take_changes(mut v, fax.gmail.Changes { changes: [change("12", "q", "q-1", labels(["INBOX"], []))], history_id: "13" }) else { assert false; return }
+        assert settle_view(v, unsure).listed is .None && unsure.history_id == "13"
+    }
+}
+
+test "only a label view with few changes has a history sync" {
+    provide { Memory } {
+        let v = inbox()
+        // No base: a full sync.
+        assert start(v) is .None
+        let many: Vec<fax.gmail.Change> = []
+        for i in 0..FETCH_LIMIT + 1 { many.push(change("10", "n$i", "m$i", .Added)) }
+        let .List(known) = take_changes(mut v, fax.gmail.Changes { changes: many, history_id: "20" }) else { assert false; return }
+        assert known == .Some("20")
+        // All Mail and a search always use the full sync.
+        v.loaded = .All
+        v.base = .Some("20")
+        assert start(v) is .None
+        assert take_changes(mut v, fax.gmail.Changes { history_id: "21" }) is .List(.None)
+    }
+}

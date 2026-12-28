@@ -1,0 +1,32 @@
+/// The smart filters, the Gmail filters and the invites of demo mode. All of it is invented.
+namespace fax.demo
+
+fn example(id: str) -> fax.smart.Example { fax.smart.Example { thread_id: id.clone(), message_id: "$id-0", matches: true } }
+
+pub fn smart_filters() -> Vec<fax.smart.SmartFilter> {
+    let trips = fax.smart.new(1, "Trips", "Bookings, flights and check-in for my trips.")
+    trips.add_example(example("flight"))
+    trips.mode = .On
+    trips.actions.label = .Some("L-travel")
+    let money = fax.smart.new(2, "Money", "Invoices, receipts and plan renewals that cost me money.")
+    let builds = fax.smart.new(3, "Builds", "Deploy and build reports of staging.")
+    builds.add_example(example("deploy"))
+    builds.mode = .On
+    builds.actions.skip_inbox = true
+    builds.actions.mark_read = true
+    [trips, money, builds]
+}
+
+fn filter(id: str, criteria: fax.filters.Criteria, action: fax.filters.Action) -> fax.filters.Filter {
+    fax.filters.Filter { id: id.clone(), criteria: criteria.clone(), action: action.clone() }
+}
+
+/// The Gmail filters of the account.
+pub fn filters() -> Vec<fax.filters.Filter> {
+    [
+        filter("demo-1", fax.filters.Criteria { from: .Some("billing@example.com") }, fax.filters.Action { add_label_ids: ["L-receipts"], remove_label_ids: ["INBOX", "UNREAD"] })
+        filter("demo-2", fax.filters.Criteria { subject: .Some("Weekly digest") }, fax.filters.Action { add_label_ids: ["L-reading"], remove_label_ids: ["INBOX"] })
+        filter("demo-3", fax.filters.Criteria { from: .Some("maya.okafor@example.com"), has_attachment: .Some(true) }, fax.filters.Action { add_label_ids: ["L-clients", "STARRED"] })
+        filter("demo-4", fax.filters.Criteria { query: .Some("flight OR boarding") }, fax.filters.Action { forward: .Some("travel.desk@example.com") })
+    ]
+}

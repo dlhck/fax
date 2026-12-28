@@ -1,0 +1,161 @@
+namespace fax.external
+
+/// The reason, or "" for a link that Fax accepts.
+fn reason(tail: str) -> str { match try parse("fax://$tail") { .Ok(_) => "", .Err(e) => e.reason.clone() } }
+
+fn emails(list: Vec<fax.compose.Recipient>) -> str {
+    let out: Vec<str> = []
+    for r in list { out.push(r.email.clone()) }
+    std.text.join(out, " ")
+}
+
+test "a link decodes once and keeps a plus" {
+    let .Compose(f) = parse("fax://compose?to=anna+fax%40example.com,bob%40example.com&cc=cy@example.com&bcc=dee@example.com&subject=Test%20%2B+1&body=One%0ATwo%20%2520%20%C3%A9%26%3D%23")? else { assert false; return }
+    assert emails(f.to) == "anna+fax@example.com bob@example.com" && emails(f.cc) == "cy@example.com" && emails(f.bcc) == "dee@example.com"
+    assert f.subject == "Test ++1" && f.body == "One\nTwo %20 é&=#"
+    assert parse("fax://compose")? == .Compose(fax.compose.Prefill {})
+    assert parse("FAX://search?%71=a+b")? == .Search("a+b")
+}
+
+test "invalid actions and parameters are rejected" {
+    for (tail, why) in [
+        ("send", "action")
+        ("compose/", "action")
+        ("compose:1", "action")
+        ("user@compose", "action")
+        ("compose#fragment", "syntax")
+        ("compose?body=value#fragment", "syntax")
+        ("compose?subject", "syntax")
+        ("compose?subject=%", "encoding")
+        ("compose?subject=%+1", "encoding")
+        ("compose?body=%FF", "encoding")
+        ("compose?body=%00", "control")
+        ("compose?subject=a&subject=b", "duplicate")
+        ("compose?to=&%74o=", "duplicate")
+        ("compose?file=/tmp/foo", "parameter")
+        ("compose?attachment=foo", "parameter")
+        ("compose?q=hi", "parameter")
+        ("search?q=hi&body=test", "parameter")
+        ("search?q=a&q=b", "duplicate")
+        ("search", "query")
+        ("share", "id")
+        ("share?id=../../x", "id")
+        ("share?id=0B7C6C4E-63D5-4F0B-9A55-2C6B9E1D0F3A&file=x", "parameter")
+        ("search?q=%20", "query")
+        ("search?q=a%0Ab", "control")
+    ] { assert "$tail ${reason(tail)}" == "$tail $why" }
+    for field in ["to", "cc", "bcc", "subject"] {
+        for line_break in ["%0A", "%0D", "%E2%80%A8", "%E2%80%A9"] { assert reason("compose?$field=a${line_break}b") == "control" }
+    }
+    for address in ["x", "a@b", "a@@example.com", ".x@example.com", "x..y@example.com", "x@bad..com", "x@-bad.com", "x@bad!.com", "x@example.com,", "x@example.com,y"] {
+        assert "$address ${reason("compose?to=$address")}" == "$address address"
+    }
+}
+
+fn x(n: u64) -> str {
+    let out: str = ""
+    for _ in 0..n { out.push("x") }
+    out
+}
+
+test "the sizes have a limit before and after the decoding" {
+    let (subject, body) = (x(FIELD_LIMIT), x(BODY_LIMIT))
+    assert reason("compose?subject=$subject&body=$body") == "" && reason("compose?body=${body}x") == "size"
+    for field in ["subject", "to", "cc", "bcc"] { assert reason("compose?$field=${subject}x") == "size" }
+    assert reason("search?q=${subject}x") == "size"
+    let n = URL_LIMIT - "fax://compose?body=".len()
+    let escaped: str = ""
+    for _ in 0..n / 3 { escaped.push("%78") }
+    escaped.push(x(n % 3))
+    assert reason("compose?body=$escaped") == "" && reason("compose?body=${escaped}x") == "size"
+}
+
+fn link(url: str) -> fax.app.Msg { .Link("app:open/$url") }
+
+test "a link gives the fields to the composer and keeps an open one" {
+    provide { fax.app.Fake } {
+        let s = fax.app.State.demo()
+        fax.app.play(mut s, [link("fax://compose?to=anna%40example.com&subject=Test+1&body=One%0ATwo")])
+        assert s.external.message is .None
+        let .Some(c) = s.composer.composer else { assert false; return }
+        assert emails(c.fields[0].chips) == "anna@example.com" && c.subject == "Test+1" && c.files.is_empty() && c.note is .None && !c.editor.empty
+        fax.app.play(mut s, [link("fax://compose?subject=Other"), link("fax://search?q=Other")])
+        let .Some(kept) = s.composer.composer else { assert false; return }
+        assert kept.subject == "Test+1" && s.composer.unmodified_link && s.external.query is .None && s.mail.status == "Close the composer"
+        // The next link that works clears the status.
+        fax.app.play(mut s, [.Composer(.Escape)])
+        assert s.composer.composer is .None && s.composer.outbox.is_empty()
+        fax.app.play(mut s, [link("fax://search?q=from%3Aanna+tag")])
+        assert s.search.open && s.search.text == "from:anna+tag" && s.external.query is .None && s.view is .Inbox && s.mail.status == ""
+        fax.app.play(mut s, [link("fax://search?q=bad&file=test")])
+        assert s.search.text == "from:anna+tag" && s.mail.status == "Fax link rejected"
+        fax.app.play(mut s, [.Settings(.Toggle), link("fax://search?q=b")])
+        assert s.mail.status == "Close the dialog first"
+    }
+}
+
+test "a share fills a message, and a build without the extension has none" {
+    let url = "fax://share?id=0B7C6C4E-63D5-4F0B-9A55-2C6B9E1D0F3A"
+    provide { fax.app.Fake } {
+        let s = fax.app.State.demo()
+        fax.app.play(mut s, [link(url)])
+        // A shared file is content: a close saves a draft.
+        let .Some(c) = s.composer.composer else { assert false; return }
+        assert c.files.len() == 2 && !c.editor.empty && c.fields[0].chips.is_empty() && !s.composer.unmodified_link
+        fax.composer_ui.finish(mut s)
+        s.external.message = .Some(Message { fields: fax.compose.Prefill { body: "https://example.com/a" }, note: .Some("Photos is a folder") })
+        fax.app.play(mut s, [.Composer(.Open)])
+        let .Some(d) = s.composer.composer else { assert false; return }
+        assert d.note == .Some("Photos is a folder") && s.composer.unmodified_link
+        let real = fax.app.State.new()
+        fax.app.play(mut real, [link(url)])
+        assert real.external.message is .None && real.mail.status == "Sign in to open Fax links"
+        real.session.on = true
+        fax.app.play(mut real, [link(url)])
+        assert real.external.message is .None && real.mail.status == "Fax link rejected"
+    }
+}
+
+test "a mail cannot open an action link" {
+    provide { fax.app.Fake } {
+        let s = fax.app.State.demo()
+        s.token = "0123456789abcdef"
+        for url in ["fax://compose?to=x@example.com", "fax://search?q=has%3Aattachment", "FAX://compose?subject=Example"] { fax.app.play(mut s, [.Link(url.clone())]) }
+        assert s.external.message is .None && s.external.query is .None && s.mail.status == "Demo data"
+    }
+}
+
+test "an item of the menu does what its key does, but not behind a dialog" {
+    provide { fax.app.Fake } {
+        let s = fax.app.State.demo()
+        fax.app.play(mut s, [.Link("app:menu-settings")])
+        assert s.settings is .Some(_)
+        fax.app.play(mut s, [.Link("app:menu-settings"), .Link("app:menu-feedback")])
+        assert s.settings is .None && fax.feedback_ui.covers(s)
+        fax.app.play(mut s, [.Escape, .Question(.Ask(.SignOut)), .Link("app:menu-settings")])
+        assert s.settings is .None
+        // From the palette, the feedback dialog takes its place.
+        let x = fax.app.Screen.open(s)
+        x.play(mut s, [.Escape, .Command(.Open), .Link("app:menu-feedback")])
+        assert !fax.command_ui.covers(s) && fax.feedback_ui.covers(s)
+    }
+}
+
+test "a mail address of another app opens the composer" {
+    provide { fax.app.Fake } {
+        let s = fax.app.State.demo()
+        fax.app.play(mut s, [link("mailto:anna@example.com?Subject=A%20b&x-other=1&to=cy@example.com&bcc=bob@example.com&body=One%0D%0ATwo")])
+        let .Some(c) = s.composer.composer else { assert false; return }
+        assert emails(c.fields[0].chips) == "anna@example.com cy@example.com" && c.subject == "A b" && emails(c.fields[2].chips) == "bob@example.com" && s.composer.unmodified_link
+        fax.app.play(mut s, [.Composer(.Escape), link("MAILTO:not-an-address")])
+        assert s.composer.composer is .None && s.mail.status == "Fax link rejected"
+    }
+}
+
+test "a setup file that Finder opens shows its import" {
+    provide { fax.app.Fake } {
+        let s = fax.app.State.demo()
+        fax.app.play(mut s, [link("file:///Users/kim/My%20setup.faxsetup")])
+        assert s.setup_file.dialog is .Some(.Confirm(_)) && s.mail.status == "Demo data"
+    }
+}

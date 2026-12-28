@@ -1,0 +1,22 @@
+/// Fax, a native Gmail client for macOS.
+Package {
+    name: "fax"
+    src: "src"
+    entry: "fax.main"
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "html", source: .Blood }
+        Dep { name: "md", source: .Blood }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+    ffi: Ffi {
+        symbols: ["fax_*"]
+        macos: Link {
+            c_sources: ["src/web_mac.m", "src/editor_mac.m", "src/check_mac.m", "src/os_mac.m", "src/icons_mac.m", "src/picture_mac.m", "src/files_mac.m", "src/notify_mac.m", "src/tls_mac.m", "src/area_mac.m", "src/native_mac.m", "src/quick_look_mac.m", "src/menu_mac.m", "src/panic_mac.m", "src/key_log_mac.m"]
+            include_dirs: ["src"]
+            c_flags: ["-fobjc-arc", "-Wno-c23-extensions"]
+            frameworks: ["AppKit", "WebKit", "CoreGraphics", "ImageIO", "Security", "UserNotifications", "Network", "Quartz"]
+        }
+    }
+}

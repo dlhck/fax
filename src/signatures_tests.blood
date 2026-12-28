@@ -1,0 +1,144 @@
+namespace fax.signatures
+
+fn names(store: Signatures) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in store.list() { out.push(item.name.clone()) }
+    out
+}
+
+fn keys(items: Vec<Item>) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in items { out.push(item.key.clone()) }
+    out
+}
+
+fn alias(email: str, signature: Option<str>) -> fax.gmail.Alias {
+    fax.gmail.Alias { email: email.clone(), signature: signature.clone() }
+}
+
+fn problem(result: Result<str, Problem>) -> str {
+    match result { .Ok(_) => "", .Err(error) => error.text.clone() }
+}
+
+test "the key of a choice goes back to the choice" {
+    let choices: Vec<Choice> = [.None, .Gmail("a@example.com"), .Gmail(""), .Fax("00ff")]
+    for choice in choices { assert parse_choice(choice.key()) == .Some(choice.clone()) }
+    for bad in ["", "fax:", "other:x", "gmail"] { assert parse_choice(bad) == .None }
+}
+
+test "saves with mode 0600 and loads in the order of the names" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Stdio.Null } {
+        let dir = std.r#test.TempDir.with_prefix("fax-signatures")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = "${std.r#test.TempDir.path(dir)}/data/signatures.json"
+        let store = load(file)
+        assert store.list().is_empty()
+        let long = store.add("Long", "<p>Ann Lee<br>Example Ltd.</p>")?
+        let short = store.add("  short  ", "<p>Ann</p>")?
+        assert names(store) == ["Long", "short"]
+        store.set_default("Ann@example.com", .Reply, .Fax(short.clone()))?
+        store.set_below_quote(true)?
+        assert std.sys.Fs.stat(file)?.mode & 0o777 == 0o600
+        assert !std.sys.Fs.exists("$file.new")?
+
+        let loaded = load(file)
+        assert loaded.get(long) is .Some(FaxSignature { html, .. }) && html == "<p>Ann Lee<br>Example Ltd.</p>"
+        assert loaded.below_quote()
+        assert loaded.default_choice("ann@example.com", .Reply) == .Fax(short.clone())
+        loaded.update(long, "Zebra", "<p>Ann Lee</p>")?
+        let again = load(file)
+        assert names(again) == ["short", "Zebra"]
+        assert again.get(long) is .Some(FaxSignature { html, .. }) && html == "<p>Ann Lee</p>"
+    }
+}
+
+test "a broken file stays as it is" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Stdio.Null } {
+        for bad in ["{ not json", "{\"signatures\": [], \"other\": 1}", "{\"defaults\": {\"a@example.com\": {\"new\": \"other:x\"}}}"] {
+            let file = "/broken/signatures.json"
+            std.sys.Fs.make_dir_all("/broken")?
+            std.sys.Fs.write(file, std.bytes.of_str(bad))?
+            let store = load(file)
+            assert store.list().is_empty()
+            assert (try store.add("Short", "<p>Ann</p>")) is .Err(_)
+            assert (try store.set_below_quote(true)) is .Err(_)
+            assert fax.os.read(file) == .Some(bad.clone())
+            // The change stays in memory.
+            assert names(store) == ["Short"]
+            assert store.below_quote()
+        }
+    }
+}
+
+test "reads the file of the first Fax" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        std.sys.Fs.write("/signatures.json", std.bytes.of_str("{\"signatures\":[{\"id\":\"1\",\"name\":\"Short\",\"html\":\"<p>Ann</p>\"}],\"defaults\":{\"ann@example.com\":{\"new\":\"none\",\"reply\":\"fax:1\"}},\"below_quote\":true}"))?
+        let store = load("/signatures.json")
+        assert names(store) == ["Short"] && store.below_quote()
+        assert store.default_choice("ann@example.com", .New) == .None
+        assert store.default_choice("ann@example.com", .Reply) == .Fax("1")
+    }
+}
+
+test "refuses empty and taken names, an empty body and data images" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let store = Signatures {}
+        store.add("Short", "<p>Ann</p>")?
+        assert problem(try store.add(" ", "<p>x</p>")) == "Type a name"
+        assert problem(try store.add("short", "<p>x</p>")) == "A signature has this name"
+        assert problem(try store.add("n".repeat(101), "<p>x</p>")) == "The name is longer than 100 characters"
+        assert problem(try store.add("Empty", " ")) == "The signature has no text"
+        assert problem(try store.add("Logo", "<p><img src=\"data:image/png;base64,AAAA\" alt=\"\"></p>")) != ""
+        assert problem(try store.add("Logo", "<p><img src=\"https://example.com/logo.png\" alt=\"\"></p>")) == ""
+    }
+}
+
+test "the defaults of each address and each kind" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let store = Signatures {}
+        let long = store.add("Long", "<p>Long</p>")?
+        let short = store.add("Short", "<p>Short</p>")?
+        // Nothing chosen: the Gmail signature of the address, for both kinds.
+        assert store.default_choice("ann@example.com", .New) == .Gmail("ann@example.com")
+        assert store.default_choice("ann@example.com", .Reply) == .Gmail("ann@example.com")
+        store.set_default("ann@example.com", .New, .Fax(long.clone()))?
+        store.set_default("ann@example.com", .Reply, .Fax(short.clone()))?
+        store.set_default("team@example.com", .Reply, .None)?
+        assert store.default_choice("ANN@example.com", .New) == .Fax(long.clone())
+        assert store.default_choice("ann@example.com", .Reply) == .Fax(short.clone())
+        assert store.default_choice("team@example.com", .New) == .Gmail("team@example.com")
+        assert store.default_choice("team@example.com", .Reply) == .None
+        // A delete makes the default the Gmail signature again.
+        store.remove(short)?
+        assert store.default_choice("ann@example.com", .Reply) == .Gmail("ann@example.com")
+        // The Gmail signature of the address is not kept as a choice.
+        store.set_default("ann@example.com", .New, .Gmail("ann@example.com"))?
+        assert store.data.defaults.keys() == ["team@example.com"]
+    }
+}
+
+test "resolves the default signature with its key" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let store = Signatures {}
+        let short = store.add("Short", "<p>Short</p>")?
+        store.set_default("billing@example.com", .Reply, .Fax(short.clone()))?
+        let aliases: Vec<fax.gmail.Alias> = [alias("me@example.com", .Some("<p>Me</p>")), alias("billing@example.com", .Some("<p>Billing</p>"))]
+        let new_mail = default_for(store, aliases, .None, .Some("billing@example.com"), .New).get()?
+        assert new_mail.html == "<p>Billing</p>" && new_mail.key == "gmail:billing@example.com"
+        let reply = default_for(store, aliases, .None, .Some("billing@example.com"), .Reply).get()?
+        assert reply.html == "<p>Short</p>" && reply.text == "Short" && reply.key == "fax:$short"
+        // Without send-as addresses: the signature of the account.
+        let account = fax.signature.Signature.new("<p>Account</p>")
+        let fallback = default_for(store, [], .Some(account), .Some("billing@example.com"), .Reply).get()?
+        assert fallback.html == "<p>Account</p>" && fallback.key == "gmail:"
+        assert default_for(Signatures {}, [], .None, .None, .New) == .None
+    }
+}
+
+test "the menu has no signature, the Gmail and the Fax signatures" {
+    let store = with([FaxSignature { id: "1", name: "Short", html: "<p>Short</p>" }])
+    let aliases: Vec<fax.gmail.Alias> = [alias("me@example.com", .Some("<p>Me</p>")), alias("team@example.com", .None)]
+    assert keys(items(store, aliases, .None)) == ["none", "gmail:me@example.com", "fax:1"]
+    let account = fax.signature.Signature.new("<p>Account</p>")
+    assert keys(items(Signatures {}, [], .Some(account))) == ["none", "gmail:"]
+}

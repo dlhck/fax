@@ -1,0 +1,326 @@
+/// The answers of the Gmail API that are not a message: lists, the history, batches, labels
+/// and send-as addresses.
+namespace fax.gmail
+
+/// The text at `name`, or an empty text.
+pub fn json_text(v: std.json.Value, name: str) -> str {
+    let .Some(found) = v.get_view(name) else { return "" }
+    let .Some(text) = found.as_str() else { return "" }
+    text.clone()
+}
+/// The items of the list at `name`.
+pub fn json_list(v: std.json.Value, name: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let .Some(found) = v.get_view(name) else { return out }
+    for i in 0..found.len() { if found.at_view(i) is .Some(item) { out.push(item.to_owned()) } }
+    out
+}
+fn json_true(v: std.json.Value, name: str) -> bool { if v.get_view(name) is .Some(f) { f.as_bool() == .Some(true) } else { false } }
+fn json_texts(v: std.json.Value, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in json_list(v, name) { if item.as_str() is .Some(s) { out.push(s.clone()) } }
+    out
+}
+fn json_at(v: std.json.Value, name: str) -> std.json.Value {
+    let .Some(found) = v.get_view(name) else { return .Null }
+    found.to_owned()
+}
+/// The token of the next page.
+fn next_page(v: std.json.Value) -> Option<str> { let t = json_text(v, "nextPageToken"); if t.is_empty() { .None } else { .Some(t) } }
+
+/// One entry of `threads.list`.
+@derive(Eq, Show)
+pub struct ThreadRef {
+    pub id: str
+    /// Changes when the thread changes.
+    pub history_id: str = ""
+}
+
+/// One entry of `messages.list`.
+@derive(Eq, Show)
+pub struct MessageRef { pub id: str, pub thread: str }
+
+pub fn parse_message_refs(list: std.json.Value) -> Vec<MessageRef> {
+    let out: Vec<MessageRef> = []
+    for m in json_list(list, "messages") {
+        let r = MessageRef { id: json_text(m, "id"), thread: json_text(m, "threadId") }
+        if !r.id.is_empty() && !r.thread.is_empty() { out.push(r) }
+    }
+    out
+}
+
+pub fn parse_refs(list: std.json.Value) -> Vec<ThreadRef> {
+    let out: Vec<ThreadRef> = []
+    for t in json_list(list, "threads") {
+        let id = json_text(t, "id")
+        if !id.is_empty() { out.push(ThreadRef { id, history_id: json_text(t, "historyId") }) }
+    }
+    out
+}
+
+/// The listed threads that the app must fetch again: the new ones, and those whose history id
+/// differs from `have` (id, history id). An empty history id, on either side, never matches.
+pub fn changed(listed: Vec<ThreadRef>, have: std.Map<str, str>) -> Vec<ThreadRef> {
+    let out: Vec<ThreadRef> = []
+    for t in listed {
+        let old = have.get(t.id) ?? ""
+        let same = !t.history_id.is_empty() && old == t.history_id
+        if !same { out.push(t.clone()) }
+    }
+    out
+}
+
+/// What a record of `users.history.list` changed in a message.
+@derive(Eq, Show)
+pub enum Kind { Added, Deleted, Labels { add: Vec<str>, remove: Vec<str> } }
+
+/// One change of a message, from a record of `users.history.list`.
+@derive(Eq, Show)
+pub struct Change {
+    /// The id of the history record.
+    pub id: str
+    pub thread: str
+    pub message: str
+    pub kind: Kind
+}
+
+/// The changes of the mailbox since a history id, oldest first.
+@derive(Eq, Show)
+pub struct Changes {
+    pub changes: Vec<Change> = []
+    /// The history id of the mailbox after these changes.
+    pub history_id: str = ""
+}
+
+/// Adds the changes of a page of `users.history.list` to `out`. Gmail gives the records in the
+/// order of their ids.
+pub fn parse_history(page: std.json.Value, mut out: Vec<Change>) {
+    for record in json_list(page, "history") {
+        for field in ["messagesAdded", "messagesDeleted", "labelsAdded", "labelsRemoved"] {
+            for entry in json_list(record, field) {
+                let m = json_at(entry, "message")
+                let thread = json_text(m, "threadId")
+                let message = json_text(m, "id")
+                if thread.is_empty() || message.is_empty() { continue }
+                let labels = json_texts(entry, "labelIds")
+                let kind: Kind = match field {
+                    "messagesAdded" => .Added,
+                    "messagesDeleted" => .Deleted,
+                    "labelsAdded" => .Labels { add: labels, remove: [] },
+                    _ => .Labels { add: [], remove: labels },
+                }
+                out.push(Change { id: json_text(record, "id"), thread, message, kind })
+            }
+        }
+    }
+}
+
+/// The boundary of a batch request. A request line has no `=`.
+const BATCH: str = "=_fax_batch_-"
+
+/// The body of a batch request that gets the threads `ids` with their bodies. The Content-ID of
+/// a call is its index.
+fn batch_body(ids: Vec<str>) -> str {
+    let out: str = ""
+    for i in 0..ids.len() {
+        out.push("--$BATCH\r\nContent-Type: application/http\r\nContent-ID: <$i>\r\n\r\n")
+        out.push("GET /gmail/v1/users/me/threads/${fax.net.encode(ids[i])}?format=full\r\n\r\n")
+    }
+    out.push("--$BATCH--\r\n")
+    out
+}
+
+/// The text before and after the first empty line of a part.
+fn split_head(text: str) -> Option<(str, str)> {
+    let t = fax.text.trim_start_set(text, "\r\n")
+    let crlf = fax.text.find(t, "\r\n\r\n", 0) ?? t.len()
+    let lf = fax.text.find(t, "\n\n", 0) ?? t.len()
+    if crlf == t.len() && lf == t.len() { return .None }
+    let head = t[0..std.num.min(crlf, lf)].clone()
+    let rest = if crlf < lf { t[crlf + 4..].clone() } else { t[lf + 2..].clone() }
+    .Some((head, rest))
+}
+
+/// The answer to one call of a batch.
+@derive(Eq, Show)
+struct BatchAnswer { index: u64, status: u64, body: str }
+
+/// The answers of a batch response. The first line of the body is the boundary. Gmail can answer
+/// the calls in any order, so the index comes from the Content-ID `<response-N>`.
+fn parse_batch(body: str) -> Vec<BatchAnswer> {
+    let out: Vec<BatchAnswer> = []
+    let boundary: str = ""
+    for line in body.split("\n") { if line.trim().starts_with("--") { boundary = line.trim().clone(); break } }
+    if boundary.is_empty() { return out }
+    for part in body.split(boundary) { if batch_answer(part) is .Some(a) { out.push(a) } }
+    out
+}
+
+fn batch_answer(part: str) -> Option<BatchAnswer> {
+    let (head, rest) = split_head(part)?
+    let index: Option<u64> = .None
+    for line in head.split("\n") {
+        let .Some((name, value)) = fax.text.split_once(line, ":") else { continue }
+        if fax.text.lower(name.trim()) != "content-id" { continue }
+        let id = fax.text.trim_end_set(fax.text.trim_start_set(value.trim(), "<"), ">")
+        let number = fax.text.strip_prefix(id, "response-")?
+        let n: Option<u64> = try std.num.parse_u64(number)
+        index = n
+    }
+    let (first, body) = split_head(rest)?
+    let words: Vec<str> = []
+    for w in first.split(" ") { words.push(w.clone()) }
+    if words.len() < 2 { return .None }
+    let status: Option<u64> = try std.num.parse_u64(words[1].trim())
+    .Some(BatchAnswer { index: index?, status: status?, body: body.trim().clone() })
+}
+
+/// A thread as `threads.get` returned it.
+pub struct Fetched {
+    pub thread: Thread
+    pub history_id: str
+    /// The bodies are loaded. Without them, a message has no body and no HTML.
+    pub full: bool
+}
+
+/// `.None` is a thread without messages.
+fn read_thread(body: str, full: bool) -> Option<Fetched> fails { fax.net.Error } {
+    let parsed: Option<RawThread> = try std.json.decode<RawThread>(body)
+    let .Some(raw) = parsed else { fail .Parse }
+    let history_id = raw.history_id.clone()
+    let .Some(thread) = parse_thread(raw) else { return .None }
+    .Some(Fetched { thread, history_id, full })
+}
+
+/// The threads that a list shows.
+@derive(Eq, Show)
+pub enum Source {
+    /// The threads that have this label id.
+    Label(str),
+    /// All Mail: each thread except spam and trash, as in Gmail.
+    All,
+    /// The threads that match a Gmail search query.
+    Search(str),
+}
+
+/// For the log: a label id, `ALL` or `SEARCH`. It never shows the query, because a query can
+/// contain addresses.
+pub fn Source.name(s: Source) -> str {
+    match s { .Label(id) => id.clone(), .All => "ALL", .Search(_) => "SEARCH" }
+}
+
+/// The places that a search query names with `in:` or `label:`, in lower case, such as `inbox`,
+/// `trash` or `anywhere`. Text in quotes and negated terms do not count.
+pub fn query_places(query: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let quoted = false
+    for part in query.split("\"") {
+        if !quoted {
+            for word in part.split(" ") {
+                if word.starts_with("-") { continue }
+                let term = fax.text.lower_all(fax.text.trim_start_set(word.trim(), "({"))
+                let place = fax.text.strip_prefix(term, "in:") ?? (fax.text.strip_prefix(term, "label:") ?? "")
+                if !place.is_empty() { out.push(fax.text.trim_end_set(place, ")}").clone()) }
+            }
+        }
+        quoted = !quoted
+    }
+    out
+}
+
+/// The query of `threads.list` for `size` threads, from the page `page` on. The list leaves out
+/// spam and trash unless `includeSpamTrash` is set. The views of those two set it, and so does a
+/// search that names them or `in:anywhere`, as Gmail web does.
+pub fn list_query(source: Source, size: u64, page: Option<str>) -> Vec<(str, str)> {
+    let query: Vec<(str, str)> = [("maxResults", "$size")]
+    let spam_trash = false
+    match source {
+        .Label(id) => {
+            query.push(("labelIds", id.clone()))
+            spam_trash = id == SPAM || id == TRASH
+        }
+        .All => {}
+        .Search(q) => {
+            query.push(("q", q.clone()))
+            for place in query_places(q) { if fax.text.one_of(place, ["spam", "trash", "anywhere"]) { spam_trash = true } }
+        }
+    }
+    if spam_trash { query.push(("includeSpamTrash", "true")) }
+    if page is .Some(token) { query.push(("pageToken", token.clone())) }
+    query
+}
+
+@derive(Eq, Show)
+pub struct Label {
+    pub id: str
+    pub name: str
+    /// False for Gmail's own labels, such as INBOX.
+    pub user: bool = false
+    /// The background color that the user chose in Gmail, as `#rrggbb`.
+    pub color: Option<str> = .None
+}
+
+pub fn parse_label(raw: std.json.Value) -> Option<Label> {
+    let id = json_text(raw, "id")
+    let name = json_text(raw, "name")
+    if id.is_empty() || name.is_empty() { return .None }
+    let color = json_text(json_at(raw, "color"), "backgroundColor")
+    .Some(Label { id, name, user: fax.text.lower(json_text(raw, "type")) == "user", color: if color.is_empty() { .None } else { .Some(color) } })
+}
+
+/// A send-as address of the account (`settings.sendAs`).
+@derive(Eq, Show)
+pub struct Alias {
+    pub email: str
+    /// The display name. It can be empty.
+    pub name: str = ""
+    /// The `Reply-To` address of the alias.
+    pub reply_to: Option<str> = .None
+    /// The HTML signature. An empty signature is `.None`.
+    pub signature: Option<str> = .None
+    /// Gmail web uses this address for a new message.
+    pub default: bool = false
+    /// The address of the account.
+    pub primary: bool = false
+}
+
+/// An address that can go into a header: one `@` between two texts without a space, and a dot in
+/// the domain.
+pub fn valid_email(address: str) -> bool {
+    let .Some((user, domain)) = fax.text.split_once(address, "@") else { return false }
+    if user.is_empty() || domain.contains("@") || !domain.contains(".") { return false }
+    if domain.starts_with(".") || domain.ends_with(".") { return false }
+    for i in 0..address.len() { if i == user.len() { continue }; let b = address.byte(i); if b <= ' ' || fax.text.has_byte("<>()[]\\,;:\"@", b) { return false } }
+    true
+}
+
+/// The send-as addresses that can send: not those that wait for a verification, and none with an
+/// address that is not valid. A line break in a name becomes a space.
+pub fn parse_aliases(send_as: std.json.Value) -> Vec<Alias> {
+    let out: Vec<Alias> = []
+    for entry in json_list(send_as, "sendAs") {
+        let email = json_text(entry, "sendAsEmail").trim().clone()
+        if json_text(entry, "verificationStatus") == "pending" || !valid_email(email) { continue }
+        let reply_to = json_text(entry, "replyToAddress").trim().clone()
+        let signature = json_text(entry, "signature")
+        out.push(Alias {
+            email, name: fax.text.one_line(json_text(entry, "displayName").trim()),
+            reply_to: if valid_email(reply_to) { .Some(reply_to) } else { .None },
+            signature: if signature.trim().is_empty() { .None } else { .Some(signature) },
+            default: json_true(entry, "isDefault"), primary: json_true(entry, "isPrimary"),
+        })
+    }
+    out
+}
+
+/// The address of a new message: the default send-as address, or else the primary one.
+pub fn default_alias(aliases: Vec<Alias>) -> Option<Alias> {
+    for a in aliases { if a.default { return .Some(a.clone()) } }
+    primary_alias(aliases)
+}
+
+/// The address of the account, with its display name.
+pub fn primary_alias(aliases: Vec<Alias>) -> Option<Alias> {
+    for a in aliases { if a.primary { return .Some(a.clone()) } }
+    .None
+}

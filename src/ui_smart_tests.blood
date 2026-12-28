@@ -1,0 +1,375 @@
+namespace fax.ui_smart
+
+/// Three inbox threads with a triage that needs no action, and "Trips" in preview.
+struct Desk {
+    s: Smart
+    cache: fax.store.TriageStore
+    threads: Vec<fax.gmail.Thread>
+    page: Vec<str>
+}
+
+fn mail(id: str) -> fax.gmail.Thread {
+    fax.gmail.Thread { id: id.clone(), messages: [fax.gmail.Message { id: "$id-1", from_name: "Ann Lee", from_email: "ann@example.com",
+        to: "me@example.com", subject: "Subject $id", body: "First line\nSecond line", label_ids: ["INBOX"] }] }
+}
+
+fn triaged(mut cache: fax.store.TriageStore, id: str) { cache.insert(id, "$id-1", fax.jev.Triage { action: 0.1, category: .Update }) }
+
+fn desk() -> Desk {
+    let d = Desk { s: Smart {}, cache: fax.store.empty(), threads: [mail("a"), mail("b"), mail("c")], page: ["a", "b", "c"] }
+    for id in ["a", "b", "c"] { triaged(mut d.cache, id) }
+    d.s.store.filters.push(fax.smart.new(1, "Trips", "Flights and hotels."))
+    d
+}
+
+fn scored(probability: f64, acted: bool) -> fax.smart.Answer { fax.smart.Answer { revision: 0, probability, acted } }
+
+fn example(thread: str, matches: bool) -> fax.smart.Example { fax.smart.Example { thread_id: thread.clone(), message_id: "$thread-1", matches } }
+
+fn matching(d: Desk) -> Vec<str> {
+    let ids: Vec<str> = []
+    for t in d.threads { if is_match(d.cache, d.s.store.filters[0].id, t) { ids.push(t.id.clone()) } }
+    ids
+}
+
+/// The jobs for the threads of the page. Only "b" has no bodies.
+fn due_jobs(d: Desk) -> Vec<fax.jev_job.Job> {
+    let out: Vec<fax.jev_job.Job> = []
+    for t in d.threads { if d.page.contains(t.id) { if job(d.cache, d.s.ready(), t, t.id == "b") is .Some(j) { out.push(j) } } }
+    out
+}
+
+fn job_ids(d: Desk) -> Vec<str> { due_jobs(d).map(|j: fax.jev_job.Job| -> str { j.thread.id.clone() }) }
+
+/// Does the changes in the threads, as the app does.
+fn play(mut d: Desk, changes: Vec<Change>) {
+    for c in changes {
+        for i in 0..d.threads.len() { if d.threads[i].id == c.thread { d.threads[i].apply(.Labels { add: c.add.clone(), remove: c.remove.clone() }) } }
+    }
+}
+
+/// Saves the filter in the editor with this mode and these actions, and acts on its matches.
+fn save_with(mut d: Desk, mode: fax.smart.Mode, actions: fax.smart.Actions) needs { std.sys.Fs, std.sys.Random } fails { fax.net.Error } {
+    d.s.open_editor(.Some(1), [], d.threads, d.cache)
+    if d.s.editor is .Some(open) {
+        let editor = open.clone()
+        editor.mode = mode
+        editor.actions = actions.clone()
+        d.s.editor = .Some(editor)
+    }
+    let saved = d.s.save_editor(mut d.cache, d.threads)?
+    if saved is .Some(done) && done.turned_on { play(mut d, d.s.act_on_matches(mut d.cache, d.threads, d.page, done.id, 100)) }
+}
+
+fn name_editor(mut d: Desk, name: str, description: str) {
+    if d.s.editor is .Some(open) {
+        let editor = open.clone()
+        editor.name = name.clone()
+        editor.description = description.clone()
+        d.s.editor = .Some(editor)
+    }
+}
+
+fn travel(id: str) -> Option<str> { if id == "L2" { .Some("Travel") } else { .None } }
+
+bundle Local = { std.sys.MemFs, std.sys.Random.Live }
+
+test "more like this makes a filter whose view shows its matches" {
+    provide { Local } {
+        let d = desk()
+        d.s.store.filters = []
+        assert d.s.open_picker(d.threads[1]) is .None && d.s.picker is .Some(_)
+        // Without filters, the picker has one row: a new filter.
+        assert d.s.picker_key("enter") == .Pick(.None)
+        assert d.s.pick(mut d.cache, d.threads, d.page, .None, 0) is .None
+        assert d.s.picker is .None && d.s.editor is .Some(_)
+        name_editor(mut d, "Trips", "Flights and hotels.")
+        let .Some(saved) = d.s.save_editor(mut d.cache, d.threads)? else { assert false; return }
+        assert !saved.turned_on && d.s.editor is .None && d.s.picker is .None
+        let f = d.s.store.filters[0].clone()
+        assert f.id == saved.id && f.name == "Trips" && f.mode == .Preview && f.examples == [example("b", true)]
+        // The example matches at once. The other threads wait for Jev.
+        assert matching(d) == ["b"]
+        // A second thread goes to the filter from the picker.
+        assert d.s.open_picker(d.threads[2]) is .None
+        assert d.s.picker_key("enter") == .Pick(.Some(f.id))
+        let .Some(added) = d.s.pick(mut d.cache, d.threads, d.page, .Some(f.id), 0) else { assert false; return }
+        assert added.notice == "Added to Trips as an example" && added.changes.is_empty()
+        assert d.s.store.filters[0].examples.len() == 2 && matching(d) == ["b", "c"]
+    }
+}
+
+test "the picker moves inside its rows" {
+    let d = desk()
+    assert d.s.picker_key("j") == .Other
+    assert d.s.open_picker(d.threads[0]) is .None
+    assert d.s.picker_rows() == [.Some(1), .None]
+    assert d.s.picker_key("k") == .Moved && d.s.picker_key("j") == .Moved && d.s.picker_key("down") == .Moved
+    assert d.s.picker_key("enter") == .Pick(.None) && d.s.picker_key("x") == .Other
+}
+
+test "not this takes the thread out and removes the label of the filter" {
+    provide { Local } {
+        let d = desk()
+        d.s.store.filters[0].mode = .On
+        d.s.store.filters[0].actions.label = .Some("L2")
+        let scores: [(str, f64); 3] = [("a", 0.95), ("b", 0.8), ("c", 0.3)]
+        for (id, p) in scores { d.cache.set_answer(id, "$id-1", 1, scored(p, true)) }
+        d.threads[0].apply(.Labels { add: ["L2"], remove: [] })
+        assert matching(d) == ["a", "b"]
+        assert d.s.not_this(mut d.cache, d.threads, 1, "a", travel) == .Some(Added { notice: "Not Trips. Label Travel removed", label: .Some("L2") })
+        assert matching(d) == ["b"] && d.s.store.filters[0].examples == [example("a", false)]
+        // This thread does not have the label, so there is nothing to remove.
+        assert d.s.not_this(mut d.cache, d.threads, 1, "b", travel) == .Some(Added { notice: "Not Trips. Jev learns from this example" })
+    }
+}
+
+test "a filter that turns on labels its matches once" {
+    provide { Local } {
+        let d = desk()
+        d.cache.set_answer("a", "a-1", 1, scored(0.8, false))
+        d.cache.set_answer("b", "b-1", 1, scored(0.5, false))
+        let label = fax.smart.Actions { label: .Some("L2") }
+        save_with(mut d, .On, label)?
+        assert d.threads[0].has_label("L2") && !d.threads[1].has_label("L2") && !d.threads[2].has_label("L2")
+        assert answer(d.cache, 1, d.threads[0]) == .Some(scored(0.8, true))
+        // The user removes the label. Off and on again does not add it again.
+        d.threads[0].apply(.Labels { add: [], remove: ["L2"] })
+        save_with(mut d, .Preview, label)?
+        save_with(mut d, .On, label)?
+        assert !d.threads[0].has_label("L2")
+    }
+}
+
+test "smart filters skip a thread that holds only drafts" {
+    provide { Local } {
+        let d = desk()
+        d.threads[0].messages[0].label_ids = [fax.gmail.DRAFT]
+        d.cache.set_answer("a", "a-1", 1, scored(0.9, false))
+        save_with(mut d, .On, fax.smart.Actions { label: .Some("L2") })?
+        assert !d.threads[0].has_label("L2") && d.s.log.entries.is_empty()
+        assert d.s.open_picker(d.threads[0]) == .Some("A draft cannot be an example of a smart filter")
+        assert d.s.picker is .None
+    }
+}
+
+test "a filter hides only mail of a known sender, and the log undoes it" {
+    provide { Local } {
+        let d = desk()
+        for i in 0..3 {
+            d.threads[i].messages[0].unread = true
+            d.threads[i].messages[0].label_ids.push("UNREAD")
+        }
+        // A stranger, whose mail says what the example says.
+        d.threads[1].messages[0].from_email = "mallory@other.example.com"
+        d.s.texts.insert("a-1", fax.smart.text_of(d.threads[0].messages[0]))
+        d.s.store.filters[0].add_example(example("a", true))
+        d.cache.set_answer("b", "b-1", 1, scored(0.99, false))
+        d.cache.set_answer("c", "c-1", 1, scored(0.8, false))
+        save_with(mut d, .On, fax.smart.Actions { label: .Some("L2"), star: true, skip_inbox: true, mark_read: true })?
+        // The example is the mail of a known sender at 1.0: it is hidden.
+        assert d.threads[0].has_label("L2") && d.threads[0].has_label("STARRED")
+        assert !d.threads[0].has_label("INBOX") && !d.threads[0].has_label("UNREAD")
+        // The stranger at 0.99 and the known sender at 0.8 stay in the inbox, unread.
+        for i in 1..3 {
+            assert d.threads[i].has_label("L2") && d.threads[i].has_label("STARRED")
+            assert d.threads[i].has_label("INBOX") && d.threads[i].has_label("UNREAD")
+        }
+        let log = d.s.log.entries.clone()
+        assert log.len() == 3 && log[2].thread == "a" && log[2].time == 100
+        assert log[2].acts.contains(.SkipInbox) && log[2].acts.contains(.MarkRead)
+        for act in log[1].acts { assert !act.hides() }
+        assert log_text(log[2].acts, travel) == "Added the label Travel, starred, skipped the inbox, marked as read"
+        assert d.s.log_key("enter") is .None
+        d.s.log_view = .Some(0)
+        assert d.s.log_key("j") is .None && d.s.log_key("j") is .None && d.s.log_key("j") is .None
+        assert d.s.log_view == .Some(2)
+        let .Some(undone) = d.s.log_key("enter") else { assert false; return }
+        play(mut d, [undone.clone()])
+        assert d.threads[0].has_label("INBOX") && d.threads[0].has_label("UNREAD")
+        assert !d.threads[0].has_label("L2") && !d.threads[0].has_label("STARRED")
+        assert d.s.log.entries[2].undone && d.s.undo_logged(2) is .None
+        // The answer stays acted on, so the filter does not hide it again.
+        assert answer(d.cache, 1, d.threads[0]) is .Some(a) && a.acted
+    }
+}
+
+test "a change tells if the thread leaves the inbox" {
+    provide { Local } {
+        let s = Smart {}
+        assert s.log_acts("a", [(1, [.Label("L2"), .SkipInbox])], 5)
+        assert !s.log_acts("b", [(1, [.Star]), (2, [])], 6)
+        assert s.log.entries.len() == 2
+    }
+}
+
+test "Jev reads a thread once for the triage and the filters" {
+    let d = desk()
+    let jobs = due_jobs(d)
+    assert jobs.len() == 3
+    for j in jobs { assert j.triage is .Some(_) && j.filters.len() == 1 && j.partial == (j.thread.id == "b") }
+    // A thread that is not on the page waits.
+    d.page = first_page(["a", "b", "c"], ["b"])
+    assert job_ids(d) == ["a", "c"]
+    d.page = ["a", "b", "c"]
+    // A current answer needs no request. An answer of an older revision does.
+    d.cache.set_answer("a", "a-1", 1, scored(0.9, false))
+    d.s.store.filters[0].set_text("Trips", "Flights.")
+    d.cache.set_answer("b", "b-1", 1, fax.smart.Answer { revision: 1, probability: 0.9 })
+    assert job_ids(d) == ["a", "c"]
+    // A filter waits for the texts of its examples. Then only the triage is due.
+    d.s.store.filters[0].add_example(fax.smart.Example { thread_id: "x", message_id: "x-1", matches: true })
+    assert job_ids(d).is_empty()
+    d.threads.push(mail("d"))
+    d.page.push("d")
+    let due = due_jobs(d)
+    assert due.len() == 1 && due[0].triage is .None && due[0].filters.is_empty()
+    // An off filter is not asked, and a thread with only drafts neither.
+    d.s.store.filters[0].mode = .Off
+    triaged(mut d.cache, "d")
+    d.threads.push(mail("e"))
+    d.page.push("e")
+    d.threads[4].messages[0].label_ids = [fax.gmail.DRAFT]
+    assert job_ids(d).is_empty()
+}
+
+test "the filters look only at the first page" {
+    let ids: Vec<str> = []
+    for i in 0..60 { ids.push("$i") }
+    let page = first_page(ids, ["3"])
+    assert page.len() == 49 && page[48] == "49" && !page.contains("3")
+}
+
+test "the answers keep the revision that Jev read" {
+    let d = desk()
+    let asked = fax.jev_job.Asked { triage: fax.jev.Triage { action: 0.1, category: .Update }, revisions: [(1, 4)], answers: std.Map.new() }
+    take_answers(mut d.cache, "a", "a-1", asked)
+    // A missing answer is no match, so the filter is not asked again.
+    assert answer(d.cache, 1, d.threads[0]) == .Some(fax.smart.Answer { revision: 4, probability: 0.0 })
+}
+
+test "without a Jev key smart filters send no request" {
+    let d = desk()
+    d.s.store.filters[0].add_example(fax.smart.Example { thread_id: "a", message_id: "a-9", matches: true })
+    assert d.s.start_loading(false).is_empty() && !d.s.loading
+    assert d.s.start_loading(true) == ["a-9"] && d.s.loading
+    assert d.s.start_loading(true).is_empty()
+    assert d.s.take_examples([("a-9", fax.smart.ExampleText { from: "Ann", subject: "Hi", excerpt: "" })], 2) == .Some("2 examples of smart filters did not load")
+    assert !d.s.loading && d.s.start_loading(true).is_empty() && !d.s.loading
+}
+
+test "an example that does not load counts as failed" {
+    provide { fax.os.Http.Script, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null } {
+        fax.os.HttpTape.push(.Some(fax.os.Reply { status: 200, body: std.bytes.of_str("{\"access_token\": \"one\", \"expires_in\": 3600}") }))
+        fax.os.HttpTape.push(.Some(fax.os.Reply { status: 200, body: std.bytes.of_str("{\"id\": \"m1\", \"payload\": {\"headers\": [{\"name\": \"Subject\", \"value\": \"Trip\"}]}}") }))
+        fax.os.HttpTape.push(.Some(fax.os.Reply { status: 404, body: std.bytes.of_str("{}") }))
+        let gmail = fax.gmail.connect(fax.oauth.auth(fax.config.Config { google_client_id: "client", google_client_secret: "secret", client_from: .Keychain, own: false, typesafe_api_key: .None, jev_key_from: .None }, "refresh"))
+        defer gmail.release()
+        let (texts, failed) = fetch_examples(gmail, ["m1", "m2"])
+        assert failed == 1 && texts.len() == 1 && texts[0].0 == "m1" && texts[0].1.subject == "Trip"
+    }
+}
+
+test "a new filter gets a suggested description" {
+    provide { Local } {
+        let d = desk()
+        d.s.open_editor(.None, [example("b", true)], d.threads, d.cache)
+        let expected = fax.smart_suggest.suggest([fax.smart.text_of(d.threads[1].messages[0])], .Some("Update"))
+        assert expected is .Some(_) && d.s.suggestion([example("b", true)], d.threads, d.cache) == expected
+        let .Some(editor) = d.s.editor else { assert false; return }
+        assert editor.description == (expected ?? "") && editor.mode == .Preview && !editor.complete()
+        // The category counts only when each matching example has it.
+        d.cache.insert("c", "c-1", fax.jev.Triage { action: 0.1, category: .Social })
+        let both: Vec<fax.smart.Example> = [example("b", true), example("c", true)]
+        let texts: Vec<fax.smart.ExampleText> = [fax.smart.text_of(d.threads[1].messages[0]), fax.smart.text_of(d.threads[2].messages[0])]
+        assert d.s.suggestion(both, d.threads, d.cache) == fax.smart_suggest.suggest(texts, .None)
+        assert d.s.example_subject(example("b", true), d.threads) == "Subject b"
+        assert d.s.example_subject(example("x", true), d.threads) == "Loads in the next sync"
+        // An editor without a name saves nothing and stays open.
+        assert d.s.save_editor(mut d.cache, d.threads)? is .None && d.s.editor is .Some(_)
+    }
+}
+
+test "the filter editor makes a Gmail filter for the sender of its examples" {
+    let d = desk()
+    assert d.s.editor_gmail_filter(d.threads) is .None
+    d.s.open_editor(.None, [example("b", true)], d.threads, d.cache)
+    // Without an action, there is nothing for Gmail to do.
+    let .Some((sender, nothing)) = d.s.editor_gmail_filter(d.threads) else { assert false; return }
+    assert nothing is .None
+    assert gmail_filter_text(sender, nothing, travel) == "Choose a label or an action above, and Gmail can do it for each new mail from ann@example.com."
+    if d.s.editor is .Some(open) {
+        let editor = open.clone()
+        editor.actions = fax.smart.Actions { label: .Some("L2"), skip_inbox: true }
+        d.s.editor = .Some(editor)
+    }
+    let .Some((_, .Some(f))) = d.s.editor_gmail_filter(d.threads) else { assert false; return }
+    assert f.criteria.from == .Some("ann@example.com")
+    assert f.action.add_label_ids == ["L2"] && f.action.remove_label_ids == ["INBOX"]
+    assert gmail_filter_text(sender, .Some(f.clone()), travel) == "${f.criteria_text()}: apply the label Travel, skip the inbox."
+}
+
+test "a save changes the revision only when Jev must read the filter again" {
+    provide { Local } {
+        let d = desk()
+        d.s.store.filters[0].unconfirmed = true
+        save_with(mut d, .Preview, fax.smart.Actions { star: true })?
+        assert d.s.store.filters[0].revision == 0 && !d.s.store.filters[0].unconfirmed
+        d.s.store.filters[0].add_example(example("a", true))
+        let before = d.s.store.filters[0].revision
+        d.s.open_editor(.Some(1), [], d.threads, d.cache)
+        if d.s.editor is .Some(open) {
+            let editor = open.clone()
+            editor.examples = []
+            d.s.editor = .Some(editor)
+        }
+        assert d.s.save_editor(mut d.cache, d.threads)? is .Some(_)
+        assert d.s.store.filters[0].revision == before + 1 && d.s.store.filters[0].examples.is_empty()
+    }
+}
+
+test "a deleted filter leaves after the second click" {
+    provide { Local } {
+        let d = desk()
+        d.cache.set_answer("a", "a-1", 1, scored(0.9, false))
+        assert d.s.delete_filter(mut d.cache) is .None
+        d.s.open_editor(.Some(1), [], d.threads, d.cache)
+        assert d.s.delete_filter(mut d.cache) is .None && d.s.store.filters.len() == 1
+        assert d.s.delete_filter(mut d.cache) == .Some(1)
+        assert d.s.store.filters.is_empty() && d.s.editor is .None && answer(d.cache, 1, d.threads[0]) is .None
+    }
+}
+
+test "the banner says what the filter does" {
+    let f = fax.smart.new(1, "Trips", "Flights.")
+    let note = "Runs while Fax is open, on the 50 newest inbox threads."
+    assert banner(f, .None) == (Banner { start: "Preview. Fax shows the matches and changes nothing in Gmail.", note: note.clone() })
+    f.mode = .On
+    assert banner(f, .None).start == "On. Shows the matches in Fax."
+    f.actions.star = true
+    f.actions.mark_read = true
+    assert banner(f, .Some("Travel")) == (Banner { start: "On. Adds the label", label: .Some("Travel"), end: "in Gmail. Also stars and marks as read.", note: note.clone() })
+    f.actions.skip_inbox = true
+    let all = banner(f, .None)
+    assert all.start == "On. Stars, skips the inbox and marks as read."
+    assert all.note == "$note Mail that skips the inbox leaves this view. ⇧H shows it."
+    f.mode = .Off
+    assert banner(f, .None).start == "Off. Jev does not check new mail for this filter." && banner(f, .None).note == note
+    assert percent(0.94) == "94%" && percent(0.125) == "12%" && percent(1.0) == "100%"
+}
+
+test "demo mode matches the words of a description" {
+    provide { Local } {
+        let d = desk()
+        d.threads[0].messages[0].body = "Your flight and your HOTEL are booked."
+        d.threads[1].messages[0].body = "The hotel sent a bill."
+        d.s.store.filters[0].mode = .On
+        d.s.store.filters[0].actions.label = .Some("L2")
+        assert d.s.demo_answers(mut d.cache, mut d.threads, d.page, 0).len() == 2
+        assert answer(d.cache, 1, d.threads[0]) == .Some(scored(0.94, true))
+        assert answer(d.cache, 1, d.threads[1]) == .Some(scored(0.78, true))
+        assert answer(d.cache, 1, d.threads[2]) == .Some(scored(0.08, false))
+        assert d.threads[0].has_label("L2") && !d.threads[2].has_label("L2")
+        assert d.s.demo_answers(mut d.cache, mut d.threads, d.page, 0).is_empty()
+    }
+}

@@ -1,0 +1,81 @@
+/// The quota units that the last minute used, to pace the background work. Gmail allows 6,000
+/// units per minute for one user.
+namespace fax.gmail
+
+/// Background work stays under this many units per minute, the calls of the inbox and of an open
+/// thread included. That leaves 40% for them to burst.
+const BACKGROUND_UNITS: u32 = 3600
+/// A view load waits for the quota when it would take the last minute above this. The rest is a
+/// margin for the actions of the user, which never wait, and for a clock of Gmail that counts
+/// the minute in a different way.
+const VIEW_UNITS: u32 = 5700
+/// The requests of a bulk action stay under this many units per minute. A cold view (2,010
+/// units) then still fits under `VIEW_UNITS`.
+const BULK_UNITS: u32 = 3600
+/// How often background work looks again while a view loads: 200 ms.
+const HOLD_POLL: u64 = 200_000_000
+/// One minute.
+const WINDOW: u64 = 60_000_000_000
+
+@derive(Copy)
+struct Spent { at: u64, units: u32 }
+
+/// All times are nanoseconds of `std.sys.Clock.now`.
+struct Budget {
+    spent: Vec<Spent> = []
+    /// View loads that run. Background work waits while there is one.
+    held: u32 = 0
+    /// The units of the requests of bulk actions in the last minute. They are in `spent` too.
+    bulk_spent: Vec<Spent> = []
+    /// Bulk actions that run. Background work waits while there is one.
+    bulks: u32 = 0
+}
+
+/// Records `units` spent at `now`. A background call waits instead, while a view loads, or when
+/// it would take the last minute above the limit. The result is how long it must wait, and
+/// nothing is recorded then.
+fn Budget.reserve(mut b: Budget, now: u64, units: u32, background: bool) -> Option<u64> {
+    b.forget(now)
+    if background {
+        if b.held > 0 || b.bulks > 0 { return .Some(HOLD_POLL) }
+        if wait_in(b.spent, now, units, BACKGROUND_UNITS) is .Some(wait) { return .Some(wait) }
+    }
+    b.spent.push(Spent { at: now, units })
+    .None
+}
+
+/// How long a view load must wait before it spends `units`. It records nothing.
+fn Budget.room(mut b: Budget, now: u64, units: u32) -> Option<u64> {
+    b.forget(now)
+    wait_in(b.spent, now, units, VIEW_UNITS)
+}
+
+/// How long the next request of a bulk action must wait before it spends `units`. It gives way
+/// to a view load. It records nothing.
+fn Budget.bulk_room(mut b: Budget, now: u64, units: u32) -> Option<u64> {
+    b.forget(now)
+    if b.held > 0 { return .Some(HOLD_POLL) }
+    let own = wait_in(b.bulk_spent, now, units, BULK_UNITS) ?? 0
+    let all = wait_in(b.spent, now, units, VIEW_UNITS) ?? 0
+    let wait = std.num.max(own, all)
+    if wait == 0 { .None } else { .Some(wait) }
+}
+
+/// `now` can be before the newest spending: two threads read the clock and then wait for the lock.
+fn Budget.forget(mut b: Budget, now: u64) {
+    b.spent.retain(|s: Spent| -> bool { now < s.at + WINDOW })
+    b.bulk_spent.retain(|s: Spent| -> bool { now < s.at + WINDOW })
+}
+
+/// The wait until `units` more keep the units of `spent` in the last minute at `limit` or below.
+fn wait_in(spent: Vec<Spent>, now: u64, units: u32, limit: u32) -> Option<u64> {
+    let total: u32 = 0
+    for s in spent { total += s.units }
+    if total == 0 || total + units <= limit { return .None }
+    // Wait until enough of the oldest spending has left the window.
+    for s in spent {
+        total -= s.units
+        if total == 0 || total + units <= limit { return .Some(s.at + WINDOW - now) }
+    }
+    .None
+}

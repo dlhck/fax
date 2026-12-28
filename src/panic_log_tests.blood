@@ -1,0 +1,61 @@
+namespace fax.panic_log
+
+test "the newest entry is first and the file keeps few" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("fax-panic-log")?
+        defer dir.close_quiet()
+        let file = std.path.join(dir.path(), "panic.log")
+        for n in 0..KEEP + 2 { write(file, "$n 0.2.2 src/ui.rs:$n:1 thread=main") }
+        assert std.sys.Fs.read_text(file)? == "6 0.2.2 src/ui.rs:6:1 thread=main\n5 0.2.2 src/ui.rs:5:1 thread=main\n4 0.2.2 src/ui.rs:4:1 thread=main\n3 0.2.2 src/ui.rs:3:1 thread=main\n2 0.2.2 src/ui.rs:2:1 thread=main\n"
+        assert (std.sys.Fs.stat(file)?.mode & 0o777) == 0o600
+    }
+}
+
+test "an existing file gets mode 0600" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("fax-panic-mode")?
+        defer dir.close_quiet()
+        let file = std.path.join(dir.path(), "panic.log")
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(file), .CreateNew, 0o644)?
+        let put = try std.sys.Fs.write_all(fd, b"old\n")
+        std.sys.Fs.close(move fd)?
+        assert put is .Ok(_)
+        assert (std.sys.Fs.stat(file)?.mode & 0o777) == 0o644
+        write(file, "new")
+        assert (std.sys.Fs.stat(file)?.mode & 0o777) == 0o600
+        assert std.sys.Fs.read_text(file)? == "new\nold\n"
+    }
+}
+
+test "a source path has no folder of the build computer" {
+    assert source("src/ui.rs") == "src/ui.rs"
+    assert source("/Users/someone/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/gpui-pre-0.3.14/src/elements/list.rs") == "gpui-pre-0.3.14/src/elements/list.rs"
+    assert source("/a.rs") == "a.rs"
+}
+
+test "an entry has the time, the version, the place and the thread" {
+    let file = "/Users/someone/.cargo/registry/src/index/gpui-pre-0.3.14/src/elements/list.rs"
+    let entry = format_entry("0.12.0", 1_764_000_000, file, 550, "main")
+    assert entry == "1764000000 0.12.0 gpui-pre-0.3.14/src/elements/list.rs:550 thread=main"
+    assert abort_entry(entry, .None) == "$entry abort"
+    assert abort_entry(entry, .Some("NSRange Exception\n")) == "$entry abort exception=NSRangeException"
+}
+
+test "a thread name keeps safe characters only" {
+    assert name("main") == "main"
+    assert name("a b/c\nd") == "abcd"
+}
+
+test "the next start puts the notes into the log" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home")
+        collect()
+        assert fax.os.read(notes()) is .None
+        std.sys.Fs.make_dir_all(fax.os.config_dir())?
+        std.sys.Fs.write(notes(), std.bytes.of_str("0.12.0\t100\tapp.blood:48\tmain\t\ttrap\n0.12.0\t200\tunknown\tunnamed\tNSRangeException\tabort\nbroken\n"))?
+        collect()
+        let log = fax.os.read(std.path.join(fax.os.config_dir(), "panic.log")) ?? ""
+        assert log == "200 0.12.0 unknown:0 thread=unnamed abort exception=NSRangeException\n100 0.12.0 app.blood:48 thread=main\n"
+        assert fax.os.read(notes()) is .None
+    }
+}

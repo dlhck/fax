@@ -1,0 +1,335 @@
+/// The window for a new message.
+///
+/// For another feature:
+/// - `s.composer.composer` is the open message (`fax.compose.Composer`), or `.None`.
+///   `s.composer.answer` is the message that it answers. `s.composer.number` counts the composers,
+///   so an answer of the background can know that its composer is still the open one.
+/// - `open_new`, `open_link` and `open_draft` open a composer. Each gives false when one is open.
+///   `finish` closes it and asks nothing. As a message: `.Composer(.Draft(…))`.
+/// - `snapshot` asks for the message as it is now.
+/// - All results come to `compose_hooks.blood`: the finished message, a snapshot, an edit, a close, a
+///   discard and the answer to a question of `Composer.ask_soon`. Change the functions there.
+/// - `composer.set_saved` shows the save state, and `composer.ask_soon` asks in the footer.
+namespace fax.composer_ui
+
+pub struct Part {
+    pub composer: Option<fax.compose.Composer> = .None
+    /// Counts the composers.
+    pub number: u64 = 0
+    pub answer: Option<fax.send.Answer> = .None
+    /// The message goes to Gmail. The composer stays open until Gmail has it.
+    pub sending: bool = false
+    /// A link filled the composer, and the user changed nothing. A close saves nothing.
+    pub unmodified_link: bool = false
+    /// The send-as addresses of the account.
+    pub aliases: Vec<fax.gmail.Alias> = []
+    pub contacts: Option<fax.contacts.Contacts> = .None
+    /// A refresh of the contacts runs.
+    pub refreshing: bool = false
+    /// Demo mode keeps each message that it would send.
+    pub outbox: Vec<str> = []
+}
+
+/// A saved draft for the composer. `answer` is the message that it answers.
+pub struct Draft {
+    pub content: fax.drafts.Content
+    pub files: Vec<fax.attach.Attached> = []
+    pub answer: Option<fax.send.Answer> = .None
+}
+
+pub enum Msg {
+    /// `c`, or the button of the sidebar.
+    Open,
+    Close,
+    Draft(Draft),
+    /// A field or a chip got the focus of the window.
+    Focus(fax.compose.Focus),
+    Blur(fax.compose.Field),
+    Address { field: fax.compose.Field, text: str },
+    /// Enter in an address field.
+    Enter(fax.compose.Field),
+    Accept(fax.compose.Field),
+    /// A click on a suggestion.
+    Suggestion { field: fax.compose.Field, at: u64 },
+    Select { field: fax.compose.Field, down: bool },
+    Backspace(fax.compose.Field),
+    Show(fax.compose.Field),
+    Subject(str),
+    Tab { back: bool },
+    Escape,
+    Send,
+    Later,
+    Discard,
+    Confirm,
+    Decline,
+    ToBody,
+    LinkText(str),
+    LinkEnter,
+    From,
+    PickFrom(u64),
+    Signatures,
+    PickSignature(u64),
+    ToggleSignature,
+    ToggleQuote,
+    /// An arrow key, Enter or Escape for the open list of addresses or of signatures.
+    ListKey(str),
+    Templates,
+    /// The user chose this template.
+    Insert(fax.templates.Template),
+    Attach,
+    RemoveFile(u64),
+    PreviewFile(u64),
+    /// `⌘Y`.
+    PreviewFiles,
+}
+
+fn open(mut s: fax.app.State) -> bool {
+    if s.composer.composer is .Some(_) { return false }
+    let c = fax.compose.Composer.new(s.signatures.store, s.signatures.account)
+    c.set_aliases(s.signatures.store, s.composer.aliases)
+    c.editor.style(s.palette())
+    s.composer.composer = .Some(c)
+    s.composer.number += 1
+    s.composer.answer = .None
+    s.composer.sending = false
+    s.composer.unmodified_link = false
+    true
+}
+
+/// Change the open composer.
+pub fn with(mut s: fax.app.State, change: (mut fax.compose.Composer) -> ()) {
+    let .Some(c) = move s.composer.composer.take() else { return }
+    change(mut c)
+    s.composer.composer = .Some(move c)
+}
+
+pub fn open_new(mut s: fax.app.State) -> bool { open(mut s) }
+
+/// Open a composer from a link. The user did not write it, so an unchanged one leaves no draft.
+pub fn open_link(mut s: fax.app.State, fields: fax.compose.Prefill) -> bool {
+    if !open(mut s) { return false }
+    with(mut s) { mut c => c.prefill(fields) }
+    s.composer.unmodified_link = true
+    true
+}
+
+/// Open a composer with a message of another app. A shared file is content: a close saves a draft.
+fn open_message(mut s: fax.app.State, m: fax.external.Message) {
+    if !open_link(mut s, m.fields) { return }
+    with(mut s) { mut c =>
+        if !m.files.is_empty() { c.add_files(m.files) }
+        if m.note is .Some(_) { c.note = m.note.clone() }
+    }
+}
+
+pub fn open_draft(mut s: fax.app.State, d: Draft) -> bool {
+    if !open(mut s) { return false }
+    let store = s.signatures.store.clone()
+    with(mut s) { mut c => c.open_draft(store, d.content, d.files, d.answer is .Some(_)) }
+    s.composer.answer = d.answer.clone()
+    true
+}
+
+/// Give the keys to a composer that another feature opened.
+pub fn show(mut s: fax.app.State, mut cmds: ui.Cmds<fax.app.Msg>) needs { fax.app.World } { settle(mut s, mut cmds, s.composer.number, .None, true) }
+
+/// Close the composer. It saves nothing.
+pub fn finish(mut s: fax.app.State) {
+    s.composer.composer = .None
+    s.composer.answer = .None
+    s.composer.sending = false
+}
+
+/// Ask for the message as it is now. It comes to `fax.compose_hooks.snapshot`.
+pub fn snapshot(mut s: fax.app.State) { with(mut s) { mut c => c.editor.ask(.Save) } }
+
+/// Send at the time `at`. The finished message comes to `fax.compose_hooks.finished`.
+pub fn schedule(mut s: fax.app.State, at: i64) { send(mut s, .Some(at)) }
+
+fn send(mut s: fax.app.State, at: Option<i64>) { with(mut s) { mut c => if c.send_at(at) { c.editor.ask(.Send) } } }
+
+fn letter(s: fax.app.State, message: fax.compose.Outgoing) -> fax.send.Letter {
+    fax.send.Letter { owner: .Composer, message: message.clone(), answer: s.composer.answer.clone() }
+}
+
+pub fn update(mut s: fax.app.State, m: Msg, mut cmds: ui.Cmds<fax.app.Msg>) needs { fax.app.World } {
+    let number = s.composer.number
+    let before: Option<Place> = if s.composer.composer is .Some(c) { .Some(place(c)) } else { .None }
+    let store = s.signatures.store.clone()
+    let demo = s.is_demo()
+    // The focus goes to its place again, also when it is the same.
+    let again = false
+    match m {
+        .Open => match s.external.message.take() { .Some(m) => open_message(mut s, m), .None => { let _ = open_new(mut s) } }
+        .Close => with(mut s) { mut c => c.events.push(.Close) }
+        .Draft(d) => { let _ = open_draft(mut s, d) }
+        .Focus(at) => {
+            with(mut s) { mut c => c.focus = at }
+            fax.editor_view.app_has_keys(mut s)
+            before = if s.composer.composer is .Some(c) { .Some(place(c)) } else { .None }
+        }
+        .Blur(field) => with(mut s) { mut c => c.blur_address(field) }
+        .Address { field, text } => {
+            let found = s.composer.contacts.clone()
+            with(mut s) { mut c => c.edit_address(field, text.replace("\n", ", ")) { query => search(found, query) } }
+        }
+        .Enter(field) => with(mut s) { mut c => c.enter_address(field) }
+        .Accept(field) => with(mut s) { mut c => if !c.accept(field) { c.tab(false) } }
+        .Suggestion { field, at } => {
+            with(mut s) { mut c =>
+                if c.popup is .Some(p) { c.popup = .Some(fax.compose.Popup { selected: at, ..p.clone() }) }
+                let _ = c.accept(field)
+                c.focus = .Field(field)
+            }
+            again = true
+        }
+        .Select { field, down } => with(mut s) { mut c => { let _ = c.move_selection(field, down) } }
+        .Backspace(field) => with(mut s) { mut c => { let _ = c.remove_last_chip(field) } }
+        .Show(field) => with(mut s) { mut c => c.show(field) }
+        .Subject(text) => with(mut s) { mut c => c.edit_subject(text) }
+        .Tab { back } => with(mut s) { mut c => c.tab(back) }
+        .Escape => with(mut s) { mut c => c.escape() }
+        .Send => send(mut s, .None)
+        .Later => with(mut s) { mut c => c.events.push(.Later) }
+        .Discard => with(mut s) { mut c => c.discard() }
+        .Confirm => with(mut s) { mut c => c.confirm() }
+        .Decline => with(mut s) { mut c => c.decline() }
+        .ToBody => { with(mut s) { mut c => c.close_popups() }; again = true }
+        .LinkText(text) => with(mut s) { mut c => if c.link is .Some(_) { c.link = .Some(text.clone()) } }
+        .LinkEnter => with(mut s) { mut c =>
+            let url = c.link.take() ?? ""
+            c.editor.set_link(url.trim())
+            c.focus = .Body
+        }
+        .From => with(mut s) { mut c => c.toggle_from() }
+        .PickFrom(at) => with(mut s) { mut c => c.pick_from(store, at) }
+        .Signatures => with(mut s) { mut c => c.toggle_signatures(store) }
+        .PickSignature(at) => with(mut s) { mut c => c.pick_signature(store, at) }
+        .ToggleSignature => with(mut s) { mut c => c.editor.toggle_signature() }
+        .ToggleQuote => with(mut s) { mut c => c.editor.toggle_quote() }
+        .ListKey(key) => with(mut s) { mut c =>
+            if c.signature_menu is .Some(_) { c.key_in_signature_menu(store, key) } else { c.key_in_from_list(store, key) }
+        }
+        .Templates => { fax.template_ui.start(mut s); with(mut s) { mut c => c.toggle_templates() } }
+        .Insert(t) => with(mut s) { mut c => c.insert_template(t.subject); c.editor.insert(t.body) }
+        .Attach => if demo { with(mut s) { mut c => c.add_files(fax.demo.attachable()) } } else if s.composer.composer is .Some(_) { s.editors.attach = .Some(.Compose) }
+        .RemoveFile(at) => with(mut s) { mut c => c.remove_file(at) }
+        .PreviewFile(at) => with(mut s) { mut c => c.focus = .File(at); c.events.push(.Preview(at)) }
+        .PreviewFiles => with(mut s) { mut c => c.preview_files() }
+    }
+    settle(mut s, mut cmds, number, before, again)
+}
+
+/// Do what the composer reported, and move the focus where it wants it.
+fn settle(mut s: fax.app.State, mut cmds: ui.Cmds<fax.app.Msg>, number: u64, before: Option<Place>, again: bool) needs { fax.app.World } {
+    let events: Vec<fax.compose.ComposerEvent> = []
+    with(mut s) { mut c => events = std.mem.take(mut c.events) }
+    for e in events {
+        match e {
+            .Send(message) => finished(mut s, message, .None)
+            .Schedule(message, at) => finished(mut s, message, .Some(at))
+            .Later => fax.compose_hooks.later(mut s, .Composer)
+            .Close => if s.composer.unmodified_link { finish(mut s) } else { fax.compose_hooks.closes(mut s, .Composer) }
+            .Changed => { s.composer.unmodified_link = false; fax.compose_hooks.edited(mut s, .Composer) }
+            .Preview(at) => fax.attach_preview.show(mut s, .Composer, at)
+            .Discard => fax.compose_hooks.discarded(mut s)
+            .Resolve(how) => fax.compose_hooks.resolved(mut s, how)
+        }
+    }
+    let .Some(c) = s.composer.composer else {
+        if before is .Some(_) { fax.editor_view.to_app(mut s); cmds.focus(ui.NO_KEY) }
+        return
+    }
+    let now = place(c)
+    if !again && number == s.composer.number && before == .Some(now) { return }
+    if now == (Place { focus: .Body, link: false, list: false, templates: false }) { fax.editor_view.focus(mut s, .Compose); cmds.focus(ui.NO_KEY); return }
+    fax.editor_view.to_app(mut s)
+    cmds.focus(now.id())
+}
+
+fn finished(mut s: fax.app.State, message: fax.compose.Outgoing, at: Option<i64>) needs { fax.app.World } {
+    if s.composer.sending || !s.signed_in() { return }
+    s.composer.sending = true
+    fax.compose_hooks.finished(mut s, letter(s, message), at)
+}
+
+fn search(contacts: Option<fax.contacts.Contacts>, query: str) -> Vec<fax.compose.Recipient> {
+    let out: Vec<fax.compose.Recipient> = []
+    if contacts is .Some(book) { for c in book.search(query, 6) { out.push(fax.compose.Recipient { name: c.name.clone(), email: c.email.clone() }) } }
+    out
+}
+
+/// The page of the body told something.
+pub fn told(mut s: fax.app.State, t: fax.editor.Told, mut cmds: ui.Cmds<fax.app.Msg>) needs { fax.app.World } {
+    let number = s.composer.number
+    let before: Option<Place> = if s.composer.composer is .Some(c) { .Some(place(c)) } else { .None }
+    match t {
+        .Edited => with(mut s) { mut c => c.events.push(.Changed) }
+        .Focused => { with(mut s) { mut c => c.focus = .Body }; before = if s.composer.composer is .Some(c) { .Some(place(c)) } else { .None }; cmds.focus(ui.NO_KEY) }
+        .Escape => with(mut s) { mut c => c.escape() }
+        .Tab(delta) => with(mut s) { mut c => c.tab(delta < 0) }
+        .Link(url) => with(mut s) { mut c => c.link = .Some(url.clone() ?? "") }
+        .Output(parts) => with(mut s) { mut c => c.output(parts) }
+        .Snapshot(parts) => {
+            let message: Option<fax.compose.Outgoing> = .None
+            let empty = false
+            with(mut s) { mut c => message = .Some(c.outgoing(parts)); empty = !c.has_content() }
+            if message is .Some(m) { fax.compose_hooks.snapshot(mut s, letter(s, m), empty) }
+        }
+        .Body(text) => fax.template_ui.take_body(mut s, text)
+        .Command { key, shift } => { if command(key, shift) is .Some(m) { update(mut s, m, mut cmds) }; return }
+        .Files(paths) => { let demo = s.is_demo(); with(mut s) { mut c => c.attach_paths(paths, demo) } }
+    }
+    settle(mut s, mut cmds, number, before, false)
+}
+
+/// Refresh the contacts once a day from the mail that the user sent. A saved book works at once.
+pub fn load_contacts(mut s: fax.app.State) needs { fax.app.World } {
+    if s.is_demo() || !s.session.on || s.me.is_empty() || s.composer.refreshing { return }
+    let after: Option<u64> = .None
+    if s.composer.contacts is .Some(book) {
+        if !book.due(fax.dates.now().to_u64()) { return }
+        after = book.refreshed()
+    }
+    s.composer.refreshing = true
+    s.work.push(.Contacts { me: s.me.clone(), after })
+}
+
+pub fn take_contacts(mut s: fax.app.State, newer: fax.contacts.Contacts, until: Option<u64>) needs { fax.app.World } {
+    let now = fax.dates.now().to_u64()
+    s.composer.refreshing = false
+    let book = match s.composer.contacts.clone() { .Some(old) => { let b = old.clone(); b.merge(newer); b }, .None => newer.clone() }
+    // A refresh that had too much to read reaches only to `until`.
+    book.set_refreshed(until ?? now, now)
+    book.save(s.session.account)
+    s.composer.contacts = .Some(book)
+}
+
+/// The send-as addresses arrived. The default one gives the signature, and the primary one the
+/// name of the account.
+pub fn take_aliases(mut s: fax.app.State, aliases: Vec<fax.gmail.Alias>) {
+    s.name = if fax.gmail.primary_alias(aliases) is .Some(a) { a.name.clone() } else { "" }
+    s.composer.aliases = aliases.clone()
+    let html: Option<str> = if fax.gmail.default_alias(aliases) is .Some(a) { a.signature.clone() } else { .None }
+    s.signatures.account = if html is .Some(h) { .Some(fax.signature.Signature.new(h)) } else { .None }
+    let (store, account) = (s.signatures.store.clone(), s.signatures.account.clone())
+    with(mut s) { mut c =>
+        c.set_aliases(store, aliases)
+        c.set_signature(store, account)
+    }
+    fax.reply_ui.signature_arrived(mut s)
+}
+
+/// Another account, or none: forget all.
+pub fn forget(mut s: fax.app.State) { s.composer = Part { number: s.composer.number } }
+
+pub fn close(mut s: fax.app.State) -> bool {
+    let was = s.composer.composer is .Some(_)
+    with(mut s) { mut c => c.events.push(.Close) }
+    was
+}
+
+/// The keys while no dialog is open and a list shows.
+pub fn keys(s: fax.app.State, mut v: ui.View<fax.app.Msg>) {
+    if s.composer.composer is .None { v.key(.Char { ch: 'c' }, ui.Mods {}, .Composer(.Open)) }
+}

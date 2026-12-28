@@ -1,0 +1,638 @@
+/// Sync of smart filters across machines, through records in the Gmail account of the user. It is
+/// off by default.
+///
+/// A record is one message that Fax puts into the mailbox with `messages.insert`. It has the user
+/// label `Fax/Smart filters` and no other label. Its body is a short text for people and the JSON
+/// of the filters: names, descriptions, example ids, actions and modes. It has no mail text.
+///
+/// The label is for discovery only and gives no trust: a Gmail filter of the user, the user, or
+/// another client can put it on any message. A message is a candidate only if it has the label and
+/// parses strictly as a record. A machine makes no remote revision active on its own. It shows
+/// each revision that it did not write as a difference to its local filters, and the user accepts
+/// or declines it. The `prev` ids and hashes only order the revisions and find two heads. They
+/// give no trust either.
+///
+/// When the records do not form one chain from the record that this machine knows, when a
+/// candidate does not parse, or when the known record is missing, Fax changes no setting, trashes
+/// no message and writes no record. Fax trashes only a record that this machine wrote or accepted
+/// and that a new record replaces. Mail is trashed, never deleted.
+namespace fax.smart_sync
+
+/// The Gmail label of the records.
+pub const LABEL: str = "Fax/Smart filters"
+const SUBJECT: str = "Fax smart filters (settings, do not reply)"
+/// Fax reads at most this number of candidates. More make the state unclear.
+pub const MAX_RECORDS: u64 = 5
+const BEGIN: str = "-----BEGIN FAX RECORD-----"
+const END: str = "-----END FAX RECORD-----"
+const VERSION: u32 = 1
+
+// ---- the record ----
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct SharedExample {
+    pub thread_id: str
+    pub message_id: str
+    pub matches: bool
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct SharedActions {
+    pub label: Option<str> = .None
+    pub star: bool
+    pub skip_inbox: bool
+    pub mark_read: bool
+}
+
+/// A smart filter as a record has it: what the user set, and nothing that only this machine knows.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Shared {
+    pub id: u32
+    pub name: str
+    pub description: str
+    pub examples: Vec<SharedExample>
+    pub actions: SharedActions
+    pub mode: fax.smart.Mode
+}
+
+fn shared_one(f: fax.smart.SmartFilter) -> Shared {
+    let a = f.actions
+    Shared {
+        id: f.id, name: f.name.clone(), description: f.description.clone(), mode: f.mode,
+        examples: f.examples.map(|e: fax.smart.Example| -> SharedExample {
+            SharedExample { thread_id: e.thread_id.clone(), message_id: e.message_id.clone(), matches: e.matches }
+        }),
+        actions: SharedActions { label: a.label.clone(), star: a.star, skip_inbox: a.skip_inbox, mark_read: a.mark_read },
+    }
+}
+
+/// The filter can hide mail.
+pub fn Shared.hides(s: Shared) -> bool { s.actions.skip_inbox || s.actions.mark_read }
+
+pub fn shared(filters: Vec<fax.smart.SmartFilter>) -> Vec<Shared> { filters.map(shared_one) }
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Prev { pub id: str, pub hash: str }
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Record {
+    pub version: u32
+    /// Random, 32 hex digits.
+    pub id: str
+    /// The records that this one replaces.
+    pub prev: Vec<Prev>
+    /// Unix seconds.
+    pub time: i64
+    pub filters: Vec<Shared>
+}
+
+fn is_hex(text: str, len: u64) -> bool {
+    if text.len() != len { return false }
+    for i in 0..len { let b = text.byte(i); if !fax.text.is_digit(b) && !(b >= 'a' && b <= 'f') { return false } }
+    true
+}
+
+/// A Gmail id: letters, digits, `_` and `-`.
+fn plain_id(text: str) -> bool {
+    if text.is_empty() || text.len() > 64 { return false }
+    for i in 0..text.len() { let b = text.byte(i); if !fax.text.is_alnum(b) && b != '_' && b != '-' { return false } }
+    true
+}
+
+fn hash_of(json: str) -> str { std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(json))) }
+
+/// The record has the format and the limits of the local file.
+fn valid(record: Record) -> bool {
+    if record.version != VERSION || !is_hex(record.id, 32) || record.prev.len() > MAX_RECORDS { return false }
+    for p in record.prev { if !is_hex(p.id, 32) || !is_hex(p.hash, 64) { return false } }
+    if record.filters.len() > fax.smart.MAX_FILTERS { return false }
+    let ids: Vec<u32> = []
+    for f in record.filters {
+        if f.id == 0 || ids.contains(f.id) { return false }
+        ids.push(f.id)
+        if f.name.is_empty() || fax.smart.clean(f.name, fax.smart.NAME_CHARS) != f.name { return false }
+        if f.description.is_empty() || fax.smart.clean(f.description, fax.smart.DESCRIPTION_CHARS) != f.description { return false }
+        if f.examples.len() > fax.smart.MAX_EXAMPLES { return false }
+        for e in f.examples { if !plain_id(e.thread_id) || !plain_id(e.message_id) { return false } }
+        if f.actions.label is .Some(label) && !plain_id(label) { return false }
+    }
+    true
+}
+
+/// The body of the message of a record, and the hash of its JSON.
+pub fn body(record: Record) -> (str, str) {
+    let json = std.json.encode(record)
+    let text: str = "This message holds the smart filters of Fax, so that Fax on your other Macs can use them. Fax made it. It is not mail.\n"
+    text.push("To remove it, turn off sync in Fax, or delete this message and the label \"$LABEL\" in Gmail.\n\n$BEGIN\n$json\n$END\n")
+    (text, hash_of(json))
+}
+
+/// A record and the hash of its JSON, only if the body parses strictly.
+pub fn parse(body: str) -> Option<(Record, str)> {
+    let start = fax.text.find(body, BEGIN, 0)? + BEGIN.len()
+    let end = fax.text.find(body, END, start)?
+    let json = body[start..end].trim()
+    let decoded: Option<Record> = try std.json.decode<Record>(json)
+    let record = decoded?
+    if valid(record) { .Some((record, hash_of(json))) } else { .None }
+}
+
+// ---- the mailbox ----
+
+/// A message with the label of the records.
+pub struct Stored {
+    pub id: str
+    pub labels: Vec<str>
+    pub body: str
+}
+
+/// The Gmail requests of the sync. The tests and demo mode use `Mailbox.Memory`.
+pub service Mailbox {
+    /// The ids of the messages with the label, without spam and trash.
+    fn list() -> Vec<str> fails { fax.net.Error }
+    fn get(id: str) -> Stored fails { fax.net.Error }
+    /// Puts a new record into the mailbox, with the label. The result is its id.
+    fn insert(body: str) -> str fails { fax.net.Error }
+    /// Moves a message to the trash. It deletes nothing.
+    fn trash(id: str) fails { fax.net.Error }
+    fn delete_label() fails { fax.net.Error }
+}
+
+/// A record that a machine can read: a message with the label that parses.
+@derive(Eq, Show)
+pub struct Candidate {
+    pub message: str
+    pub record: Record
+    pub hash: str
+}
+
+/// A record that this machine knows: the last one that it wrote or accepted.
+@derive(Eq, Show, std.Json)
+pub struct Known { pub id: str, pub hash: str }
+
+pub fn known_of(c: Candidate) -> Known { Known { id: c.record.id.clone(), hash: c.hash.clone() } }
+
+/// A record that this machine wrote or accepted, and its message.
+@derive(Eq, Show, std.Json)
+pub struct Own { pub id: str, pub message: str }
+
+/// The sync state of this machine.
+@derive(Eq, Show, std.Json)
+pub struct SyncState {
+    pub on: bool = false
+    pub known: Option<Known> = .None
+    /// The filters of the known record, to find the local changes that are not written and the
+    /// remote changes.
+    pub base: Vec<Shared> = []
+    pub own: Vec<Own> = []
+    /// Messages that the user declined. Fax does not read them again.
+    pub declined: Vec<str> = []
+}
+
+/// The file `smart_sync.json`. Without a path, as in demo mode and in tests, nothing goes to disk.
+pub struct SyncStore {
+    pub state: SyncState = SyncState {}
+    path: Option<str> = .None
+}
+
+pub fn load(account: fax.accounts.Account) -> SyncStore needs { std.sys.Fs, std.sys.Env } {
+    load_from(std.path.join(account.dir(), "smart_sync.json"))
+}
+
+/// A broken file gives sync off.
+fn load_from(path: str) -> SyncStore needs { std.sys.Fs } {
+    let state: Option<SyncState> = try std.json.decode<SyncState>(fax.os.read(path) ?? "")
+    SyncStore { state: state ?? SyncState {}, path: .Some(path.clone()) }
+}
+
+pub fn SyncStore.save(s: SyncStore) needs { std.sys.Fs } {
+    if s.path is .Some(path) { fax.os.write_private(path, std.bytes.of_str(std.json.encode(s.state))) ?? () }
+}
+
+/// Deletes the file at sign-out. The state belongs to the account.
+pub fn SyncStore.delete(s: SyncStore) needs { std.sys.Fs } {
+    if s.path is .Some(path) { std.sys.Fs.remove(path) ?? () }
+}
+
+/// The candidates in the mailbox, and the messages with the label that do not parse. A message in
+/// the inbox is not a candidate. Declined messages are left out.
+fn read(mut state: SyncState) -> (Vec<Candidate>, Vec<str>) needs { Mailbox } fails { fax.net.Error } {
+    let ids = Mailbox.list()?
+    // A record that is not in the mailbox now cannot be trashed.
+    state.own.retain(|own: Own| -> bool { ids.contains(own.message) })
+    let candidates: Vec<Candidate> = []
+    let broken: Vec<str> = []
+    for i in 0..ids.len() {
+        let id = ids[i].clone()
+        if state.declined.contains(id) { continue }
+        if i >= MAX_RECORDS {
+            broken.push(id)
+            continue
+        }
+        let stored = Mailbox.get(id)?
+        let elsewhere = false
+        for label in stored.labels { if fax.text.one_of(label, [fax.gmail.INBOX, fax.gmail.SPAM, fax.gmail.TRASH, fax.gmail.DRAFT]) { elsewhere = true } }
+        if elsewhere { continue }
+        match parse(stored.body) {
+            .Some((record, hash)) => candidates.push(Candidate { message: id, record: record.clone(), hash: hash.clone() }),
+            .None => broken.push(id),
+        }
+    }
+    (candidates, broken)
+}
+
+/// What the candidates mean for this machine.
+@derive(Eq, Show)
+enum Found {
+    /// No record, and none known: this machine can write the first.
+    Nothing,
+    /// The head is the known record.
+    Same(Known),
+    /// The head comes from this machine, after the known record.
+    Mine(Candidate),
+    /// One head that this machine did not write. The user must review it.
+    Review(Candidate),
+    /// Two heads, a candidate that does not parse, or the known record is missing. Fax changes
+    /// nothing until the user decides.
+    Unclear { candidates: Vec<Candidate>, broken: Vec<str> },
+}
+
+/// The index of the candidate with the record `id`.
+fn at(candidates: Vec<Candidate>, id: str) -> Option<u64> { candidates.find_index(|c: Candidate| -> bool { c.record.id == id }) }
+
+/// The head descends from the known record: the record itself, or a record whose `prev` has the id
+/// and the hash of the known record.
+fn descends(head: Candidate, candidates: Vec<Candidate>, known: Known) -> bool {
+    let stack: Vec<Candidate> = [head.clone()]
+    let seen: Vec<str> = []
+    while !stack.is_empty() {
+        let .Some(c) = stack.try_pop() else { break }
+        if c.record.id == known.id { return c.hash == known.hash }
+        if seen.contains(c.record.id) { continue }
+        seen.push(c.record.id.clone())
+        for prev in c.record.prev {
+            if prev.id == known.id && prev.hash == known.hash { return true }
+            if at(candidates, prev.id) is .Some(i) { stack.push(candidates[i].clone()) }
+        }
+    }
+    false
+}
+
+/// Each record id is there once, and each `prev` has the hash of its record.
+fn linked(candidates: Vec<Candidate>) -> bool {
+    for i in 0..candidates.len() {
+        if at(candidates, candidates[i].record.id) != .Some(i) { return false }
+        for prev in candidates[i].record.prev {
+            if at(candidates, prev.id) is .Some(parent) && candidates[parent].hash != prev.hash { return false }
+        }
+    }
+    true
+}
+
+/// The candidates that no other candidate replaces.
+fn heads(candidates: Vec<Candidate>) -> Vec<Candidate> {
+    candidates.filter(|c: Candidate| -> bool {
+        for other in candidates { for prev in other.record.prev { if prev.id == c.record.id { return false } } }
+        true
+    })
+}
+
+fn assess(state: SyncState, candidates: Vec<Candidate>, broken: Vec<str>) -> Found {
+    if candidates.is_empty() && broken.is_empty() && state.known is .None { return .Nothing }
+    let unclear = Found.Unclear { candidates: candidates.clone(), broken: broken.clone() }
+    let top = heads(candidates)
+    if !broken.is_empty() || top.len() != 1 || !linked(candidates) { return unclear }
+    let head = top[0].clone()
+    let .Some(known) = state.known else { return .Review(head) }
+    if known_of(head) == known { return .Same(known.clone()) }
+    if !descends(head, candidates, known) { return unclear }
+    for own in state.own { if own.id == head.record.id { return .Mine(head) } }
+    .Review(head)
+}
+
+// ---- the difference and the merge ----
+
+@derive(Copy, Eq, Show)
+pub enum Side { Here, There }
+
+/// A filter that the record changed, against the base. `.None` is no filter.
+@derive(Eq, Show)
+pub struct Change {
+    pub id: u32
+    pub here: Option<Shared>
+    pub there: Option<Shared>
+    /// This machine changed the filter too, in another way. The user chooses.
+    pub conflict: bool
+}
+
+fn find(filters: Vec<Shared>, id: u32) -> Option<Shared> {
+    for f in filters { if f.id == id { return .Some(f.clone()) } }
+    .None
+}
+
+/// The ids of `here`, then those of `there` that `here` does not have.
+fn all_ids(here: Vec<Shared>, there: Vec<Shared>) -> Vec<u32> {
+    let ids: Vec<u32> = []
+    for f in here { ids.push(f.id) }
+    for f in there { if find(here, f.id) is .None { ids.push(f.id) } }
+    ids
+}
+
+/// The filters that the record `there` changed against `base`, the filters of the record that this
+/// machine knows. A filter that only this machine changed is not a change of the record.
+pub fn changes(base: Vec<Shared>, here: Vec<Shared>, there: Vec<Shared>) -> Vec<Change> {
+    let out: Vec<Change> = []
+    for id in all_ids(here, there) {
+        let old = find(base, id)
+        let h = find(here, id)
+        let t = find(there, id)
+        if h != t && t != old { out.push(Change { id, conflict: h != old, here: h, there: t }) }
+    }
+    out
+}
+
+/// The filters after the merge of `there`. A conflict needs a choice, else `.None`.
+pub fn merge(base: Vec<Shared>, here: Vec<Shared>, there: Vec<Shared>, choices: std.Map<u32, Side>) -> Option<Vec<Shared>> {
+    let list = changes(base, here, there)
+    let merged: Vec<Shared> = []
+    for id in all_ids(here, there) {
+        let pick = find(here, id)
+        for c in list {
+            if c.id != id { continue }
+            let side: Option<Side> = if c.conflict { try choices.get(id) } else { .Some(.There) }
+            if side? == .There { pick = c.there.clone() }
+        }
+        if pick is .Some(f) { merged.push(f.clone()) }
+    }
+    .Some(merged)
+}
+
+/// The local filters after a merge. A filter that changed gets a new revision, and a filter that
+/// got its hiding actions from the record waits for the user to confirm them in the editor.
+pub fn apply(local: Vec<fax.smart.SmartFilter>, merged: Vec<Shared>) -> Vec<fax.smart.SmartFilter> {
+    let out: Vec<fax.smart.SmartFilter> = []
+    for s in merged {
+        let i = local.find_index(|f: fax.smart.SmartFilter| -> bool { f.id == s.id })
+        if i is .Some(n) && shared_one(local[n]) == s {
+            out.push(local[n].clone())
+            continue
+        }
+        let filter = if i is .Some(n) { local[n].clone() } else { fax.smart.new(s.id, s.name, s.description) }
+        let examples = s.examples.map(|e: SharedExample| -> fax.smart.Example {
+            fax.smart.Example { thread_id: e.thread_id.clone(), message_id: e.message_id.clone(), matches: e.matches }
+        })
+        let a = s.actions
+        let actions = fax.smart.Actions { label: a.label.clone(), star: a.star, skip_inbox: a.skip_inbox, mark_read: a.mark_read }
+        if i is .Some(_) && (filter.description != s.description || filter.examples != examples) { filter.revision += 1 }
+        if s.hides() && (i is .None || filter.actions != actions) { filter.unconfirmed = true }
+        filter.name = s.name.clone()
+        filter.description = s.description.clone()
+        filter.examples = examples
+        filter.actions = actions
+        filter.mode = s.mode
+        out.push(filter)
+    }
+    out
+}
+
+// ---- the steps ----
+
+fn new_id() -> str needs { std.sys.Random } fails { fax.net.Error } {
+    let bytes: Option<Vec<u8>> = try std.sys.Random.bytes(16)
+    let .Some(found) = bytes else { fail .Other("macOS gave no random bytes") }
+    std.text.to_hex(found)
+}
+
+/// A new record with a random id that replaces `replaces`.
+pub fn new_record(replaces: Vec<Known>, time: i64, filters: Vec<Shared>) -> Record needs { std.sys.Random } fails { fax.net.Error } {
+    let prev = replaces.map(|k: Known| -> Prev { Prev { id: k.id.clone(), hash: k.hash.clone() } })
+    Record { version: VERSION, id: new_id()?, prev, time, filters: filters.clone() }
+}
+
+/// Writes the filters of this machine as a new record that replaces `replaces`. Then trashes the
+/// replaced records that this machine wrote or accepted.
+fn write(mut state: SyncState, here: Vec<Shared>, replaces: Vec<Known>, time: i64) needs { Mailbox, std.sys.Random } fails { fax.net.Error } {
+    let record = new_record(replaces, time, here)?
+    let (text, hash) = body(record)
+    let own: Vec<Own> = [Own { id: record.id.clone(), message: Mailbox.insert(text)? }]
+    for old in state.own {
+        let replaced = false
+        for k in replaces { if k.id == old.id { replaced = true } }
+        if !replaced || (try Mailbox.trash(old.message)) is .Err(_) { own.push(old.clone()) }
+    }
+    state.own = own
+    state.known = .Some(Known { id: record.id.clone(), hash })
+    state.base = here.clone()
+}
+
+/// What a sync step leaves for the user.
+@derive(Eq, Show)
+pub enum Outcome {
+    Off,
+    Synced,
+    Review(Candidate),
+    Unclear { candidates: Vec<Candidate>, broken: Vec<str> },
+}
+
+/// Reads the records. Writes the local filters when this machine has the head and changed them.
+/// Leaves each other case to the user.
+pub fn step(mut state: SyncState, here: Vec<Shared>, time: i64) -> Outcome needs { Mailbox, std.sys.Random } fails { fax.net.Error } {
+    if !state.on { return .Off }
+    let (candidates, broken) = read(mut state)?
+    match assess(state, candidates, broken) {
+        .Nothing => write(mut state, here, [], time)?,
+        .Same(known) => if here != state.base { write(mut state, here, [known.clone()], time)? },
+        .Mine(head) => {
+            state.known = .Some(known_of(head))
+            state.base = head.record.filters.clone()
+            if here != state.base { write(mut state, here, [known_of(head)], time)? }
+        }
+        .Review(candidate) => return .Review(candidate.clone()),
+        .Unclear { candidates: list, broken: bad } => return .Unclear { candidates: list.clone(), broken: bad.clone() },
+    }
+    .Synced
+}
+
+/// The user accepted `candidate`. The result is the filters of this machine after the merge. When
+/// they differ from the record, or when the record is not after the known record, Fax writes a new
+/// record that replaces both.
+pub fn accept(mut state: SyncState, here: Vec<Shared>, candidate: Candidate, choices: std.Map<u32, Side>, time: i64) -> Vec<Shared>
+    needs { Mailbox, std.sys.Random } fails { fax.net.Error } {
+    let there = candidate.record.filters.clone()
+    let .Some(merged) = merge(state.base, here, there, choices) else { fail .Other("Choose a version for each filter that both Macs changed.") }
+    let accepted = known_of(candidate)
+    let replaces: Vec<Known> = [accepted.clone()]
+    let follows = true
+    if state.known is .Some(k) {
+        follows = candidate.record.prev.contains(Prev { id: k.id.clone(), hash: k.hash.clone() })
+        if !follows { replaces.push(k.clone()) }
+    }
+    state.own.push(Own { id: candidate.record.id.clone(), message: candidate.message.clone() })
+    state.known = .Some(accepted)
+    state.base = there.clone()
+    if merged != there || !follows { write(mut state, merged, replaces, time)? }
+    merged
+}
+
+/// The user declined the message. Fax does not read it again, and does not trash it.
+pub fn decline(mut state: SyncState, message: str) {
+    if !state.declined.contains(message) { state.declined.push(message.clone()) }
+}
+
+/// What "Turn off sync" does: the records that this machine wrote or accepted go to the trash, and
+/// the label goes only when no other message has it.
+@derive(Eq, Show)
+pub struct TurnOff {
+    pub trash: Vec<str>
+    pub delete_label: bool
+}
+
+pub fn turn_off_plan(state: SyncState) -> TurnOff needs { Mailbox } fails { fax.net.Error } {
+    let ids = Mailbox.list()?
+    let trash: Vec<str> = []
+    for id in ids { for own in state.own { if own.message == id { trash.push(id.clone()); break } } }
+    TurnOff { delete_label: !ids.is_empty() && trash.len() == ids.len(), trash }
+}
+
+pub fn turn_off(mut state: SyncState, plan: TurnOff) needs { Mailbox } fails { fax.net.Error } {
+    for id in plan.trash { Mailbox.trash(id)? }
+    if plan.delete_label { Mailbox.delete_label()? }
+    state = SyncState {}
+}
+
+// ---- the mailboxes ----
+
+/// The date of `t` as RFC 2822 has it.
+fn mail_date(t: std.time.Timestamp) -> str {
+    let d = std.time.utc(t)
+    let day = std.time.weekday_short(std.time.weekday(d.date))
+    "$day, ${d.date.day.to_u64()} ${std.time.month_short(d.date.month)} ${d.date.year} ${std.time.format_time(d.time)} +0000"
+}
+
+/// A plain-text message from and to the user. The body is base64, so that Gmail keeps the JSON as
+/// it is.
+fn rfc822(me: str, body: str, date: str) -> str {
+    let encoded = std.enc.base64_str(std.bytes.of_str(body), .Standard)
+    let out: str = "From: $me\r\nTo: $me\r\nSubject: $SUBJECT\r\nDate: $date\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n"
+    let start: u64 = 0
+    while start < encoded.len() {
+        let end = std.num.min(start + 76, encoded.len())
+        out.push("${encoded[start..end]}\r\n")
+        start = end
+    }
+    out
+}
+
+fn cached(label: std.sync.Shared<std.sync.Mutex<Option<str>>>) -> Option<str> {
+    std.sync.Shared.with_mutex<Option<str>, Option<str>>(label, |mut l: Option<str>| -> Option<str> { l.clone() })
+}
+
+fn set_cached(label: std.sync.Shared<std.sync.Mutex<Option<str>>>, id: Option<str>) {
+    std.sync.Shared.with_mutex<Option<str>, ()>(label, |mut l: Option<str>| -> () { l = id.clone() })
+}
+
+/// The records in Gmail. `me` is the address of the user: the sender and the recipient of a record.
+/// `label` is the id of the label, once it exists. The app keeps it between steps.
+pub layer Mailbox.Gmail(gmail: fax.gmail.Gmail, me: str, label: std.sync.Shared<std.sync.Mutex<Option<str>>>): Mailbox
+    needs { fax.os.Http, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    fn list() -> Vec<str> fails { fax.net.Error } {
+        match cached(label) { .Some(id) => gmail.messages_with_label(id, MAX_RECORDS + 1)?, .None => [] }
+    }
+    fn get(id: str) -> Stored fails { fax.net.Error } {
+        let message = gmail.message(id)?
+        Stored { id: id.clone(), labels: message.label_ids.clone(), body: message.body.clone() }
+    }
+    fn insert(body: str) -> str fails { fax.net.Error } {
+        let known = cached(label)
+        let id = known ?? gmail.create_label(LABEL, .None)?.id
+        set_cached(label, .Some(id.clone()))
+        gmail.insert_message(rfc822(me, body, mail_date(std.sys.Clock.wall())), [id])?
+    }
+    fn trash(id: str) fails { fax.net.Error } { gmail.trash_message(id)? }
+    fn delete_label() fails { fax.net.Error } {
+        let .Some(id) = cached(label) else { return }
+        set_cached(label, .None)
+        gmail.delete_label(id)?
+    }
+}
+
+/// What the tests and demo mode do with `Mailbox.Memory`.
+pub shareable service MemoryBox {
+    /// Puts a message into the box, as another machine or a mail would.
+    fn put(labels: Vec<str>, body: str) -> str
+    fn ids() -> Vec<str>
+    fn trashed() -> Vec<str>
+    fn has_label() -> bool
+    /// All that the box has. Demo mode keeps it between two runs.
+    fn contents() -> Memory
+    fn fill(m: Memory)
+}
+
+pub struct Memory { pub messages: Vec<Stored> = [], trashed: Vec<str> = [], label: bool = false, next: u32 = 0 }
+
+/// The id of the label in `Mailbox.Memory`.
+pub const MEMORY_LABEL: str = "Label_sync"
+
+pub fn Memory.put(mut m: Memory, labels: Vec<str>, body: str) -> str {
+    m.next += 1
+    let id = "sync-${m.next}"
+    if labels.contains(MEMORY_LABEL) { m.label = true }
+    m.messages.push(Stored { id: id.clone(), labels: labels.clone(), body: body.clone() })
+    id
+}
+
+fn Memory.trash(mut m: Memory, id: str) -> bool {
+    let before = m.messages.len()
+    m.messages.retain(|s: Stored| -> bool { s.id != id })
+    if m.messages.len() == before { return false }
+    m.trashed.push(id.clone())
+    true
+}
+
+/// The records in memory, for the tests and demo mode.
+pub layer Mailbox.Memory: Mailbox, MemoryBox {
+    let memory: std.sync.Shared<std.sync.Mutex<Memory>> = std.sync.Shared.new_mutex<Memory>(Memory {})
+    fn list() -> Vec<str> fails { fax.net.Error } {
+        std.sync.Shared.with_mutex<Memory, Vec<str>>(memory, |mut m: Memory| -> Vec<str> {
+            let out: Vec<str> = []
+            for s in m.messages { if s.labels.contains(MEMORY_LABEL) { out.push(s.id.clone()) } }
+            out
+        })
+    }
+    fn get(id: str) -> Stored fails { fax.net.Error } {
+        let found = std.sync.Shared.with_mutex<Memory, Option<Stored>>(memory, |mut m: Memory| -> Option<Stored> {
+            for s in m.messages { if s.id == id { return .Some(s.clone()) } }
+            .None
+        })
+        let .Some(stored) = found else { fail .Other("no such message") }
+        stored
+    }
+    fn insert(body: str) -> str fails { fax.net.Error } {
+        std.sync.Shared.with_mutex<Memory, str>(memory, |mut m: Memory| -> str { m.put([MEMORY_LABEL], body) })
+    }
+    fn trash(id: str) fails { fax.net.Error } {
+        let done = std.sync.Shared.with_mutex<Memory, bool>(memory, |mut m: Memory| -> bool { m.trash(id) })
+        if !done { fail .Other("HTTP 404") }
+    }
+    fn delete_label() fails { fax.net.Error } {
+        std.sync.Shared.with_mutex<Memory, ()>(memory, |mut m: Memory| -> () {
+            m.label = false
+            for i in 0..m.messages.len() { m.messages[i].labels.retain(|l: str| -> bool { l != MEMORY_LABEL }) }
+        })
+    }
+    fn put(labels: Vec<str>, body: str) -> str {
+        std.sync.Shared.with_mutex<Memory, str>(memory, |mut m: Memory| -> str { m.put(labels, body) })
+    }
+    fn ids() -> Vec<str> {
+        std.sync.Shared.with_mutex<Memory, Vec<str>>(memory, |mut m: Memory| -> Vec<str> { m.messages.map(|s: Stored| -> str { s.id.clone() }) })
+    }
+    fn trashed() -> Vec<str> { std.sync.Shared.with_mutex<Memory, Vec<str>>(memory, |mut m: Memory| -> Vec<str> { m.trashed.clone() }) }
+    fn has_label() -> bool { std.sync.Shared.with_mutex<Memory, bool>(memory, |mut m: Memory| -> bool { m.label }) }
+    fn contents() -> Memory { std.sync.Shared.with_mutex<Memory, Memory>(memory, |mut m: Memory| -> Memory { m.clone() }) }
+    fn fill(all: Memory) { std.sync.Shared.with_mutex<Memory, ()>(memory, |mut m: Memory| -> () { m = all.clone() }) }
+}

@@ -1,0 +1,21 @@
+namespace fax.update_key
+
+/// A key of the Rust tool that made the release key of Fax. It signed nothing.
+const KEY: str = "MFECAQEwBQYDK2VwBCIEILSFqaFel3z1L+TBR+N7X7SxJNs2H5yQqWgdadAGonjcgSEAhQwmVdYUkxiaXaqjqJqiqAR1FnLYBdGqZJfnM7H5yTU="
+const PUBLIC_KEY: str = "850c2655d61493189a5daaa3a89aa2a804751672d805d1aa6497e733b1f9c935"
+/// The signature of the Rust tool for the version 1.2.3 and the archive "archive".
+const SIGNATURE: str = "NH469S7PaZGkox3YVzG//Sc7z5c1KARSN+QB68E9tlUfn0vxlQedY2YQXidzOWNmRbn/mxlxRDcpNYrdM4ZxDQ=="
+
+test "a key of the Rust tool gives the same signature" {
+    assert sign(KEY, "1.2.3", std.bytes.of_str("archive")) == .Some(SIGNATURE)
+    let .Some(key) = fax.update.parse_key(PUBLIC_KEY) else { assert false; return }
+    assert fax.update.verify(key, "1.2.3", std.bytes.of_str("archive"), SIGNATURE)
+    assert !fax.update.verify(key, "1.2.4", std.bytes.of_str("archive"), SIGNATURE)
+}
+
+test "a key has one form" {
+    let .Some(seed) = decode(KEY) else { assert false; return }
+    assert encode(seed) == KEY
+    assert decode("AAAA") is .None
+    assert sign("no key", "1.2.3", std.bytes.of_str("archive")) is .None
+}

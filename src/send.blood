@@ -1,0 +1,42 @@
+/// A finished message on its way to Gmail.
+namespace fax.send
+
+/// The message that a new message answers or forwards.
+pub struct Answer {
+    pub thread_id: str
+    pub message: fax.gmail.Message
+    pub kind: fax.reply.Respond
+}
+
+/// The window that a message came from.
+@derive(Copy, Eq, Show)
+pub enum Owner { Composer, Reply }
+
+/// A finished message with the message that it answers.
+pub struct Letter {
+    pub owner: Owner
+    pub message: fax.compose.Outgoing
+    pub answer: Option<Answer> = .None
+}
+
+/// The message for Gmail. `files` are the loaded files of the message.
+pub fn draft(l: Letter, files: Vec<fax.mime.File>) -> fax.gmail.Draft {
+    let m = l.message
+    let d = fax.gmail.Draft {
+        from: m.from.clone(), reply_address: m.reply_address.clone(), to: m.to.clone(), cc: m.cc.clone(), bcc: m.bcc.clone()
+        subject: m.subject.clone(), body: m.text.clone(), html: .Some(m.html.clone()), inline: m.inline.clone(), files: files.clone()
+    }
+    if l.answer is .Some(a) {
+        d.reply_id = a.message.rfc_id.clone()
+        d.references = a.message.references.clone()
+    }
+    d
+}
+
+fn thread_of(l: Letter) -> Option<str> { if l.answer is .Some(a) { .Some(a.thread_id.clone()) } else { .None } }
+
+/// The message as demo mode records it. Demo files are bytes in memory, so this reads no file.
+pub fn readable(l: Letter) -> str needs { std.sys.Fs } {
+    let text = match try fax.attach.load(l.message.files, l.message.inline) { .Ok(files) => draft(l, files).readable(), .Err(e) => "Not sent: ${e.text}" }
+    "threadId: ${thread_of(l) ?? ""}\r\n$text"
+}

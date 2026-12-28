@@ -1,0 +1,94 @@
+namespace fax.mime
+
+priv fn file(name: str, mime_type: str, data: [u8]) -> File {
+    let bytes: Vec<u8> = []
+    for b in data { bytes.push(b) }
+    File { name: name.clone(), mime_type: mime_type.clone(), data: bytes }
+}
+
+priv fn message(html: Option<str>, inline: Vec<File>, files: Vec<File>) -> str {
+    let out: str = "To: ann@example.com\r\nSubject: Files\r\n"
+    write_body(mut out, "Hällo", html, inline, files)
+    out
+}
+
+test "keeps a message without files unchanged" {
+    let out: str = ""
+    write_body(mut out, "Hello", .None, [], [])
+    assert out == "MIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\nSGVsbG8=\r\n"
+}
+
+test "attaches files around the alternative" {
+    let pdf: Vec<u8> = []
+    for i in 0..1000 { pdf.push((i % 256).to_u8()) }
+    let raw = message(.Some("<p>Hällo</p>"), [], [file("report.pdf", "application/pdf", pdf), file("Übersicht März.csv", "text/csv", b"a,b\n")])
+    assert raw.contains("Content-Type: multipart/mixed; boundary=\"$MIXED\"")
+    assert raw.contains("Content-Disposition: attachment; filename=\"report.pdf\"\r\n")
+    assert raw.contains("Content-Type: application/pdf; name=\"report.pdf\"\r\n")
+    assert raw.contains(" filename*=UTF-8''%C3%9Cbersicht%20M%C3%A4rz.csv\r\n")
+    // Each line has at most 76 characters of base64 and ends with CRLF.
+    for line in raw.split("\r\n") { assert line.len() <= 78 }
+    assert !raw.replace("\r\n", "").contains("\n")
+    let parsed = fax.gmail.parse_rfc822(raw)
+    assert parsed.body == "Hällo" && parsed.html == .Some("<p>Hällo</p>")
+    assert parsed.attachments.len() == 2 && parsed.has_attachment
+    assert parsed.attachments[0].name == "report.pdf" && parsed.attachments[0].body == .Data(pdf.clone())
+    assert parsed.attachments[1].name == "Übersicht März.csv" && parsed.attachments[1].body == .Data(b"a,b\n")
+}
+
+test "puts inline images in a related part" {
+    let image = file("logo.png", "image/png", b"\x89PNG\r\n\x1a\nrest")
+    image.content_id = .Some("logo@example.com")
+    let raw = message(.Some("<img src=\"${cid_url("logo@example.com")}\">"), [image], [file("a.txt", "text/plain", b"x")])
+    let mixed = raw.find("multipart/mixed")?
+    let related = raw.find("multipart/related; type=\"multipart/alternative\"")?
+    let alternative = raw.find("multipart/alternative; boundary")?
+    assert mixed < related && related < alternative
+    assert raw.contains("Content-Disposition: inline; filename=\"logo.png\"\r\n")
+    assert raw.contains("Content-ID: <logo@example.com>\r\n")
+    let parsed = fax.gmail.parse_rfc822(raw)
+    assert parsed.attachments[0].content_id == .Some("logo@example.com") && parsed.attachments[0].inline
+    // The page of the mail view shows it, so the list does not.
+    let listed = fax.attachments.listed(parsed)
+    assert listed.len() == 1 && listed[0].name == "a.txt"
+}
+
+test "leaves out inline images without html" {
+    let image = file("x.png", "image/png", b"x")
+    image.content_id = .Some("x")
+    assert !message(.None, [image], []).contains("related")
+}
+
+test "splits a long name into lines" {
+    let name: str = ""
+    for _ in 0..60 { name.push("Ä") }
+    name.push(".pdf")
+    let raw = message(.None, [], [file(name, "application/pdf", b"x")])
+    assert raw.contains(" filename*0*=UTF-8''%C3%84") && raw.contains(" filename*1*=%C3%84")
+    for line in raw.split("\r\n") { assert line.len() <= 78 }
+    assert fax.gmail.parse_rfc822(raw).attachments[0].name == name
+}
+
+test "a name or a type cannot add a header" {
+    let raw = message(.None, [], [file("a\"\r\nBcc: evil@example.com\r\n.pdf", "text/plain\r\nBcc: evil@example.com", b"x")])
+    assert !raw.contains("\r\nBcc:") && raw.contains("Content-Type: application/octet-stream;")
+    let image = file("x.png", "image/png", b"x")
+    image.content_id = .Some("a>\r\nBcc: evil@example.com")
+    assert message(.Some("<p>x</p>"), [image], []).contains("Content-ID: <aBcc:evil@example.com>\r\n")
+}
+
+test "sends a message file as bytes" {
+    assert safe_type("message/rfc822") == "application/octet-stream"
+    assert safe_type("Image/PNG") == "image/png"
+    assert safe_type("text") == "application/octet-stream"
+}
+
+test "knows the common types" {
+    assert type_of("Report.PDF") == "application/pdf" && type_of("photo.jpeg") == "image/jpeg"
+    assert type_of("archive") == "application/octet-stream" && type_of("run.sh") == "application/octet-stream"
+}
+
+test "writes a cid url that refers to the content id" {
+    assert cid_url("a b&c@x") == "cid:ab%26c@x"
+    assert fax.attachments.cid_refs("<img src=\"${cid_url("ä&b@x")}\">")[0] == content_id("ä&b@x")
+}

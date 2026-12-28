@@ -1,0 +1,861 @@
+/// The local mail store: full threads with their bodies, in a SQLite file next to the
+/// configuration, so that a thread opens without a request to Gmail. Attachment bytes and inline
+/// image bytes do not go into it. They load on demand. The store also keeps the list of each view
+/// that the last sync showed, with the history id of the mailbox for that list, and the threads
+/// of the lists with their headers only. So the list shows at the start before Gmail answers.
+///
+/// The file is not encrypted. It and its `-wal` and `-shm` files have mode 0600. Sign-out and
+/// "Clear local mail" in the settings delete it.
+///
+/// The file also keeps the offline queue: the changes that the user made while Gmail was not
+/// reachable, in their order (see `fax.offline`). A row has ids, label ids and a time only. It
+/// has no subject, no address and no body.
+///
+/// The file also keeps the outbox: each message that the user sent while Gmail was not reachable,
+/// as its complete RFC 5322 text with its files and inline images, until Gmail accepted the send.
+namespace fax.mail_store
+
+/// Above this many bytes of thread data, eviction removes the threads that were opened or stored
+/// longest ago.
+pub const LIMIT: u64 = 2_000_000_000
+/// The version of the schema. A file with another version is deleted and built again, except a
+/// file of version 2 or 3: version 3 only adds the table `queue`, and version 4 only adds the
+/// table `outbox`.
+const VERSION: i64 = 5
+/// Eviction runs at most once in this many seconds, and at the start.
+const EVICT_EVERY: i64 = 86_400
+const FILE: str = "mail.sqlite"
+/// Threads that one eviction transaction deletes at most, so that a write of the app waits only
+/// for a short time.
+const EVICT_CHUNK: i64 = 20
+/// Seconds that a write waits while another connection writes.
+const BUSY: i64 = 2
+
+/// One row for each thread. `data` is the JSON of `gmail.Thread`, and `size` is its length.
+/// `opened` is the time of the last open, or of the first write. The two indexes cover the
+/// history ids and the eviction order, so that these queries do not read the large rows.
+///
+/// `heads` has the threads of the lists without bodies. `lists` has, for each view, the history
+/// id of the mailbox at which its list is correct, and the time of the save. `listed` has the
+/// thread ids of each list in the order of Gmail.
+///
+/// `queue` has one row for each request of the offline queue, in the order of `id`. `action`
+/// groups the requests of one action on one thread. `method` is `modify`, `trash` or `untrash`.
+/// `message` is set for a `modify` of one message. The labels are JSON arrays of label ids.
+/// `queued` is the time of the action. `before` is the JSON of `Queued.before`.
+const SCHEMA: str = "
+    CREATE TABLE IF NOT EXISTS threads (
+        account TEXT NOT NULL,
+        id TEXT NOT NULL,
+        history_id TEXT NOT NULL,
+        stored INTEGER NOT NULL,
+        opened INTEGER NOT NULL,
+        size INTEGER NOT NULL,
+        data BLOB NOT NULL,
+        PRIMARY KEY (account, id)
+    );
+    CREATE INDEX IF NOT EXISTS threads_history ON threads (account, id, history_id);
+    CREATE INDEX IF NOT EXISTS threads_age ON threads (opened, stored, size, account, id);
+    CREATE TABLE IF NOT EXISTS heads (
+        account TEXT NOT NULL,
+        id TEXT NOT NULL,
+        history_id TEXT NOT NULL,
+        data BLOB NOT NULL,
+        PRIMARY KEY (account, id)
+    );
+    CREATE TABLE IF NOT EXISTS lists (
+        account TEXT NOT NULL,
+        view TEXT NOT NULL,
+        history_id TEXT NOT NULL,
+        saved INTEGER NOT NULL,
+        PRIMARY KEY (account, view)
+    );
+    CREATE TABLE IF NOT EXISTS listed (
+        account TEXT NOT NULL,
+        view TEXT NOT NULL,
+        position INTEGER NOT NULL,
+        id TEXT NOT NULL,
+        history_id TEXT NOT NULL,
+        PRIMARY KEY (account, view, position)
+    );
+    CREATE INDEX IF NOT EXISTS listed_id ON listed (account, id);
+    CREATE TABLE IF NOT EXISTS queue (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        account TEXT NOT NULL,
+        action INTEGER NOT NULL,
+        thread TEXT NOT NULL,
+        message TEXT,
+        method TEXT NOT NULL,
+        add_labels TEXT NOT NULL,
+        remove_labels TEXT NOT NULL,
+        queued INTEGER NOT NULL,
+        before TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS queue_account ON queue (account, id);
+    CREATE TABLE IF NOT EXISTS outbox (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        account TEXT NOT NULL,
+        draft TEXT,
+        thread TEXT,
+        raw BLOB NOT NULL,
+        queued INTEGER NOT NULL,
+        sending INTEGER NOT NULL,
+        refused TEXT,
+        edited INTEGER NOT NULL DEFAULT 0,
+        expect TEXT
+    );
+"
+
+/// The label ids of a message.
+@derive(std.Json, Eq, Show)
+pub struct MessageLabels {
+    pub id: str
+    pub labels: Vec<str>
+}
+
+/// The requests of one action on one thread that wait for Gmail. `at` is Unix seconds.
+@derive(Eq, Show)
+pub struct Queued {
+    pub action: i64
+    pub thread: str
+    pub ops: Vec<fax.gmail.Op>
+    pub at: i64
+    /// The label ids of each message of the thread before the action, sorted. Empty when the app
+    /// does not know them. Two actions that cancel each other give it back.
+    pub before: Vec<MessageLabels> = []
+}
+
+/// A message in the outbox. `at` is Unix seconds.
+@derive(Eq, Show)
+pub struct Unsent {
+    /// The id of the row. It gives the order.
+    pub id: i64 = 0
+    /// The id of the Gmail draft of the message, when Fax knows it.
+    pub draft: Option<str> = .None
+    /// The thread of an answer.
+    pub thread: Option<str> = .None
+    /// The RFC 5322 text with the `X-Fax-Draft` header, the files and the inline images.
+    pub raw: str
+    pub at: i64
+    /// A send request started, and Fax does not know if Gmail sent the message.
+    pub sending: bool = false
+    /// The error of Gmail for a message that Gmail refused.
+    pub refused: Option<str> = .None
+    /// The user took the message back to the composer. It is not sent until a draft save of the
+    /// composer removes it.
+    pub edited: bool = false
+    /// The id of the message of `draft` after the last save of Fax. When the draft has another
+    /// message, it changed in another app, and the outbox does not send it.
+    pub expect: Option<str> = .None
+}
+
+/// A thread of the store.
+pub struct Stored {
+    pub thread: fax.gmail.Thread
+    /// The history id of Gmail when the thread was stored.
+    pub history_id: str
+    /// False when an attachment of the thread had its bytes in the message. The store keeps no
+    /// bytes, so the thread must load from Gmail again for them.
+    pub complete: bool
+}
+
+/// A thread and its history id.
+pub struct Versioned {
+    pub thread: fax.gmail.Thread
+    pub history_id: str
+}
+
+/// The list of a view, and the history id of the mailbox at which it is correct. The id is empty
+/// when it is not known.
+@derive(Eq, Show)
+pub struct List {
+    pub threads: Vec<fax.gmail.ThreadRef>
+    pub history_id: str
+}
+
+pub linear struct MailStore {
+    db: bsqlite.Database
+    /// `.None` for a store in memory: in demo mode, in a capture and in a test.
+    path: Option<str>
+    /// Unix seconds of the last eviction.
+    evicted: Option<i64> = .None
+}
+
+/// Why the file did not open.
+priv struct NotOpened {
+    text: str
+    /// The file has another schema version, or it is not a database or is corrupt. Only then is it
+    /// deleted and built again. A lock or an I/O error keeps the file.
+    rebuild: bool = false
+}
+
+/// Unix seconds.
+pub fn now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+/// Gmail history ids are decimal numbers. A newer change has a larger id. An id that is not a
+/// number, such as the empty id of local data, is never newer.
+fn newer(new: str, old: str) -> bool {
+    let a: Option<u64> = try std.num.parse_u64(new)
+    let b: Option<u64> = try std.num.parse_u64(old)
+    let .Some(x) = a else { return false }
+    let .Some(y) = b else { return true }
+    x > y
+}
+
+fn is_number(id: str) -> bool {
+    let n: Option<u64> = try std.num.parse_u64(id)
+    n.is_some()
+}
+
+/// Each message is in Trash or Spam. No view of Fax except Trash and Spam shows such a thread, so
+/// the store does not keep it.
+pub fn thrown_away(t: fax.gmail.Thread) -> bool {
+    for m in t.messages {
+        if !m.has_label(fax.gmail.TRASH) && !m.has_label(fax.gmail.SPAM) { return false }
+    }
+    true
+}
+
+// ---- values of SQLite ----
+
+priv fn txt(s: str) -> bsqlite.OwnedVal { bsqlite.OwnedVal.text(s) }
+priv fn int(n: i64) -> bsqlite.OwnedVal { .Int(n) }
+priv fn opt(s: Option<str>) -> bsqlite.OwnedVal {
+    match s {
+        .Some(text) => bsqlite.OwnedVal.text(text)
+        .None => .Null
+    }
+}
+
+priv fn opt_at(row: bsqlite.OutRow, i: u64) -> Option<str> {
+    let .Some(text) = row.vals[i].as_str() else { return .None }
+    .Some(text.clone())
+}
+priv fn text_at(row: bsqlite.OutRow, i: u64) -> str { opt_at(row, i) ?? "" }
+priv fn int_at(row: bsqlite.OutRow, i: u64) -> i64 { row.vals[i].as_i64() ?? 0 }
+
+/// The number in the first column of the first row.
+fn number(mut db: bsqlite.Database, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query(sql)?
+    let .Some(row) = rows.get(0) else { return 0 }
+    int_at(row, 0)
+}
+
+/// The history id of the row of a thread. `sql` has the account and the id as its parameters.
+priv fn history_of(mut db: bsqlite.Database, sql: str, account: str, id: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params(sql, [txt(account), txt(id)])?
+    let .Some(row) = rows.get(0) else { return .None }
+    .Some(text_at(row, 0))
+}
+
+priv fn thread_at(row: bsqlite.OutRow, i: u64) -> Option<fax.gmail.Thread> {
+    let .Some(data) = row.vals[i].as_blob() else { return .None }
+    let thread: Option<fax.gmail.Thread> = try std.json.decode_bytes<fax.gmail.Thread>(data)
+    thread
+}
+
+/// Says that a write failed. The app goes on without it.
+priv fn not_written(what: str, e: bsqlite.Error) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("fax: $what not written: ${bsqlite.error_text(e)}")
+}
+
+// ---- requests as rows ----
+
+/// The columns of a request.
+priv struct Columns { message: Option<str> = .None, method: str, add: str = "[]", remove: str = "[]" }
+
+priv fn op_columns(op: fax.gmail.Op) -> Columns {
+    match op {
+        .Labels { add, remove } => Columns { method: "modify", add: std.json.encode(add), remove: std.json.encode(remove) }
+        .Message { id, add, remove } => Columns { message: .Some(id.clone()), method: "modify", add: std.json.encode(add), remove: std.json.encode(remove) }
+        .Trash => Columns { method: "trash" }
+        .Untrash => Columns { method: "untrash" }
+    }
+}
+
+/// The request of a row. `.None` for a row that this version cannot read.
+priv fn row_op(c: Columns) -> Option<fax.gmail.Op> {
+    if c.method == "trash" { return .Some(.Trash) }
+    if c.method == "untrash" { return .Some(.Untrash) }
+    if c.method != "modify" { return .None }
+    let added: Option<Vec<str>> = try std.json.decode<Vec<str>>(c.add)
+    let removed: Option<Vec<str>> = try std.json.decode<Vec<str>>(c.remove)
+    let add = added?
+    let remove = removed?
+    match c.message {
+        .Some(id) => .Some(.Message { id: id.clone(), add, remove })
+        .None => .Some(.Labels { add, remove })
+    }
+}
+
+// ---- the file ----
+
+/// The database file and its `-wal` and `-shm` files.
+fn files(path: str) -> [str; 3] { [path.clone(), "$path-wal", "$path-shm"] }
+
+/// Deletes the files. A file that is not there is not an error.
+priv fn remove_files(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for file in files(path) {
+        if (try std.sys.Fs.remove(file)) is .Err(e) {
+            if !(e.kind is .NotFound) { fail e.clone() }
+        }
+    }
+}
+
+priv fn files_size(path: str) -> u64 needs { std.sys.Fs } {
+    let total: u64 = 0
+    for file in files(path) {
+        if (try std.sys.Fs.stat(file)) is .Ok(s) { total += s.len }
+    }
+    total
+}
+
+/// The path of the store of the account.
+fn user_path(a: fax.accounts.Account) -> str needs { std.sys.Env } { std.path.join(a.dir(), FILE) }
+
+/// The number that `sql` gives for the store file of the account. It opens the file read-only and
+/// does not make a file.
+priv fn count_in_file(a: fax.accounts.Account, sql: str) -> u64 needs { std.sys.Fs, std.sys.Env } {
+    let path = user_path(a)
+    let there: Option<bool> = try std.sys.Fs.exists(path)
+    if there != .Some(true) { return 0 }
+    match move try bsqlite.Database.open(path) {
+        .Ok(db) => {
+            let count: Option<i64> = try number(mut db, sql)
+            bsqlite.Database.close(move db)
+            (count ?? 0).to_u64()
+        }
+        .Err(_) => 0
+    }
+}
+
+/// The actions in the offline queue of the store file of the account, while no store has it open.
+pub fn queued_in_file(a: fax.accounts.Account) -> u64 needs { std.sys.Fs, std.sys.Env } {
+    count_in_file(a, "SELECT COUNT(DISTINCT action) FROM queue")
+}
+
+/// The messages in the outbox of the store file of the account, while no store has it open.
+pub fn unsent_in_file(a: fax.accounts.Account) -> u64 needs { std.sys.Fs, std.sys.Env } {
+    count_in_file(a, "SELECT COUNT(*) FROM outbox")
+}
+
+/// Deletes the store file of the account while no store has it open: after a sign-out that kept
+/// it, the settings can still clear it.
+pub fn delete_file(a: fax.accounts.Account) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    remove_files(user_path(a))?
+}
+
+/// The bytes of the store file of the account and of its `-wal` and `-shm` files.
+pub fn file_size(a: fax.accounts.Account) -> u64 needs { std.sys.Fs, std.sys.Env } { files_size(user_path(a)) }
+
+/// Above `limit` bytes of thread data, removes the threads that were opened or stored longest
+/// ago, until the data is at `limit` or below, in short transactions. The result is the threads
+/// and the bytes removed. The file does not get smaller: SQLite uses the free pages again.
+fn evict(mut db: bsqlite.Database, limit: u64) -> (u64, u64) needs { std.sys.Fs, std.sys.Stdio } {
+    match try evict_chunks(mut db, limit) {
+        .Ok(done) => done
+        .Err(e) => {
+            std.sys.Stdio.eprintln("fax: local mail store not evicted: ${bsqlite.error_text(e)}")
+            (0, 0)
+        }
+    }
+}
+
+priv fn evict_chunks(mut db: bsqlite.Database, limit: u64) -> (u64, u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let total = number(mut db, "SELECT COALESCE(SUM(size), 0) FROM threads")?.to_u64()
+    let removed: u64 = 0
+    let bytes: u64 = 0
+    while total > limit {
+        let excess = total - limit
+        let (rows, size) = db.transaction_immediate { mut tx =>
+            let oldest = tx.query_params("SELECT account, id, size FROM threads ORDER BY opened, stored LIMIT ?1", [int(EVICT_CHUNK)])?
+            let rows: u64 = 0
+            let size: u64 = 0
+            for row in oldest.rows {
+                if size >= excess { break }
+                let _ = tx.exec_params("DELETE FROM threads WHERE account = ?1 AND id = ?2", [txt(text_at(row, 0)), txt(text_at(row, 1))])?
+                rows += 1
+                size += int_at(row, 2).to_u64()
+            }
+            (rows, size)
+        }?
+        if rows == 0 { break }
+        total = total.saturating_sub(size)
+        removed += rows
+        bytes += size
+    }
+    (removed, bytes)
+}
+
+/// An eviction of the store file at `path`.
+pub struct Eviction { path: str }
+
+/// Evicts on a connection of its own. It blocks, so run it on a background thread.
+pub fn Eviction.run(e: Eviction) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let timer = std.time.Timer.start()
+    match move try bsqlite.Database.open_rw(e.path) {
+        .Ok(db) => {
+            db.set_busy_timeout(std.time.seconds(BUSY))
+            let (removed, bytes) = evict(mut db, LIMIT)
+            bsqlite.Database.close(move db)
+            std.sys.Stdio.eprintln("fax: evict removed=$removed bytes=$bytes total=${timer.elapsed_ms()}ms")
+        }
+        .Err(error) => std.sys.Stdio.eprintln("fax: local mail store not evicted: ${bsqlite.error_text(error)}")
+    }
+}
+
+/// Makes the file with mode 0600 when it is not there, and gives a file from before this mode.
+/// SQLite gives the `-wal` and `-shm` files the mode of the database file.
+priv fn make_private(path: str) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    if !std.sys.Fs.exists(path)? {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+        std.sys.Fs.close(move fd)?
+    }
+    for file in files(path) {
+        if (try std.sys.Fs.stat(file)) is .Ok(s) {
+            // A file system in memory has no mode.
+            if s.mode != 0 && (s.mode & 0o777) != 0o600 { set_mode(file, 0o600)? }
+        }
+    }
+}
+
+fn set_mode(path: str, mode: u32) needs { std.os.Libc } fails { std.sys.IoError } {
+    try {
+        let fd = std.os.open(path, std.os.O_RDONLY, 0)?
+        let result = try std.os.fchmod(fd.borrow().raw_fd(), mode)
+        std.os.close_quiet(move fd)
+        if result is .Err(e) { fail e }
+    } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, path)
+    }
+}
+
+/// Opens the file at `path`. A file of another schema version is an error.
+priv fn connect(path: str) -> bsqlite.Database needs { std.sys.Fs, std.os.Libc } fails { NotOpened } {
+    if (try make_private(path)) is .Err(e) { fail NotOpened { text: "$e" } }
+    match move try bsqlite.Database.open_rw(path) {
+        .Ok(db) => {
+            let result = try prepare(mut db)
+            if result is .Err(e) {
+                bsqlite.Database.close(move db)
+                fail NotOpened { text: e.text.clone(), rebuild: e.rebuild }
+            }
+            move db
+        }
+        .Err(e) => fail not_opened(e)
+    }
+}
+
+priv fn not_opened(e: bsqlite.Error) -> NotOpened {
+    NotOpened { text: bsqlite.error_text(e), rebuild: e is .Corrupt || e is .InvalidHeader || e is .Truncated }
+}
+
+priv fn prepare(mut db: bsqlite.Database) needs { std.sys.Fs } fails { NotOpened } {
+    let read = try number(mut db, "PRAGMA user_version")
+    let version = match read {
+        .Ok(n) => n
+        .Err(e) => fail not_opened(e)
+    }
+    if version != 0 && (version < 2 || version > VERSION) {
+        fail NotOpened { text: "schema version $version", rebuild: true }
+    }
+    // Version 4 has the outbox without `expect`.
+    if version == 4 {
+        if (try db.exec("ALTER TABLE outbox ADD COLUMN expect TEXT")) is .Err(e) { fail not_opened(e) }
+    }
+    if (try setup(mut db)) is .Err(e) { fail not_opened(e) }
+}
+
+priv fn setup(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.set_busy_timeout(std.time.seconds(BUSY))
+    let _ = db.query("PRAGMA journal_mode = WAL")?
+    let _ = db.exec("PRAGMA synchronous = NORMAL")?
+    let _ = db.exec(SCHEMA)?
+    let _ = db.exec("PRAGMA user_version = $VERSION")?
+}
+
+/// The thread without the bytes of its attachments.
+fn without_bytes(t: fax.gmail.Thread) -> fax.gmail.Thread {
+    let out = t.clone()
+    for m in mut out.messages {
+        for a in mut m.attachments {
+            if a.body is .Data(_) { a.body = .Data([]) }
+        }
+    }
+    out
+}
+
+/// The thread without bodies and without attachment bytes, for the list.
+fn headers_only(t: fax.gmail.Thread) -> fax.gmail.Thread {
+    let out = without_bytes(t)
+    for m in mut out.messages {
+        m.body = ""
+        m.html = .None
+    }
+    out
+}
+
+/// A store that writes no file.
+pub fn MailStore.memory() -> MailStore needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_memory_rw()?
+    let result = try setup(mut db)
+    if result is .Err(e) {
+        bsqlite.Database.close(move db)
+        fail e
+    }
+    MailStore { db: move db, path: .None }
+}
+
+/// The store of the account. Demo mode and a capture use `MailStore.memory`, so that they open no
+/// file of the user.
+pub fn MailStore.open(a: fax.accounts.Account) -> MailStore needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc } fails { bsqlite.Error } {
+    MailStore.at(user_path(a))?
+}
+
+/// Opens the file at `path`. A file of another schema version, or a file that is not a database,
+/// is deleted and built again. When the file does not open, the store is in memory and the file
+/// stays. It fails only when SQLite gives no database in memory.
+fn MailStore.at(path: str) -> MailStore needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { bsqlite.Error } {
+    match move try open_or_rebuild(path) {
+        .Ok(db) => MailStore { db: move db, path: .Some(path.clone()) }
+        .Err(e) => {
+            std.sys.Stdio.eprintln("fax: local mail store not opened: ${e.text}")
+            MailStore.memory()?
+        }
+    }
+}
+
+priv fn open_or_rebuild(path: str) -> bsqlite.Database needs { std.sys.Fs, std.os.Libc } fails { NotOpened } {
+    match move try connect(path) {
+        .Ok(db) => { return move db }
+        .Err(e) => {
+            if !e.rebuild { fail NotOpened { text: e.text.clone() } }
+        }
+    }
+    if (try remove_files(path)) is .Err(e) { fail NotOpened { text: "$e" } }
+    connect(path)?
+}
+
+/// Closes the store. Its file stays.
+pub fn MailStore.close(move s: MailStore) needs { std.sys.Fs } {
+    let MailStore { db, .. } = move s
+    bsqlite.Database.close(move db)
+}
+
+/// Closes the store and deletes its files.
+pub fn MailStore.delete(move s: MailStore) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let MailStore { db, path, .. } = move s
+    bsqlite.Database.close(move db)
+    if path is .Some(p) { remove_files(p)? }
+}
+
+// ---- threads ----
+
+/// The stored thread `id` of `account`.
+pub fn MailStore.get(mut s: MailStore, account: str, id: str) -> Option<Stored> needs { std.sys.Fs } {
+    let found: Option<bsqlite.RowSet> = try s.db.query_params("SELECT history_id, data FROM threads WHERE account = ?1 AND id = ?2", [txt(account), txt(id)])
+    let rows = found?
+    let row = rows.get(0)?
+    let thread = thread_at(row, 1)?
+    let complete = true
+    for m in thread.messages {
+        for a in m.attachments {
+            if a.body is .Data(bytes) { if bytes.is_empty() { complete = false } }
+        }
+    }
+    .Some(Stored { thread, history_id: text_at(row, 0), complete })
+}
+
+/// The listed threads that the store does not have with their listed history id.
+pub fn MailStore.missing(mut s: MailStore, account: str, listed: Vec<fax.gmail.ThreadRef>) -> Vec<fax.gmail.ThreadRef> needs { std.sys.Fs } {
+    let out: Vec<fax.gmail.ThreadRef> = []
+    for r in listed {
+        let old = try history_of(mut s.db, THREAD_HISTORY, account, r.id)
+        let wanted = match old {
+            .Ok(.Some(id)) => newer(r.history_id, id)
+            _ => true
+        }
+        if wanted { out.push(r.clone()) }
+    }
+    out
+}
+
+const THREAD_HISTORY: str = "SELECT history_id FROM threads WHERE account = ?1 AND id = ?2"
+const HEAD_HISTORY: str = "SELECT history_id FROM heads WHERE account = ?1 AND id = ?2"
+
+/// Stores threads with their bodies, in one transaction. A thread that the store has with the
+/// same or a newer history id is not written. The result is the bytes written.
+pub fn MailStore.put(mut s: MailStore, account: str, threads: Vec<Versioned>) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let result = try write_threads(mut s.db, account, threads, now())
+    match result {
+        .Ok(bytes) => bytes
+        .Err(e) => { not_written("local mail store", e); 0 }
+    }
+}
+
+priv fn write_threads(mut db: bsqlite.Database, account: str, threads: Vec<Versioned>, at: i64) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction_immediate { mut tx =>
+        let bytes: u64 = 0
+        for v in threads {
+            // Only data that Gmail gave with its history id goes in.
+            if !is_number(v.history_id) { continue }
+            if history_of(mut tx, THREAD_HISTORY, account, v.thread.id)? is .Some(old) {
+                if !newer(v.history_id, old) { continue }
+            }
+            let data = std.json.encode(without_bytes(v.thread))
+            let _ = tx.exec_params("INSERT INTO threads (account, id, history_id, data, size, stored, opened)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)
+                ON CONFLICT (account, id) DO UPDATE SET
+                    history_id = excluded.history_id, data = excluded.data,
+                    size = excluded.size, stored = excluded.stored",
+                [txt(account), txt(v.thread.id), txt(v.history_id), bsqlite.OwnedVal.blob(data), int(data.len().to_i64()), int(at)])?
+            bytes += data.len()
+        }
+        bytes
+    }?
+}
+
+/// A sync loaded the headers of a stored thread with a newer history id. When the thread has the
+/// same messages, only labels changed: the stored thread takes them. A new message makes the
+/// stored bodies older, and they stay as they are.
+pub fn MailStore.relabel(mut s: MailStore, account: str, thread: fax.gmail.Thread, history_id: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(stored) = s.get(account, thread.id) else { return }
+    if stored.thread.messages.len() != thread.messages.len() || !newer(history_id, stored.history_id) { return }
+    for i in 0..thread.messages.len() {
+        if stored.thread.messages[i].id != thread.messages[i].id { return }
+    }
+    for i in 0..thread.messages.len() {
+        stored.thread.messages[i].label_ids = thread.messages[i].label_ids.clone()
+        stored.thread.messages[i].unread = thread.messages[i].unread
+    }
+    let data = std.json.encode(stored.thread)
+    let result = try s.db.exec_params("UPDATE threads SET history_id = ?3, data = ?4, size = ?5 WHERE account = ?1 AND id = ?2",
+        [txt(account), txt(thread.id), txt(history_id), bsqlite.OwnedVal.blob(data), int(data.len().to_i64())])
+    if result is .Err(e) { not_written("local mail store", e) }
+}
+
+/// Removes threads that Gmail no longer has, or that are in Trash or Spam.
+pub fn MailStore.remove(mut s: MailStore, account: str, ids: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } {
+    let result = try delete_threads(mut s.db, account, ids)
+    if result is .Err(e) { not_written("local mail store", e) }
+}
+
+priv fn delete_threads(mut db: bsqlite.Database, account: str, ids: Vec<str>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction_immediate { mut tx =>
+        for id in ids {
+            let _ = tx.exec_params("DELETE FROM threads WHERE account = ?1 AND id = ?2", [txt(account), txt(id)])?
+            let _ = tx.exec_params("DELETE FROM heads WHERE account = ?1 AND id = ?2", [txt(account), txt(id)])?
+        }
+    }?
+}
+
+// ---- lists ----
+
+/// Stores the headers of threads for the lists, in one transaction. A thread that the store has
+/// with the same or a newer history id is not written.
+pub fn MailStore.put_heads(mut s: MailStore, account: str, threads: Vec<Versioned>) needs { std.sys.Fs, std.sys.Stdio } {
+    let result = try write_heads(mut s.db, account, threads)
+    if result is .Err(e) { not_written("local mail store", e) }
+}
+
+priv fn write_heads(mut db: bsqlite.Database, account: str, threads: Vec<Versioned>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction_immediate { mut tx =>
+        for v in threads {
+            if !is_number(v.history_id) { continue }
+            if history_of(mut tx, HEAD_HISTORY, account, v.thread.id)? is .Some(old) {
+                if !newer(v.history_id, old) { continue }
+            }
+            let data = std.json.encode(headers_only(v.thread))
+            let _ = tx.exec_params("INSERT INTO heads (account, id, history_id, data) VALUES (?1, ?2, ?3, ?4)
+                ON CONFLICT (account, id) DO UPDATE SET
+                    history_id = excluded.history_id, data = excluded.data",
+                [txt(account), txt(v.thread.id), txt(v.history_id), bsqlite.OwnedVal.blob(data)])?
+        }
+    }?
+}
+
+/// The stored headers of the listed threads, with their history ids. A thread that the store does
+/// not have is left out.
+pub fn MailStore.heads(mut s: MailStore, account: str, listed: Vec<fax.gmail.ThreadRef>) -> Vec<Versioned> needs { std.sys.Fs } {
+    let out: Vec<Versioned> = []
+    for r in listed {
+        let found = try s.db.query_params("SELECT history_id, data FROM heads WHERE account = ?1 AND id = ?2", [txt(account), txt(r.id)])
+        let .Ok(rows) = found else { continue }
+        let .Some(row) = rows.get(0) else { continue }
+        let .Some(thread) = thread_at(row, 1) else { continue }
+        out.push(Versioned { thread, history_id: text_at(row, 0) })
+    }
+    out
+}
+
+/// Keeps the list of `view` and the history id of the mailbox at which it is correct, in one
+/// transaction. A list that did not change is not written. The headers of threads that no list
+/// has go.
+pub fn MailStore.put_list(mut s: MailStore, account: str, view: str, list: List) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if s.list(account, view) is .Some(old) { if old == list { return } }
+    let result = try write_list(mut s.db, account, view, list, now())
+    if result is .Err(e) { not_written("local mail store", e) }
+}
+
+priv fn write_list(mut db: bsqlite.Database, account: str, view: str, list: List, at: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction_immediate { mut tx =>
+        let _ = tx.exec_params("DELETE FROM listed WHERE account = ?1 AND view = ?2", [txt(account), txt(view)])?
+        for i in 0..list.threads.len() {
+            let _ = tx.exec_params("INSERT INTO listed (account, view, position, id, history_id) VALUES (?1, ?2, ?3, ?4, ?5)",
+                [txt(account), txt(view), int(i.to_i64()), txt(list.threads[i].id), txt(list.threads[i].history_id)])?
+        }
+        let _ = tx.exec_params("INSERT INTO lists (account, view, history_id, saved) VALUES (?1, ?2, ?3, ?4)
+            ON CONFLICT (account, view) DO UPDATE SET
+                history_id = excluded.history_id, saved = excluded.saved",
+            [txt(account), txt(view), txt(list.history_id), int(at)])?
+        let _ = tx.exec_params("DELETE FROM heads WHERE account = ?1
+            AND id NOT IN (SELECT id FROM listed WHERE account = ?1)", [txt(account)])?
+    }?
+}
+
+/// The stored list of `view`.
+pub fn MailStore.list(mut s: MailStore, account: str, view: str) -> Option<List> needs { std.sys.Fs } {
+    let id: Option<Option<str>> = try history_of(mut s.db, "SELECT history_id FROM lists WHERE account = ?1 AND view = ?2", account, view)
+    let history_id = (id?)?
+    let found: Option<bsqlite.RowSet> = try s.db.query_params("SELECT id, history_id FROM listed WHERE account = ?1 AND view = ?2 ORDER BY position", [txt(account), txt(view)])
+    let rows = found?
+    let threads: Vec<fax.gmail.ThreadRef> = []
+    for row in rows.rows { threads.push(fax.gmail.ThreadRef { id: text_at(row, 0), history_id: text_at(row, 1) }) }
+    .Some(List { threads, history_id })
+}
+
+/// The account that saved a list last: the account that was signed in last.
+pub fn MailStore.last_account(mut s: MailStore) -> Option<str> needs { std.sys.Fs } {
+    let found: Option<bsqlite.RowSet> = try s.db.query("SELECT account FROM lists ORDER BY saved DESC LIMIT 1")
+    let rows = found?
+    .Some(text_at(rows.get(0)?, 0))
+}
+
+/// The user opened the thread at `at` (Unix seconds). Eviction keeps it longer.
+pub fn MailStore.opened(mut s: MailStore, account: str, id: str, at: i64) needs { std.sys.Fs, std.sys.Stdio } {
+    let result = try s.db.exec_params("UPDATE threads SET opened = ?3 WHERE account = ?1 AND id = ?2", [txt(account), txt(id), int(at)])
+    if result is .Err(e) { not_written("local mail store", e) }
+}
+
+/// An eviction at the first call, and then at most once in 24 hours. `at` is Unix seconds. Run
+/// the result on a background thread: it has a connection of its own.
+pub fn MailStore.eviction(mut s: MailStore, at: i64) -> Option<Eviction> {
+    if s.evicted is .Some(last) { if at - last < EVICT_EVERY { return .None } }
+    s.evicted = .Some(at)
+    // A store in memory is small, and another connection cannot see it.
+    match s.path {
+        .Some(p) => .Some(Eviction { path: p.clone() })
+        .None => .None
+    }
+}
+
+/// The bytes on disk: the file and its `-wal` and `-shm` files. A store in memory gives the size
+/// of its pages.
+pub fn MailStore.size(mut s: MailStore) -> u64 needs { std.sys.Fs } {
+    if s.path is .Some(p) { return files_size(p) }
+    let pages: Option<i64> = try number(mut s.db, "PRAGMA page_count")
+    let page: Option<i64> = try number(mut s.db, "PRAGMA page_size")
+    ((pages ?? 0) * (page ?? 0)).to_u64()
+}
+
+// ---- the offline queue ----
+
+/// Adds the requests of an action to the end of the offline queue of `account`, in one
+/// transaction. False when the store did not write them.
+pub fn MailStore.enqueue(mut s: MailStore, account: str, q: Queued) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let result = try write_action(mut s.db, account, q)
+    if result is .Err(e) { not_written("offline queue", e) }
+    result is .Ok(_)
+}
+
+priv fn write_action(mut db: bsqlite.Database, account: str, q: Queued) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let before = std.json.encode(q.before)
+    db.transaction_immediate { mut tx =>
+        for op in q.ops {
+            let c = op_columns(op)
+            let _ = tx.exec_params("INSERT INTO queue (account, action, thread, message, method, add_labels, remove_labels, queued, before)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                [txt(account), int(q.action), txt(q.thread), opt(c.message), txt(c.method), txt(c.add), txt(c.remove), int(q.at), txt(before)])?
+        }
+    }?
+}
+
+/// The offline queue of `account`: its actions in their order.
+pub fn MailStore.queue(mut s: MailStore, account: str) -> Vec<Queued> needs { std.sys.Fs } {
+    let out: Vec<Queued> = []
+    let found = try s.db.query_params("SELECT action, thread, message, method, add_labels, remove_labels, queued, before
+        FROM queue WHERE account = ?1 ORDER BY id", [txt(account)])
+    let .Ok(rows) = found else { return out }
+    for row in rows.rows {
+        let action = int_at(row, 0)
+        let at = out.len()
+        for i in 0..out.len() { if out[i].action == action { at = i } }
+        if at == out.len() {
+            let before: Option<Vec<MessageLabels>> = try std.json.decode<Vec<MessageLabels>>(text_at(row, 7))
+            out.push(Queued { action, thread: text_at(row, 1), ops: [], at: int_at(row, 6), before: before ?? [] })
+        }
+        let columns = Columns { message: opt_at(row, 2), method: text_at(row, 3), add: text_at(row, 4), remove: text_at(row, 5) }
+        if row_op(columns) is .Some(op) { out[at].ops.push(op.clone()) }
+    }
+    out.retain { q => !q.ops.is_empty() }
+    out
+}
+
+/// Removes the requests of `action` from the offline queue of `account`.
+pub fn MailStore.dequeue(mut s: MailStore, account: str, action: i64) needs { std.sys.Fs, std.sys.Stdio } {
+    let result = try s.db.exec_params("DELETE FROM queue WHERE account = ?1 AND action = ?2", [txt(account), int(action)])
+    if result is .Err(e) { not_written("offline queue", e) }
+}
+
+// ---- the outbox ----
+
+/// Adds a message to the end of the outbox of `account`. A message with an id of 0 gets a new id.
+/// The result is the id, or `.None` when the store did not write it.
+pub fn MailStore.put_unsent(mut s: MailStore, account: str, u: Unsent) -> Option<i64> needs { std.sys.Fs, std.sys.Stdio } {
+    let id: bsqlite.OwnedVal = if u.id == 0 { .Null } else { .Int(u.id) }
+    let result = try s.db.exec_params("INSERT INTO outbox (id, account, draft, thread, raw, queued, sending, refused, edited, expect)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        [id, txt(account), opt(u.draft), opt(u.thread), bsqlite.OwnedVal.blob(u.raw), int(u.at),
+            bsqlite.OwnedVal.bool(u.sending), opt(u.refused), bsqlite.OwnedVal.bool(u.edited), opt(u.expect)])
+    match result {
+        .Ok(_) => .Some(s.db.last_insert_rowid())
+        .Err(e) => { not_written("outbox", e); .None }
+    }
+}
+
+/// The outbox of `account`, in its order.
+pub fn MailStore.unsent(mut s: MailStore, account: str) -> Vec<Unsent> needs { std.sys.Fs, std.sys.Stdio } {
+    let out: Vec<Unsent> = []
+    let found = try s.db.query_params("SELECT id, draft, thread, raw, queued, sending, refused, edited, expect
+        FROM outbox WHERE account = ?1 ORDER BY id", [txt(account)])
+    match found {
+        .Ok(rows) => {
+            for row in rows.rows {
+                let raw = match row.vals[3].as_blob() {
+                    .Some(bytes) => std.text.from_utf8_lossy(bytes)
+                    .None => ""
+                }
+                out.push(Unsent {
+                    id: int_at(row, 0), draft: opt_at(row, 1), thread: opt_at(row, 2), raw, at: int_at(row, 4)
+                    sending: int_at(row, 5) != 0, refused: opt_at(row, 6), edited: int_at(row, 7) != 0, expect: opt_at(row, 8)
+                })
+            }
+        }
+        .Err(e) => std.sys.Stdio.eprintln("fax: outbox not read: ${bsqlite.error_text(e)}")
+    }
+    out
+}
+
+/// Writes the draft id, the send state, the refusal and the edit mark of a message of the outbox.
+pub fn MailStore.update_unsent(mut s: MailStore, account: str, u: Unsent) needs { std.sys.Fs, std.sys.Stdio } {
+    let result = try s.db.exec_params("UPDATE outbox SET draft = ?3, sending = ?4, refused = ?5, edited = ?6 WHERE account = ?1 AND id = ?2",
+        [txt(account), int(u.id), opt(u.draft), bsqlite.OwnedVal.bool(u.sending), opt(u.refused), bsqlite.OwnedVal.bool(u.edited)])
+    if result is .Err(e) { not_written("outbox", e) }
+}
+
+/// Removes a message from the outbox of `account`.
+pub fn MailStore.remove_unsent(mut s: MailStore, account: str, id: i64) needs { std.sys.Fs, std.sys.Stdio } {
+    let result = try s.db.exec_params("DELETE FROM outbox WHERE account = ?1 AND id = ?2", [txt(account), int(id)])
+    if result is .Err(e) { not_written("outbox", e) }
+}

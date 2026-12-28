@@ -1,0 +1,124 @@
+/// The recipients of a message in the mail view: one line below the sender, such as
+/// `to Maya Okafor, Theo Brandt, cc me +2`, and the full list with the addresses behind it.
+///
+/// Names and addresses come from the headers of the mail, so they are hostile text. The HTML
+/// here escapes each one. The mail view has no script, so the line is a link of the page, as
+/// the other controls.
+namespace fax.recipients
+
+/// The characters of names that the line of an open message shows before `+N`.
+const LINE_CHARS: u64 = 72
+/// The same for the row of a closed message.
+const ROW_CHARS: u64 = 32
+
+/// The recipients of one header, with the name of the header.
+@derive(Eq, Show)
+pub struct Section { kind: str, list: Vec<fax.compose.Recipient> }
+
+/// The recipients of one `To`, `Cc` or `Bcc` header. The names are decoded (RFC 2047). An item
+/// that is not an address goes away, and a group (`Team: ann@example.com, bob@example.com;`)
+/// gives its members.
+pub fn parse(header: str) -> Vec<fax.compose.Recipient> {
+    let out: Vec<fax.compose.Recipient> = []
+    for part in fax.compose.split_addresses(header) {
+        if fax.compose.parse_address(without_group(part)) is .Some(r) {
+            let name: str = ""
+            for c in fax.attachments.decode_words(r.name).chars() {
+                let control = c < 32 || (c >= 127 && c < 160)
+                if !control && !fax.attachments.direction_mark(c) { name.push_scalar(c) }
+            }
+            out.push(fax.compose.Recipient { name: name.trim(), email: r.email.clone() })
+        }
+    }
+    out
+}
+
+/// The part after the name of a group: `Team: ann@example.com` gives `ann@example.com`. A colon
+/// in quotes or in angle brackets does not count.
+fn without_group(part: str) -> str {
+    let quoted = false
+    for i in 0..part.len() {
+        let b = part.byte(i)
+        if b == '"' { quoted = !quoted }
+        else if b == '<' && !quoted { break }
+        else if b == ':' && !quoted { return part[i + 1..].clone() }
+    }
+    part.clone()
+}
+
+/// The recipients of `message` by header. A header without a recipient goes away. Only the copy
+/// of a message that the user sent has a `Bcc`.
+pub fn sections(message: fax.gmail.Message) -> Vec<Section> {
+    let out: Vec<Section> = []
+    for header in [("to", message.to.clone()), ("cc", message.cc.clone()), ("bcc", message.bcc.clone())] {
+        let list = parse(header.1)
+        if !list.is_empty() { out.push(Section { kind: header.0.clone(), list }) }
+    }
+    out
+}
+
+/// The name of a recipient on the line: `me` for the address of the account, else the display
+/// name, else the address.
+pub fn label(recipient: fax.compose.Recipient, me: str) -> str {
+    if !me.is_empty() && recipient.email.eq_ignore_ascii_case(me) { return "me" }
+    if recipient.name.is_empty() { recipient.email.clone() } else { recipient.name.clone() }
+}
+
+/// The text of the line and the number of recipients that it does not show. The names that fit
+/// in `budget` characters show, in order. The first name always shows.
+pub fn line(sections: Vec<Section>, me: str, budget: u64) -> (str, u64) {
+    let used: u64 = 0
+    let hidden: u64 = 0
+    let parts: Vec<str> = []
+    for section in sections {
+        let names: Vec<str> = []
+        for recipient in section.list {
+            let name = label(recipient, me)
+            let cost = fax.text.char_count(name) + 2 + if names.is_empty() { section.kind.len() + 1 } else { 0 }
+            if hidden == 0 && (used == 0 || used + cost <= budget) {
+                used += cost
+                names.push(name)
+            } else {
+                hidden += 1
+            }
+        }
+        if !names.is_empty() { parts.push("${section.kind} ${std.text.join(names, ", ")}") }
+    }
+    (std.text.join(parts, ", "), hidden)
+}
+
+/// `Name <address>`, or the address alone.
+fn full(recipient: fax.compose.Recipient) -> str {
+    if recipient.name.is_empty() { recipient.email.clone() } else { "${recipient.name} <${recipient.email}>" }
+}
+
+/// The line of an open message, below its header. `href` is its control, which shows or hides
+/// each recipient with the address. With `open`, the list shows below the line. Empty when the
+/// message has no recipient.
+pub fn html(message: fax.gmail.Message, me: str, open: bool, href: str) -> str {
+    let sections = sections(message)
+    if sections.is_empty() { return "" }
+    let (text, hidden) = line(sections, me, LINE_CHARS)
+    let all: str = ""
+    if open {
+        all.push("<div class=\"all\">")
+        for section in sections {
+            let names: Vec<str> = []
+            for r in section.list { names.push(fax.mail_html.escape(full(r))) }
+            all.push("<div>${section.kind}</div><div>${std.text.join(names, ", ")}</div>")
+        }
+        all.push("</div>")
+    }
+    let shown: str = if open { " shown" } else { "" }
+    let title: str = if open { "Hide recipients" } else { "Show all recipients" }
+    "<div class=\"to$shown\"><a href=\"$href\" title=\"$title\"><span class=\"line\">${fax.mail_html.escape(text)}</span>${more(hidden)}<svg viewBox=\"0 0 24 24\"><path d=\"m6 9 6 6 6-6\"/></svg></a>$all</div>"
+}
+
+/// The recipients in the row of a closed message, after the name.
+pub fn row(message: fax.gmail.Message, me: str) -> str {
+    let (text, hidden) = line(sections(message), me, ROW_CHARS)
+    if text.is_empty() { return "" }
+    "<div class=\"rcpt\"><span class=\"line\">${fax.mail_html.escape(text)}</span>${more(hidden)}</div>"
+}
+
+fn more(hidden: u64) -> str { if hidden == 0 { "" } else { "<span class=\"more\">+$hidden</span>" } }

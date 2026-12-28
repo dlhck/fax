@@ -1,0 +1,114 @@
+/// The drawing of the reply box.
+namespace fax.reply_ui
+
+/// The box grows with its text and the signature to this height, and scrolls after that.
+const MAX: f32 = 200.0
+const MIN: f32 = 72.0
+const TOP: f32 = 12.0
+const BOTTOM: f32 = 24.0
+const FOOTER: f32 = 32.0
+/// The page is a rectangle. The inset keeps it inside the round corners.
+const INSET: f32 = 4.0
+const GAP: f32 = 6.5
+const SIDE: f32 = 10.0
+
+fn text_h(s: fax.app.State) -> f32 { std.num.clamp(s.reply.editor.height, MIN, MAX) }
+
+/// The box shows: a dialog can be over it.
+fn shows(s: fax.app.State) -> bool { s.reply.open && s.mail_shows() && ready(s) }
+
+/// The height of the pane below the mail.
+pub fn height(s: fax.app.State, mut v: ui.View<fax.app.Msg>) -> f32 {
+    if !shows(s) { return 0.0 }
+    let (_, w) = fax.draw.column(s)
+    let files = if s.reply.files.is_empty() { 0.0 } else { fax.attach_ui.height(s.reply.files, w - 2.0 - 2.0 * SIDE, mut v) + GAP }
+    1.0 + TOP + 2.0 + INSET + text_h(s) + GAP + files + FOOTER + SIDE + BOTTOM
+}
+
+/// The place of the page of the text.
+pub fn frame(s: fax.app.State, mut v: ui.View<fax.app.Msg>) -> Option<fax.editor_view.Frame> {
+    if !shows(s) { return .None }
+    let (side, w) = fax.draw.column(s)
+    let y = s.h - fax.app.INSET - 1.0 - height(s, mut v) + 1.0 + TOP + 1.0 + INSET
+    .Some(fax.editor_view.Frame { x: fax.app.SIDEBAR + 1.0 + fax.app.LIST + side + 1.0 + INSET, y, w: w - 2.0 - 2.0 * INSET, h: text_h(s) })
+}
+
+/// The whole box around the page `f`.
+pub fn around(s: fax.app.State, f: fax.editor_view.Frame) -> fax.editor_view.Frame {
+    let (edge, end) = (1.0 + INSET, s.h - fax.app.INSET - 1.0 - BOTTOM)
+    fax.editor_view.Frame { x: f.x - edge, y: f.y - edge, w: f.w + 2.0 * edge, h: end - f.y + edge }
+}
+
+/// The box at the end of the pane.
+pub fn box(s: fax.app.State, palette: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    if !shows(s) { return }
+    let (side, w) = fax.draw.column(s)
+    let p = fax.draw.over(s.palette(), palette.elevated)
+    let popup = popup_open(s)
+    fax.draw.hline(mut v, palette)
+    v.col("reply", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: side, top: TOP, bottom: BOTTOM } }) { mut v =>
+        if popup { v.on_click(.Reply(.ToText)); v.describe_click_label("Mail") }
+        let style = v.style(ui.Style { bg: .Some(p.elevated), border: .Some(palette.border), border_w: 1.0, radius: fax.theme.RADIUS_8 })
+        v.col("box", ui.Box { w: .Fixed(w), h: .Hug, gap: GAP, pad: ui.Insets { left: 1.0, right: 1.0, top: 1.0, bottom: SIDE + 1.0 }, style }) { mut v =>
+            v.col("text", ui.Box { w: .Fill, h: .Fixed(INSET + text_h(s)), pad: ui.Insets { left: INSET, top: INSET } }) { mut v =>
+                v.on_click(.Reply(.ToText))
+                v.describe_click_label("Reply text")
+                fax.editor_view.still(s, .Reply, w - 2.0 - 2.0 * INSET, text_h(s), mut v)
+            }
+            if !s.reply.files.is_empty() {
+                v.col("files row", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(SIDE, 0.0) }) { mut v =>
+                    fax.attach_ui.draw(mut v, p, s.reply.files, w - 2.0 - 2.0 * SIDE, s.reply.chip, { i => .Reply(.RemoveFile(i)) }, { i => .Reply(.PreviewFile(i)) })
+                }
+            }
+            footer(s, p, w - 2.0 - 2.0 * SIDE, mut v)
+        }
+    }
+}
+
+fn footer(s: fax.app.State, p: fax.theme.Palette, w: f32, mut v: ui.View<fax.app.Msg>) {
+    let gap: f32 = 9.75
+    let quiet = fax.draw.Ink { color: p.text_tertiary }
+    v.row("footer", ui.Box { w: .Fill, h: .Fixed(FOOTER), gap, align: .Center, pad: ui.Insets.xy(SIDE, 0.0) }) { mut v =>
+        fax.draw.icon_button(mut v, p, "paperclip", "Attach files", "⌘⇧A", p.text_tertiary, .Reply(.Attach))
+        fax.draw.icon_button(mut v, p, "file-text", "Templates", "⌘⇧T", p.text_tertiary, .Templates(.Open))
+        fax.draw.icon_button(mut v, p, "signature", "Signature", "⌘⇧L", p.text_tertiary, .Reply(.Signatures))
+        if s.composer.aliases.len() > 1 && alias(s) is .Some(a) {
+            let used = 3.0 * fax.composer_ui.ICON_BUTTON + fax.composer_ui.button_w("Send later", mut v) + fax.composer_ui.button_w("Reply", mut v) + (if s.reply.saved is .Some(_) { 7.0 } else { 5.0 }) * gap
+                + v.measure_text("From${s.reply.saved ?? ""}", fax.draw.font(quiet)) + 3.25
+            v.row("from row", ui.Box { w: .Hug, h: .Hug, gap: 3.25, align: .Center }) { mut v =>
+                fax.draw.text(mut v, "label", "From", quiet)
+                fax.menu_ui.from_button(mut v, p, a, w - used, .Reply(.From))
+            }
+        }
+        v.row("space", ui.Box { w: .Fill, h: .Hug }) { mut _v => () }
+        if s.reply.saved is .Some(text) { v.row("saved", ui.Box { w: .Hug, h: .Hug }) { mut v => v.describe_live_polite(); fax.draw.text(mut v, "text", text, quiet) } }
+        fax.control.button(mut v, p, "later", fax.control.Button { label: "Send later", look: .Ghost }, .Reply(.Later))
+        v.row("send", ui.Box { w: .Hug, h: .Hug }) { mut v =>
+            fax.control.button(mut v, p, "button", fax.control.Button { label: "Reply", look: .Primary }, .Reply(.Send))
+            fax.draw.tip(mut v, "Reply", "⌘↵")
+        }
+    }
+}
+
+/// The open list, above the footer and over the text and the mail.
+pub fn popups(s: fax.app.State, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    if !shows(s) || !popup_open(s) { return }
+    let (side, _) = fax.draw.column(s)
+    let pad = ui.Insets { left: fax.app.SIDEBAR + 1.0 + fax.app.LIST + side + 1.0 + SIDE, bottom: fax.app.INSET + 1.0 + BOTTOM + 1.0 + SIDE + FOOTER + 8.0 }
+    v.col("reply popup", ui.Box { w: .Fill, h: .Fill, justify: .End, pad }) { mut v =>
+        if s.reply.picker is .Some(x) {
+            fax.menu_ui.list(mut v, p, "list", fax.menu_ui.alias_rows(s.composer.aliases), x.highlighted, .Some(x.selected)) { i => .Reply(.PickFrom(i)) }
+        }
+        if s.reply.menu is .Some(x) {
+            let items = fax.signatures.items(s.signatures.store, s.composer.aliases, s.signatures.account)
+            fax.menu_ui.list(mut v, p, "list", fax.menu_ui.signature_rows(items), x.highlighted, .Some(x.selected)) { i => .Reply(.PickSignature(i)) }
+        }
+    }
+}
+
+/// The keys of the open list. The result is true when a list is open: it takes all keys.
+pub fn popup_keys(s: fax.app.State, mut v: ui.View<fax.app.Msg>) -> bool {
+    if !shows(s) || !popup_open(s) { return false }
+    fax.menu_ui.keys(mut v) { key => .Reply(.ListKey(key.clone())) }
+    true
+}

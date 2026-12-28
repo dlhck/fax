@@ -1,0 +1,701 @@
+/// The Gmail REST client. All calls block: a worker thread makes them.
+namespace fax.gmail
+
+/// What a request to Google needs.
+pub bundle Web = { fax.os.Http, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+
+const API: str = "https://gmail.googleapis.com/gmail/v1/users/me"
+const UPLOAD_API: str = "https://gmail.googleapis.com/upload/gmail/v1/users/me"
+/// The batch endpoint of Gmail: `rootUrl` and `batchPath` of the discovery document.
+const BATCH_URL: str = "https://gmail.googleapis.com/batch"
+/// Threads in a page of `threads.list`.
+pub const PAGE_SIZE: u64 = 50
+/// The most entries that one list request gives: the maximum of `maxResults`. The cost is the same.
+pub const MAX_RESULTS: u64 = 500
+/// The first build of the address book reads this many sent messages.
+const SENT_MESSAGES: u64 = 200
+/// A refresh reads at most this many, the oldest of the new ones first.
+const REFRESH_MESSAGES: u64 = 500
+/// Pages of ids that a refresh follows. A page costs 5 units.
+const REFRESH_PAGES: u64 = 20
+/// A `messages.get` of the headers costs 20 units, so this is 3,000 units per minute.
+const SENT_GET_INTERVAL: i64 = 400
+/// The headers that the list and the thread header show, and the type for the paperclip.
+const LIST_HEADERS: [str; 9] = ["From", "To", "Cc", "Bcc", "Subject", "Message-ID", "References", "Reply-To", "Content-Type"]
+
+/// Quota units per call, from the quota page of the Gmail API. The format of a get changes its
+/// cost.
+const MESSAGE_METADATA: u32 = 20
+const MESSAGE_FULL: u32 = 60
+const ATTACHMENT_GET: u32 = 20
+const LABELS_CHANGE: u32 = 5
+const FILTERS_CREATE: u32 = 5
+const MESSAGE_INSERT: u32 = 25
+const MESSAGE_TRASH: u32 = 20
+const SEND: u32 = 100
+const HISTORY_LIST: u32 = 2
+const DRAFTS_LIST: u32 = 5
+const DRAFT_GET: u32 = 20
+const DRAFT_GET_FULL: u32 = 60
+const DRAFT_CREATE: u32 = 10
+const DRAFT_UPDATE: u32 = 15
+const DRAFT_SEND: u32 = 100
+const DRAFT_DELETE: u32 = 10
+/// The most messages of one `messages.batchModify`.
+pub const BATCH_MESSAGES: u64 = 1000
+/// A history sync reads at most this many pages. More changes than that cost less with a full
+/// sync.
+const HISTORY_PAGES: u64 = 4
+/// The largest message that `messages.send` takes: `maxSize` of its media upload in the Gmail
+/// discovery document, 35 MiB. Base64 makes a file about 37% larger, so 25 MiB of files fill
+/// most of it.
+pub const MAX_MESSAGE: u64 = 36_700_160
+/// The boundary of an upload. No line of a message starts with it.
+const UPLOAD: str = "=_fax_upload_-"
+/// Threads in one batch request of the caching run. Each call counts for the quota: 10 threads
+/// with bodies are 1,200 units, a third of the background budget of a minute.
+pub const BATCH_THREADS: u64 = 10
+
+/// What a request costs, whether it can wait for the quota, and how it waits for Gmail.
+struct Call {
+    units: u32
+    background: bool = false
+    /// A request of a bulk action. Its units count for `BULK_UNITS`.
+    bulk: bool = false
+    wait: fax.net.Wait = .Short
+}
+
+/// The user waits for it, so it never waits for the quota.
+fn now(units: u32) -> Call { Call { units } }
+fn later(units: u32) -> Call { Call { units, background: true, wait: .Long } }
+fn now_or_later(units: u32, background: bool) -> Call { if background { later(units) } else { now(units) } }
+/// A request of a view load. The view shows a rate limit and tries again itself.
+fn view_call(units: u32) -> Call { Call { units, wait: .Shown } }
+/// A request of a bulk action. The caller waits for `Gmail.bulk_wait` first. A rate limit ends it
+/// at once with `Limited`, so that the action can show the wait.
+fn bulk_call(units: u32) -> Call { Call { units, bulk: true, wait: .Shown } }
+
+struct Session {
+    budget: Budget
+    /// The session ended. Background work that waits for the quota stops.
+    stopped: bool = false
+}
+
+/// The session of one account. Threads share it with `share`, and each one releases it.
+pub linear struct Gmail {
+    priv auth: std.sync.Shared<std.sync.Mutex<fax.oauth.Auth>>
+    priv session: std.sync.Shared<std.sync.Mutex<Session>>
+}
+
+pub fn connect(auth: fax.oauth.Auth) -> Gmail {
+    Gmail {
+        auth: std.sync.Shared.new_mutex<fax.oauth.Auth>(auth.clone()),
+        session: std.sync.Shared.new_mutex<Session>(Session { budget: Budget {} }),
+    }
+}
+
+pub fn Gmail.share(g: Gmail) -> Gmail { Gmail { auth: std.sync.Shared.share(g.auth), session: std.sync.Shared.share(g.session) } }
+
+/// The access of the session, for the IMAP connection.
+pub fn Gmail.access(g: Gmail) -> std.sync.Shared<std.sync.Mutex<fax.oauth.Auth>> { std.sync.Shared.share(g.auth) }
+
+pub fn Gmail.release(move g: Gmail) {
+    let Gmail { auth, session } = move g
+    std.sync.Shared.release_mutex(move auth)
+    std.sync.Shared.release_mutex(move session)
+}
+
+/// Ends the session: background work that waits for the quota sends no request.
+pub fn Gmail.stop(g: Gmail) { std.sync.Shared.with_mutex(g.session) { mut s => s.stopped = true } }
+fn Gmail.stopped(g: Gmail) -> bool { std.sync.Shared.with_mutex(g.session) { mut s => s.stopped } }
+
+/// Background work waits until `unhold`. A view load holds it.
+pub fn Gmail.hold(g: Gmail) { std.sync.Shared.with_mutex(g.session) { mut s => s.budget.held += 1 } }
+pub fn Gmail.unhold(g: Gmail) { std.sync.Shared.with_mutex(g.session) { mut s => s.budget.held -= 1 } }
+/// Background work waits until `idle`. A bulk action holds it.
+pub fn Gmail.busy(g: Gmail) { std.sync.Shared.with_mutex(g.session) { mut s => s.budget.bulks += 1 } }
+pub fn Gmail.idle(g: Gmail) { std.sync.Shared.with_mutex(g.session) { mut s => s.budget.bulks -= 1 } }
+
+/// How long the next request of a bulk action must wait before it spends `units`, in nanoseconds.
+pub fn Gmail.bulk_wait(g: Gmail, units: u32) -> Option<u64> needs { std.sys.Clock } {
+    let at = std.sys.Clock.now()
+    std.sync.Shared.with_mutex(g.session) { mut s => s.budget.bulk_room(at, units) }
+}
+/// How long a view load must wait before it fetches threads that cost `units`, in nanoseconds.
+pub fn Gmail.view_wait(g: Gmail, units: u32) -> Option<u64> needs { std.sys.Clock } {
+    let at = std.sys.Clock.now()
+    std.sync.Shared.with_mutex(g.session) { mut s => s.budget.room(at, units) }
+}
+/// The quota units of a `threads.get`.
+pub fn thread_cost(full: bool) -> u32 { if full { THREAD_FULL } else { THREAD_METADATA } }
+
+/// The access token, or a new one after Gmail refused `refused`.
+pub fn Gmail.token(g: Gmail, refused: Option<str>) -> str needs { fax.os.Http, std.sys.Clock } fails { fax.net.Error } {
+    std.sync.Shared.with_mutex(g.auth) { mut a => if refused is .Some(old) { a.renew(old)? } else { a.access_token()? } }
+}
+
+/// True when the session has the scope.
+pub fn Gmail.permits(g: Gmail, wanted: str) -> bool needs { fax.os.Http, std.sys.Clock } fails { fax.net.Error } {
+    std.sync.Shared.with_mutex(g.auth) { mut a => a.permits(wanted)? }
+}
+
+/// Records `units` of background work. It waits first while a view loads or the budget is spent,
+/// and looks at the end of the session and at `current` at least each 200 ms.
+fn Gmail.reserve_later(g: Gmail, units: u32, current: () -> bool, mut tally: fax.net.Tally) needs { std.sys.Clock } fails { fax.net.Error } {
+    loop {
+        if g.stopped() { fail .Other("The session ended") }
+        if !current() { fail .Other("The run stopped") }
+        let at = std.sys.Clock.now()
+        let waits: Option<u64> = std.sync.Shared.with_mutex(g.session) { mut s => s.budget.reserve(at, units, true) }
+        let .Some(wait) = waits else { return }
+        let ms = std.num.min(wait, HOLD_POLL).to_i64() / 1_000_000
+        tally.budget_wait_ms += ms
+        std.sys.Clock.sleep(std.time.millis(ms))
+    }
+}
+
+/// Sends the request with the token of the session. If Gmail refuses the token, Gmail did
+/// nothing, so the request goes one more time with a new token. This is also correct for a
+/// request that must not repeat.
+fn Gmail.send_request(g: Gmail, call: Call, repeatable: bool, mut tally: fax.net.Tally, r: fax.os.Request) -> fax.net.Reply
+    needs { Web } fails { fax.net.Error } {
+    if call.background {
+        g.reserve_later(call.units, { => true }, mut tally)?
+    } else {
+        let spent = Spent { at: std.sys.Clock.now(), units: call.units }
+        std.sync.Shared.with_mutex(g.session) { mut s =>
+            let _ = s.budget.reserve(spent.at, spent.units, false)
+            if call.bulk { s.budget.bulk_spent.push(spent) }
+        }
+    }
+    // The token comes after the wait, so that a long wait does not make it old.
+    let token = g.token(.None)?
+    match try fax.net.call(repeatable, call.wait, mut tally, signed(r, token)) {
+        .Ok(reply) => return reply,
+        .Err(e) => if !(e is .Unauthorized(_)) { fail e.clone() },
+    }
+    std.sys.Stdio.eprintln("fax: gmail refused the access token, getting a new one")
+    let next = g.token(.Some(token))?
+    fax.net.call(repeatable, call.wait, mut tally, signed(r, next))?
+}
+
+fn signed(r: fax.os.Request, token: str) -> fax.os.Request {
+    let out = r.clone()
+    out.headers.push(("Authorization", "Bearer $token"))
+    out
+}
+
+fn url_of(path: str, query: Vec<(str, str)>) -> str {
+    let out: str = "$API$path"
+    for i in 0..query.len() {
+        out.push(if i == 0 { "?" } else { "&" })
+        out.push("${query[i].0}=${fax.net.encode(query[i].1)}")
+    }
+    out
+}
+
+fn Gmail.get_text(g: Gmail, call: Call, path: str, query: Vec<(str, str)>, mut tally: fax.net.Tally) -> str needs { Web } fails { fax.net.Error } {
+    (g.send_request(call, true, mut tally, fax.os.Request { url: url_of(path, query) })?).body
+}
+
+fn Gmail.get(g: Gmail, call: Call, path: str, query: Vec<(str, str)>, mut tally: fax.net.Tally) -> std.json.Value needs { Web } fails { fax.net.Error } {
+    let parsed: Option<std.json.Value> = try std.json.Value.parse(g.get_text(call, path, query, mut tally)?)
+    let .Some(v) = parsed else { fail .Parse }
+    v
+}
+
+/// A write with a JSON body, or without one for `.None`. It is not repeated after a server error,
+/// because Gmail may have done it.
+fn Gmail.write(g: Gmail, call: Call, method: str, path: str, body: Option<std.json.Value>) -> str needs { Web } fails { fax.net.Error } {
+    let r = fax.os.Request { method: method.clone(), url: "$API$path" }
+    if body is .Some(b) {
+        r.headers.push(("Content-Type", "application/json"))
+        r.body = std.bytes.of_str(b.encode())
+    }
+    let tally = fax.net.Tally {}
+    (g.send_request(call, false, mut tally, r)?).body
+}
+
+/// Gmail accepted the request, so an answer that does not parse is not a failure to hide.
+fn written(body: str) -> std.json.Value fails { fax.net.Error } {
+    let parsed: Option<std.json.Value> = try std.json.Value.parse(body)
+    let .Some(v) = parsed else { fail .Unsure { text: "unreadable answer", network: false } }
+    v
+}
+
+pub fn Gmail.profile_email(g: Gmail) -> str needs { Web } fails { fax.net.Error } {
+    let tally = fax.net.Tally {}
+    json_text(g.get(now(1), "/profile", [], mut tally)?, "emailAddress")
+}
+
+/// The id of the current history record of the mailbox. Each change of the mailbox gives a new
+/// one. It waits for the quota as background work.
+pub fn Gmail.history_id(g: Gmail) -> str needs { Web } fails { fax.net.Error } {
+    let tally = fax.net.Tally {}
+    json_text(g.get(later(1), "/profile", [], mut tally)?, "historyId")
+}
+
+/// The changes of the mailbox since the history id `start`, as a request of a view load. `.None`
+/// when Gmail has no history from `start` on (HTTP 404), or when there are too many pages. Then a
+/// full sync is cheaper and correct.
+pub fn Gmail.history(g: Gmail, start: str, mut tally: fax.net.Tally) -> Option<Changes> needs { Web } fails { fax.net.Error } {
+    let out = Changes {}
+    let token: Option<str> = .None
+    for _ in 0..HISTORY_PAGES {
+        let query: Vec<(str, str)> = [("startHistoryId", start.clone()), ("maxResults", "500")]
+        if token is .Some(t) { query.push(("pageToken", t.clone())) }
+        let page = match try g.get(view_call(HISTORY_LIST), "/history", query, mut tally) {
+            .Ok(p) => p,
+            .Err(e) => { if e is .NotFound(_) { return .None }; fail e.clone() }
+        }
+        parse_history(page, mut out.changes)
+        out.history_id = json_text(page, "historyId")
+        token = next_page(page)
+        if token is .None { return .Some(out) }
+    }
+    .None
+}
+
+/// The newest `size` threads of `source`, newest first, from the page `page` on, and the token of
+/// the page after them.
+pub fn Gmail.thread_refs(g: Gmail, source: Source, size: u64, page: Option<str>, mut tally: fax.net.Tally) -> (Vec<ThreadRef>, Option<str>)
+    needs { Web } fails { fax.net.Error } {
+    let list = g.get(view_call(THREADS_LIST), "/threads", list_query(source, size, page), mut tally)?
+    (parse_refs(list), next_page(list))
+}
+
+/// One thread. A thread that Gmail does not have (HTTP 404) gives `.None`: for example, its only
+/// draft was sent or discarded after the list.
+fn Gmail.fetch(g: Gmail, id: str, call: Call, full: bool, mut tally: fax.net.Tally) -> Option<Fetched> needs { Web } fails { fax.net.Error } {
+    let query: Vec<(str, str)> = [("format", if full { "full" } else { "metadata" })]
+    if !full { for name in LIST_HEADERS { query.push(("metadataHeaders", name.clone())) } }
+    match try g.get_text(call, "/threads/$id", query, mut tally) {
+        .Ok(body) => read_thread(body, full)?,
+        .Err(e) => if e is .NotFound(_) { .None } else { fail e.clone() },
+    }
+}
+
+/// One thread that the user waits for. With `full`, it has the bodies and costs three times as
+/// much quota.
+pub fn Gmail.thread(g: Gmail, id: str, full: bool, mut tally: fax.net.Tally) -> Option<Fetched> needs { Web } fails { fax.net.Error } {
+    g.fetch(id, now(thread_cost(full)), full, mut tally)?
+}
+
+/// One thread of a view load.
+pub fn Gmail.view_thread(g: Gmail, id: str, full: bool, mut tally: fax.net.Tally) -> Option<Fetched> needs { Web } fails { fax.net.Error } {
+    g.fetch(id, view_call(thread_cost(full)), full, mut tally)?
+}
+
+/// One thread with its bodies, for the local mail store. It waits for the quota as background
+/// work does, and stops when `current` is false or the session ended.
+pub fn Gmail.thread_later(g: Gmail, id: str, current: () -> bool, mut tally: fax.net.Tally) -> Option<Fetched> needs { Web } fails { fax.net.Error } {
+    g.reserve_later(THREAD_FULL, current, mut tally)?
+    // The units are recorded, so the request does not wait for the quota again.
+    g.fetch(id, Call { units: 0, wait: .Long }, true, mut tally)?
+}
+
+/// Several threads with their bodies in one batch request, for the local mail store. A call that
+/// failed in the batch goes again alone with the rules of `thread_later`. The result has the
+/// threads in the order of `ids`, up to the first error. `.None` is a thread that Gmail does not
+/// have.
+pub fn Gmail.threads_later(g: Gmail, ids: Vec<str>, current: () -> bool, mut tally: fax.net.Tally)
+    -> Vec<(str, Option<Fetched>)> needs { Web } fails { fax.net.Error } {
+    g.reserve_later(THREAD_FULL * ids.len().to_u32(), current, mut tally)?
+    let r = fax.os.Request {
+        method: "POST", url: BATCH_URL, headers: [("Content-Type", "multipart/mixed; boundary=$BATCH")],
+        body: std.bytes.of_str(batch_body(ids)),
+    }
+    let reply = g.send_request(Call { units: 0, wait: .Long }, true, mut tally, r)?
+    let answers = parse_batch(reply.body)
+    let out: Vec<(str, Option<Fetched>)> = []
+    for i in 0..ids.len() {
+        let known: Option<BatchAnswer> = .None
+        for a in answers { if a.index == i { known = .Some(a.clone()) } }
+        let fetched: Option<Fetched> = if known is .Some(a) && a.status == 200 {
+            read_thread(a.body, true)?
+        } else if known is .Some(a) && a.status == 404 {
+            .None
+        } else {
+            g.thread_later(ids[i], current, mut tally)?
+        }
+        out.push((ids[i].clone(), fetched))
+    }
+    out
+}
+
+/// One message with its body, for Jev. It can wait for the quota.
+pub fn Gmail.message(g: Gmail, id: str) -> Message needs { Web } fails { fax.net.Error } {
+    parse_message(g.raw_message(id, later(MESSAGE_FULL), [("format", "full")])?)
+}
+
+fn Gmail.raw_message(g: Gmail, id: str, call: Call, query: Vec<(str, str)>) -> RawMessage needs { Web } fails { fax.net.Error } {
+    let tally = fax.net.Tally {}
+    let parsed: Option<RawMessage> = try std.json.decode<RawMessage>(g.get_text(call, "/messages/$id", query, mut tally)?)
+    let .Some(raw) = parsed else { fail .Parse }
+    raw
+}
+
+/// The decoded bytes of one attachment of the message `message_id`. Bytes that came with the
+/// message cost nothing. Else it is one request, which the user waits for.
+pub fn Gmail.attachment(g: Gmail, message_id: str, a: Attachment) -> Vec<u8> needs { Web } fails { fax.net.Error } {
+    let id = match a.body { .Data(bytes) => return bytes.clone(), .Id(id) => id.clone() }
+    let tally = fax.net.Tally {}
+    let body = g.get(now(ATTACHMENT_GET), "/messages/$message_id/attachments/$id", [], mut tally)?
+    let .Some(bytes) = decode_data(json_text(body, "data")) else { fail .Other("attachment without data") }
+    bytes
+}
+
+/// All labels of the account. Creates the `required` labels that do not exist.
+pub fn Gmail.labels(g: Gmail, required: Vec<str>) -> Vec<Label> needs { Web } fails { fax.net.Error } {
+    let tally = fax.net.Tally {}
+    let labels: Vec<Label> = []
+    for raw in json_list(g.get(now(1), "/labels", [], mut tally)?, "labels") { if parse_label(raw) is .Some(l) { labels.push(l) } }
+    for name in required {
+        let there = false
+        for l in labels { if l.name == name { there = true } }
+        if !there { labels.push(g.create_label(name, .None)?) }
+    }
+    labels
+}
+
+fn label_body(name: str, color: Option<(str, str)>, create: bool) -> std.json.Value {
+    let body = std.json.object()
+    body.push("name", .Str(name.clone()))
+    if create {
+        body.push("labelListVisibility", .Str("labelShow"))
+        body.push("messageListVisibility", .Str("show"))
+    }
+    if color is .Some((background, text)) {
+        let c = std.json.object()
+        c.push("backgroundColor", .Str(background.clone()))
+        c.push("textColor", .Str(text.clone()))
+        body.push("color", c.finish())
+    }
+    body.finish()
+}
+
+/// A label that shows in the label list and in the message list, as Gmail web makes it. `color`
+/// is a background and a text color of the palette.
+pub fn Gmail.create_label(g: Gmail, name: str, color: Option<(str, str)>) -> Label needs { Web } fails { fax.net.Error } {
+    let made = parse_label(written(g.write(now(LABELS_CHANGE), "POST", "/labels", .Some(label_body(name, color, true)))?)?)
+    let .Some(l) = made else { fail .Other("label without id") }
+    l
+}
+
+/// A new name, and a new color if `color` is set.
+pub fn Gmail.rename_label(g: Gmail, id: str, name: str, color: Option<(str, str)>) -> Label needs { Web } fails { fax.net.Error } {
+    let made = parse_label(written(g.write(now(LABELS_CHANGE), "PATCH", "/labels/$id", .Some(label_body(name, color, false)))?)?)
+    let .Some(l) = made else { fail .Other("label without id") }
+    l
+}
+
+/// Gmail removes the label from each message, and the messages stay. A label that is not there
+/// now is deleted already.
+pub fn Gmail.delete_label(g: Gmail, id: str) needs { Web } fails { fax.net.Error } {
+    let done = try g.write(now(LABELS_CHANGE), "DELETE", "/labels/$id", .None)
+    if done is .Err(e) && !(e is .NotFound(_)) { fail e.clone() }
+}
+
+/// The filters of the account, as `settings.filters.list` gives them. See `fax.filters`.
+pub fn Gmail.filters(g: Gmail) -> Vec<std.json.Value> needs { Web } fails { fax.net.Error } {
+    let tally = fax.net.Tally {}
+    json_list(g.get(now(1), "/settings/filters", [], mut tally)?, "filter")
+}
+
+/// It needs the scope `gmail.settings.basic`.
+pub fn Gmail.create_filter(g: Gmail, filter: std.json.Value) -> std.json.Value needs { Web } fails { fax.net.Error } {
+    written(g.write(now(FILTERS_CREATE), "POST", "/settings/filters", .Some(filter.clone()))?)?
+}
+
+/// The ids of the messages of one label, without spam and trash.
+pub fn Gmail.messages_with_label(g: Gmail, label: str, max: u64) -> Vec<str> needs { Web } fails { fax.net.Error } {
+    let tally = fax.net.Tally {}
+    message_ids(g.get(now(MESSAGES_LIST), "/messages", [("labelIds", label.clone()), ("maxResults", "$max")], mut tally)?)
+}
+
+fn message_ids(list: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for m in json_list(list, "messages") { let id = json_text(m, "id"); if !id.is_empty() { out.push(id) } }
+    out
+}
+
+/// Puts a message into the mailbox. It sends nothing.
+pub fn Gmail.insert_message(g: Gmail, raw: str, labels: Vec<str>) -> str needs { Web } fails { fax.net.Error } {
+    let body = std.json.object()
+    body.push("raw", .Str(encode_raw(raw)))
+    body.push("labelIds", texts(labels))
+    let id = json_text(written(g.write(now(MESSAGE_INSERT), "POST", "/messages", .Some(body.finish()))?)?, "id")
+    if id.is_empty() { fail .Other("message without id") }
+    id
+}
+
+fn texts(list: Vec<str>) -> std.json.Value {
+    let parsed: Option<std.json.Value> = try std.json.Value.parse(std.json.encode(list))
+    parsed ?? .Null
+}
+
+/// Moves one message to the trash. It deletes nothing.
+pub fn Gmail.trash_message(g: Gmail, id: str) needs { Web } fails { fax.net.Error } {
+    let _ = written(g.write(now(MESSAGE_TRASH), "POST", "/messages/$id/trash", .Some(std.json.object().finish()))?)?
+}
+
+fn Gmail.change(g: Gmail, thread_id: str, ops: Vec<Op>, bulk: bool) needs { Web } fails { fax.net.Error } {
+    for op in ops {
+        let r = op.request(thread_id)
+        let call = if bulk { bulk_call(r.units) } else { now(r.units) }
+        let _ = written(g.write(call, "POST", r.path, .Some(written(r.body)?))?)?
+    }
+}
+
+/// Sends the requests of `ops` in their order. It stops at the first that fails.
+pub fn Gmail.change_thread(g: Gmail, thread_id: str, ops: Vec<Op>) needs { Web } fails { fax.net.Error } { g.change(thread_id, ops, false)? }
+
+/// The same for one thread of a bulk action. A rate limit fails with `Limited`, and Gmail did not
+/// do that request.
+pub fn Gmail.change_bulk(g: Gmail, thread_id: str, ops: Vec<Op>) needs { Web } fails { fax.net.Error } { g.change(thread_id, ops, true)? }
+
+/// One page of `messages.list` for `source`, with the token of the page after it, as a request of
+/// a bulk action.
+pub fn Gmail.message_refs(g: Gmail, source: Source, page: Option<str>) -> (Vec<MessageRef>, Option<str>) needs { Web } fails { fax.net.Error } {
+    let tally = fax.net.Tally {}
+    let list = g.get(bulk_call(MESSAGES_LIST), "/messages", list_query(source, MAX_RESULTS, page), mut tally)?
+    (parse_message_refs(list), next_page(list))
+}
+
+/// Changes the labels of at most `BATCH_MESSAGES` messages. The same change again changes nothing,
+/// so it is repeated after a server error. The answer has no body.
+pub fn Gmail.change_messages(g: Gmail, ids: Vec<str>, add: Vec<str>, remove: Vec<str>) needs { Web } fails { fax.net.Error } {
+    let body = std.json.object()
+    body.push("ids", texts(ids))
+    body.push("addLabelIds", texts(add))
+    body.push("removeLabelIds", texts(remove))
+    let tally = fax.net.Tally {}
+    let r = fax.os.Request {
+        method: "POST", url: "$API/messages/batchModify", headers: [("Content-Type", "application/json")],
+        body: std.bytes.of_str(body.finish().encode()),
+    }
+    let _ = g.send_request(bulk_call(BATCH_MODIFY), true, mut tally, r)?
+}
+
+/// The send-as addresses, with their signatures.
+pub fn Gmail.aliases(g: Gmail) -> Vec<Alias> needs { Web } fails { fax.net.Error } {
+    let tally = fax.net.Tally {}
+    parse_aliases(g.get(now(1), "/settings/sendAs", [], mut tally)?)
+}
+
+/// The recipient headers of sent mail.
+@derive(Eq, Show)
+pub struct Sent {
+    pub headers: Vec<str>
+    /// Unix seconds that the headers reach. `.None` means up to the start of the call.
+    pub until: Option<u64>
+}
+
+/// How to read the ids of a list: the `after` time and the message limit for `Sent`. A list that
+/// goes on after its last page has more new mail than a refresh can follow. Then the oldest mail
+/// of the ids is not the oldest mail that was sent, and a covered time at its end would skip the
+/// mail in between. So this is a rebuild: the newest mail, up to now.
+fn sent_plan(after: Option<u64>, complete: bool) -> (Option<u64>, u64) {
+    if after is .Some(_) && complete { (after, REFRESH_MESSAGES) } else { (.None, SENT_MESSAGES) }
+}
+
+/// The ids to read, in their order: with `after` and more than `limit` new ones, the oldest ones.
+fn sent_ids(ids: Vec<str>, after: Option<u64>, limit: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let count = std.num.min(ids.len(), limit)
+    let partial = after is .Some(_) && ids.len() > limit
+    for i in 0..count { out.push(ids[if partial { ids.len() - 1 - i } else { i }].clone()) }
+    out
+}
+
+/// The time that the refresh reached, one second back, so that a message of the same second counts
+/// twice and is not lost. When that is not after the start, more than the limit came in one second.
+/// Then it skips the rest of that second, or the next call reads the same page. `newest` is in
+/// milliseconds.
+fn sent_until(after: u64, newest: i64) -> u64 {
+    let seconds = std.num.max(newest / 1000, 1).to_u64()
+    if seconds - 1 <= after { seconds + 1 } else { seconds - 1 }
+}
+
+/// The To, Cc and Bcc headers of sent mail. Without `after`, they are those of the newest
+/// messages. With `after` (Unix seconds), they are those of the mail sent since then. It reads
+/// them slowly, one at a time, so that the inbox load keeps its quota.
+pub fn Gmail.sent_recipients(g: Gmail, after: Option<u64>) -> Sent needs { Web } fails { fax.net.Error } {
+    let ids: Vec<str> = []
+    let token: Option<str> = .None
+    let complete = false
+    for _ in 0..(if after is .Some(_) { REFRESH_PAGES } else { 1 }) {
+        let query: Vec<(str, str)> = [("labelIds", "SENT"), ("maxResults", if after is .Some(_) { "500" } else { "200" })]
+        if after is .Some(s) { query.push(("q", "after:$s")) }
+        if token is .Some(t) { query.push(("pageToken", t.clone())) }
+        let tally = fax.net.Tally {}
+        let list = g.get(later(MESSAGES_LIST), "/messages", query, mut tally)?
+        for id in message_ids(list) { ids.push(id.clone()) }
+        token = next_page(list)
+        if token is .None { complete = true; break }
+    }
+    let (from, limit) = sent_plan(after, complete)
+    let headers: Vec<str> = []
+    let newest: i64 = 0
+    for id in sent_ids(ids, from, limit) {
+        let timer = std.time.Timer.start()
+        let query: Vec<(str, str)> = [("format", "metadata"), ("metadataHeaders", "To"), ("metadataHeaders", "Cc"), ("metadataHeaders", "Bcc")]
+        let raw = match try g.raw_message(id, later(MESSAGE_METADATA), query) {
+            .Ok(raw) => raw,
+            .Err(e) => { if e is .NotFound(_) { continue }; fail e.clone() }
+        }
+        for h in raw.payload.headers { if fax.text.one_of(fax.text.lower(h.name), ["to", "cc", "bcc"]) { headers.push(h.value.clone()) } }
+        let sent: Option<i64> = try std.num.parse_i64(raw.internal_date)
+        newest = std.num.max(newest, sent ?? 0)
+        std.sys.Clock.sleep(std.time.millis(SENT_GET_INTERVAL - timer.elapsed_ms().to_i64()))
+    }
+    let until: Option<u64> = if from is .Some(start) && ids.len() > limit { .Some(sent_until(start, newest)) } else { .None }
+    Sent { headers, until }
+}
+
+/// The text of a send that Gmail may have done.
+fn may_have_sent(e: fax.net.Error) -> fax.net.Error {
+    if e is .Unsure { text, network } {
+        return .Unsure { text: "Gmail may have sent the message. Check the Sent folder before you send it again ($text)", network }
+    }
+    e.clone()
+}
+
+/// Sends the draft. A message with files or images goes as a multipart upload: a JSON part with
+/// the thread id, and the message as bytes. So the message is not in base64 a second time.
+pub fn Gmail.send(g: Gmail, d: Draft, thread_id: Option<str>) needs { Web } fails { fax.net.Error } {
+    let raw = d.rfc822()
+    let metadata = std.json.object()
+    if thread_id is .Some(t) { metadata.push("threadId", .Str(t.clone())) }
+    let upload = !d.files.is_empty() || !d.inline.is_empty()
+    if !upload { metadata.push("raw", .Str(encode_raw(raw))) }
+    let sent = if upload { try g.upload(now(SEND), "POST", "/messages/send", metadata.finish(), raw) } else { try g.write(now(SEND), "POST", "/messages/send", .Some(metadata.finish())) }
+    if sent is .Err(e) { fail may_have_sent(e) }
+}
+
+/// A multipart upload (`uploadType=multipart`) of the message `raw`. It is one request, so it is
+/// not repeated after a server error.
+fn Gmail.upload(g: Gmail, call: Call, method: str, path: str, metadata: std.json.Value, raw: str) -> str needs { Web } fails { fax.net.Error } {
+    if raw.contains(UPLOAD) { fail .Other("The message cannot go as an upload") }
+    if raw.len() > MAX_MESSAGE {
+        fail .Other("The message has ${fax.attachments.size(raw.len())}. Gmail sends at most ${fax.attachments.size(MAX_MESSAGE)} with its attachments")
+    }
+    let body = std.bytes.of_str("--$UPLOAD\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${metadata.encode()}\r\n--$UPLOAD\r\nContent-Type: message/rfc822\r\n\r\n$raw\r\n--$UPLOAD--\r\n")
+    let r = fax.os.Request {
+        method: method.clone(), url: "$UPLOAD_API$path?uploadType=multipart",
+        headers: [("Content-Type", "multipart/related; boundary=\"$UPLOAD\"")], body,
+        // An upload of a large message can take minutes on a slow line.
+        timeout_s: 600,
+    }
+    let tally = fax.net.Tally {}
+    (g.send_request(call, false, mut tally, r)?).body
+}
+
+/// Each draft of the account with the id of its message, up to 500 (5 units). The second value is
+/// false when the account has more.
+pub fn Gmail.draft_refs(g: Gmail, background: bool) -> (Vec<DraftRef>, bool) needs { Web } fails { fax.net.Error } {
+    let tally = fax.net.Tally {}
+    parse_drafts(g.get(now_or_later(DRAFTS_LIST, background), "/drafts", [("maxResults", "500")], mut tally)?)
+}
+
+/// `.None` when Gmail has no such draft: it was sent or discarded.
+fn Gmail.get_draft(g: Gmail, call: Call, id: str, format: str) -> Option<std.json.Value> needs { Web } fails { fax.net.Error } {
+    let tally = fax.net.Tally {}
+    match try g.get(call, "/drafts/$id", [("format", format.clone())], mut tally) {
+        .Ok(v) => .Some(v),
+        .Err(e) => if e is .NotFound(_) { .None } else { fail e.clone() },
+    }
+}
+
+/// The draft `id` with the id of its message now (20 units).
+pub fn Gmail.draft_ref(g: Gmail, id: str, background: bool) -> Option<DraftRef> needs { Web } fails { fax.net.Error } {
+    let .Some(draft) = g.get_draft(now_or_later(DRAFT_GET, background), id, "minimal")? else { return .None }
+    parse_ref(draft)
+}
+
+/// The draft `id` with its bodies and parts (60 units).
+pub fn Gmail.open_draft(g: Gmail, id: str) -> Opened needs { Web } fails { fax.net.Error } {
+    let .Some(draft) = g.get_draft(now(DRAFT_GET_FULL), id, "full")? else { fail .NotFound("HTTP 404") }
+    let .Some(opened) = parse_opened(draft) else { fail .Other("draft without id") }
+    opened
+}
+
+/// The draft `id` with its raw message (60 units).
+pub fn Gmail.raw_draft(g: Gmail, id: str) -> Option<(DraftRef, str)> needs { Web } fails { fax.net.Error } {
+    let .Some(draft) = g.get_draft(now(DRAFT_GET_FULL), id, "raw")? else { return .None }
+    let .Some(reference) = parse_ref(draft) else { fail .Other("draft without id") }
+    let .Some(raw) = decode_data(json_text(json_at(draft, "message"), "raw")) else { fail .Other("draft without a raw message") }
+    .Some((reference, std.text.from_utf8_lossy(raw)))
+}
+
+/// Writes `raw` as the message of a draft, as JSON or as an upload.
+fn Gmail.put_draft(g: Gmail, call: Call, method: str, path: str, id: Option<str>, thread_id: Option<str>, raw: str, upload: bool) -> str
+    needs { Web } fails { fax.net.Error } {
+    if upload { return g.upload(call, method, path, draft_body(id, thread_id, .None), raw)? }
+    g.write(call, method, path, .Some(draft_body(id, thread_id, .Some(raw.clone()))))?
+}
+
+fn made_draft(body: str) -> DraftRef fails { fax.net.Error } {
+    let .Some(r) = parse_ref(written(body)?) else { fail .Unsure { text: "Gmail gave no draft id", network: false } }
+    r
+}
+
+fn has_files(d: Draft) -> bool { !d.files.is_empty() || !d.inline.is_empty() }
+
+/// `background` lets the save wait for the quota and for a view load.
+pub fn Gmail.create_draft(g: Gmail, d: Draft, thread_id: Option<str>, background: bool) -> DraftRef needs { Web } fails { fax.net.Error } {
+    made_draft(g.put_draft(now_or_later(DRAFT_CREATE, background), "POST", "/drafts", .None, thread_id, d.rfc822(), has_files(d))?)?
+}
+
+/// Replaces the whole message, so the draft gets a new message id.
+pub fn Gmail.update_draft(g: Gmail, id: str, d: Draft, thread_id: Option<str>, background: bool) -> DraftRef needs { Web } fails { fax.net.Error } {
+    made_draft(g.put_draft(now_or_later(DRAFT_UPDATE, background), "PUT", "/drafts/$id", .Some(id.clone()), thread_id, d.rfc822(), has_files(d))?)?
+}
+
+/// Replaces the message of the draft and sends it in one request. Gmail then deletes the draft.
+pub fn Gmail.send_draft(g: Gmail, id: str, d: Draft, thread_id: Option<str>) needs { Web } fails { fax.net.Error } {
+    let sent = try g.put_draft(now(DRAFT_SEND), "POST", "/drafts/send", .Some(id.clone()), thread_id, d.rfc822(), has_files(d))
+    if sent is .Err(e) { fail may_have_sent(e) }
+}
+
+/// Sends the draft `id` with the raw message `raw`. A send of a draft with its `id` only is not in
+/// the API reference, so the message goes with it.
+pub fn Gmail.send_raw_draft(g: Gmail, id: str, raw: str, thread_id: Option<str>) needs { Web } fails { fax.net.Error } {
+    let sent = try g.put_draft(now(DRAFT_SEND), "POST", "/drafts/send", .Some(id.clone()), thread_id, raw, true)
+    if sent is .Err(e) { fail may_have_sent(e) }
+}
+
+/// Makes a draft of the raw message `raw`. The outbox uses it.
+pub fn Gmail.create_raw_draft(g: Gmail, raw: str, thread_id: Option<str>) -> DraftRef needs { Web } fails { fax.net.Error } {
+    made_draft(g.put_draft(now(DRAFT_CREATE), "POST", "/drafts", .None, thread_id, raw, true)?)?
+}
+
+/// Gmail deletes the draft permanently: this is what "Discard draft" does in Gmail. It is the only
+/// permanent delete of the app, and only the discard of a draft calls it. A draft that is gone
+/// already counts as deleted.
+pub fn Gmail.delete_draft(g: Gmail, id: str) needs { Web } fails { fax.net.Error } {
+    let tally = fax.net.Tally {}
+    let done = try g.send_request(now(DRAFT_DELETE), true, mut tally, fax.os.Request { method: "DELETE", url: "$API/drafts/$id" })
+    if done is .Err(e) && !(e is .NotFound(_)) { fail e.clone() }
+}
+
+/// After a create that Gmail may have done: the draft whose `X-Fax-Draft` header has `token=…`,
+/// among the 10 newest drafts. 5 units for the list and 20 for each draft that it reads.
+pub fn Gmail.find_draft(g: Gmail, token: str, background: bool) -> Option<DraftRef> needs { Web } fails { fax.net.Error } {
+    let tally = fax.net.Tally {}
+    let list = g.get(now_or_later(DRAFTS_LIST, background), "/drafts", [("maxResults", "10")], mut tally)?
+    for r in parse_drafts(list).0 {
+        // A draft that was sent or discarded after the list is not the one.
+        let .Some(draft) = g.get_draft(now_or_later(DRAFT_GET, background), r.id, "metadata")? else { continue }
+        let .Some(opened) = parse_opened(draft) else { continue }
+        for field in (opened.marker ?? "").split(";") { if field.trim() == "token=$token" { return .Some(r.clone()) } }
+    }
+    .None
+}
+
+/// The number of drafts, from the label `DRAFT` (1 unit).
+pub fn Gmail.draft_count(g: Gmail) -> u64 needs { Web } fails { fax.net.Error } {
+    let tally = fax.net.Tally {}
+    let label = g.get(later(1), "/labels/$DRAFT", [], mut tally)?
+    if label.get_view("messagesTotal") is .Some(n) { n.as_u64() ?? 0 } else { 0 }
+}

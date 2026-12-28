@@ -1,0 +1,437 @@
+/// The signal for new mail: one IMAP connection to Gmail in IDLE mode (RFC 2177). Gmail tells the
+/// connection when the inbox changes. The app then starts the same check and sync as the 60-second
+/// check. IMAP is a signal only: Fax reads no mail through it. It sends no FETCH, SEARCH or STORE.
+///
+/// The flow: TLS to `imap.gmail.com:993`, the greeting, `AUTHENTICATE XOAUTH2`, `EXAMINE INBOX`
+/// (read-only), then `IDLE`. Before `RENEW`, `DONE` ends the IDLE and a new `IDLE` starts. At a
+/// stop, `DONE` and `LOGOUT`.
+///
+/// All server text is hostile input. A line has a length limit, a literal has a size limit, and a
+/// bad answer ends the connection, never the app. No server text goes to a log: a log line has
+/// states, counts and times only.
+namespace fax.imap_idle
+
+/// Gmail IMAP: implicit TLS on port 993.
+pub const HOST: str = "imap.gmail.com"
+pub const PORT: u16 = 993
+/// The longest line that Fax reads. The answers of this flow are short.
+const MAX_LINE: u64 = 8192
+/// The largest literal (`{n}`) that Fax skips. A larger one ends the connection.
+const MAX_LITERAL: u64 = 65_536
+// All times are in nanoseconds.
+const SECOND: i64 = 1_000_000_000
+/// The time of one IDLE. RFC 2177 says to end it before 29 minutes. Google gives no limit. A
+/// shorter time also finds a dead connection sooner.
+pub const RENEW: i64 = 600 * SECOND
+/// The read timeout of the stream. After each timeout, Fax looks at the clock and at the stop flag.
+pub const STEP: i64 = 30 * SECOND
+/// The longest wait for the answer to a command, and the write timeout of the stream.
+pub const ANSWER: i64 = 30 * SECOND
+/// A gap on the wall clock between two reads that is longer than this is a sleep of the Mac. The
+/// connection is then probably dead, so Fax connects again at once.
+const WOKE: i64 = 90 * SECOND
+/// The longest wait before Fax connects again.
+const MAX_BACKOFF: i64 = 300 * SECOND
+/// After this time with the state `On`, a lost connection is not a failure in a row. Gmail ends a
+/// session when its access token expires (about 1 hour).
+const HEALTHY: i64 = 60 * SECOND
+pub const CONNECT_TIMEOUT: i64 = 15 * SECOND
+
+/// The state of the connection, for the settings row and the pace of the check.
+@derive(Eq, Show, Copy)
+pub enum State {
+    /// Fax connects, or waits to connect again.
+    Connecting,
+    /// IDLE runs.
+    On,
+    /// The sign-in does not have the scope `https://mail.google.com/`.
+    SignInAgain,
+    /// Gmail refused the sign-in for IMAP, also with a new access token. For example, an
+    /// administrator turned IMAP off.
+    Refused,
+}
+
+@derive(Eq, Show, Copy)
+pub enum Event {
+    State(State),
+    /// The inbox changed: a new message (`EXISTS`), a removed message (`EXPUNGE`) or a flag change
+    /// (`FETCH`).
+    Change,
+}
+
+@derive(Eq, Show)
+pub enum Read { Data(Vec<u8>), Timeout, Closed }
+
+/// The stream is not there, or it broke.
+@derive(Eq, Show, Copy)
+pub struct Broken {}
+
+/// One TLS connection to `HOST` and `PORT`. The token goes through it, so it must be the TLS of
+/// macOS, which checks the certificate and the name of the host.
+pub shareable service Stream {
+    /// Opens the connection, in at most `CONNECT_TIMEOUT` for each address.
+    fn connect() fails { Broken }
+    /// The next bytes, at most 4096. `.Timeout` after `STEP` without data.
+    fn read() -> Read fails { Broken }
+    /// Writes all bytes, in at most `ANSWER`.
+    fn write(bytes: [u8]) fails { Broken }
+    fn close()
+}
+
+/// The account of the connection.
+pub shareable service Account {
+    /// The address for `AUTHENTICATE`.
+    fn user() -> str
+    /// True when the sign-in has the scope of IMAP.
+    fn permitted() -> bool fails { fax.net.Error }
+    fn token() -> str fails { fax.net.Error }
+    /// A new access token after Gmail refused `refused`.
+    fn renew(refused: str) -> str fails { fax.net.Error }
+}
+
+/// The app that waits for the signal.
+pub shareable service App {
+    /// True when the connection must end.
+    fn stopped() -> bool
+    fn event(e: Event)
+}
+
+/// Why a connection ended. The texts are fixed, so a log line has no server text.
+@derive(Eq, Show)
+enum End { Refused, Woke, Lost(str) }
+
+@derive(Eq, Show, Copy)
+enum Status { Ok, No, Bad }
+
+@derive(Eq, Show, Copy)
+enum Answer {
+    /// A continuation request (`+`).
+    Continue,
+    Tagged(Status),
+}
+
+/// The time from `from` to `to` on the wall clock. Zero when the clock went back.
+fn since(from: i64, to: i64) -> i64 { std.num.max(to - from, 0) }
+
+fn wall() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns }
+
+/// The word `index` of a line. Each space starts a new word.
+fn word(line: [u8], index: u64) -> Option<Vec<u8>> {
+    let at: u64 = 0
+    let start: u64 = 0
+    for i in 0..line.len + 1 {
+        if i < line.len && line[i] != ' ' { continue }
+        if at == index { return .Some(line[start..i].to_vec()) }
+        at += 1
+        start = i + 1
+    }
+    .None
+}
+
+/// True when the word `index` is `upper`, in upper or lower case.
+fn is_word(line: [u8], index: u64, upper: [u8]) -> bool {
+    let .Some(found) = word(line, index) else { return false }
+    if found.len() != upper.len { return false }
+    for i in 0..upper.len {
+        let b = if found[i] >= 'a' && found[i] <= 'z' { found[i] - 32 } else { found[i] }
+        if b != upper[i] { return false }
+    }
+    true
+}
+
+/// The status of the tagged answer to `tag`, or `.None` for another line.
+fn status(line: [u8], tag: str) -> Option<Status> {
+    if word(line, 0)? != std.bytes.of_str(tag) { return .None }
+    let _ = word(line, 1)?
+    .Some(if is_word(line, 1, b"OK") { .Ok } else if is_word(line, 1, b"NO") { .No } else { .Bad })
+}
+
+/// `* <n> EXISTS`, `* <n> EXPUNGE` or `* <n> FETCH ...`.
+fn change(line: [u8]) -> bool {
+    let number = word(line, 1) ?? []
+    for b in number { if !fax.text.is_digit(b) { return false } }
+    is_word(line, 0, b"*") && !number.is_empty() && (is_word(line, 2, b"EXISTS") || is_word(line, 2, b"EXPUNGE") || is_word(line, 2, b"FETCH"))
+}
+
+fn bye(line: [u8]) -> bool { is_word(line, 0, b"*") && is_word(line, 1, b"BYE") }
+
+/// A literal at the end of a line, `{12}` or `{12+}`: the position of `{` and the size.
+fn literal(line: [u8]) -> Option<(u64, u64)> {
+    if line.len == 0 || line[line.len - 1] != '}' { return .None }
+    let end = line.len - 1
+    if end > 0 && line[end - 1] == '+' { end -= 1 }
+    let start = end
+    while start > 0 && line[start - 1] != '{' { start -= 1 }
+    if start == 0 || start == end || end - start > 9 { return .None }
+    let size: u64 = 0
+    for b in line[start..end] {
+        if !fax.text.is_digit(b) { return .None }
+        size = size * 10 + (b - '0').to_u64()
+    }
+    .Some((start - 1, size))
+}
+
+/// What Fax knows of one IMAP connection.
+struct Conn {
+    /// Bytes from the server that are not read yet.
+    buf: Vec<u8> = []
+    /// The line so far. A literal splits a line into parts.
+    line: Vec<u8> = []
+    /// Bytes of a literal that are still to skip.
+    skip: u64 = 0
+    tag: u32 = 0
+}
+
+fn Conn.drop_front(mut c: Conn, count: u64) { c.buf = c.buf[count..c.buf.len()].to_vec() }
+
+/// The position of the first CRLF that is not read.
+fn Conn.line_end(c: Conn) -> Option<u64> {
+    let i: u64 = 0
+    while i + 1 < c.buf.len() {
+        if c.buf[i] == '\r' && c.buf[i + 1] == '\n' { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// The next line without its CRLF and without the bytes of its literals. `.None` when one read of
+/// the stream gave no complete line, for example after a read timeout. Thus a slow server cannot
+/// stop the checks of the clock and of the stop flag.
+fn Conn.read_line(mut c: Conn) -> Option<Vec<u8>> needs { Stream } fails { End } {
+    let read = false
+    while true {
+        if c.skip > 0 {
+            let skipped = std.num.min(c.skip, c.buf.len())
+            c.drop_front(skipped)
+            c.skip -= skipped
+        }
+        if c.skip == 0 && c.line_end() is .Some(at) {
+            for b in c.buf[0..at] { c.line.push(b) }
+            c.drop_front(at + 2)
+            if c.line.len() > MAX_LINE { fail .Lost("line") }
+            // The line goes on after the bytes of the literal.
+            if literal(c.line) is .Some((start, size)) {
+                if size > MAX_LITERAL { fail .Lost("literal") }
+                c.line.truncate(start)
+                c.skip = size
+                continue
+            }
+            return .Some(std.mem.take(mut c.line))
+        }
+        if c.skip == 0 && c.line.len() + c.buf.len() > MAX_LINE { fail .Lost("line") }
+        if read { return .None }
+        read = true
+        match try Stream.read() {
+            .Ok(.Data(bytes)) => { for b in bytes { c.buf.push(b) } },
+            .Ok(.Timeout) => return .None,
+            .Ok(.Closed) => fail .Lost("closed"),
+            .Err(_) => fail .Lost("network"),
+        }
+    }
+    .None
+}
+
+fn put(text: str) needs { Stream } fails { End } {
+    let sent = try Stream.write(std.bytes.of_str(text))
+    if sent is .Err(_) { fail .Lost("network") }
+}
+
+/// Sends a command with a new tag. The tag is the result.
+fn Conn.command(mut c: Conn, command: str) -> str needs { Stream } fails { End } {
+    c.tag += 1
+    let tag = "f${c.tag}"
+    put("$tag $command\r\n")?
+    tag
+}
+
+/// Reads until the tagged answer to `tag` or a continuation request. Each change before it adds
+/// one to `changes`. Other lines do not extend the time limit.
+fn Conn.answer(mut c: Conn, tag: str, mut changes: u32) -> Answer needs { Stream, std.sys.Clock } fails { End } {
+    let start = wall()
+    while true {
+        if c.read_line()? is .Some(line) {
+            if !line.is_empty() && line[0] == '+' { return .Continue }
+            if status(line, tag) is .Some(s) { return .Tagged(s) }
+            if bye(line) { fail .Lost("bye") }
+            if change(line) { changes += 1 }
+        }
+        if since(start, wall()) >= ANSWER { fail .Lost("timeout") }
+    }
+    .Continue
+}
+
+fn Conn.greeting(mut c: Conn) needs { Stream, std.sys.Clock } fails { End } {
+    let start = wall()
+    while true {
+        if c.read_line()? is .Some(line) {
+            if is_word(line, 0, b"*") && is_word(line, 1, b"OK") { return }
+            fail .Lost("greeting")
+        }
+        if since(start, wall()) >= ANSWER { fail .Lost("timeout") }
+    }
+}
+
+fn xoauth2(user: str, token: str) -> str {
+    std.enc.base64_str(std.bytes.of_str("user=$user\x01auth=Bearer $token\x01\x01"), .Standard)
+}
+
+/// `AUTHENTICATE XOAUTH2` with the initial response (SASL-IR). False when Gmail refused the token.
+/// After a refusal, Gmail sends an error as a continuation request, and the client must send an
+/// empty line.
+fn Conn.authenticate(mut c: Conn, user: str, token: str) -> bool needs { Stream, std.sys.Clock } fails { End } {
+    let tag = c.command("AUTHENTICATE XOAUTH2 ${xoauth2(user, token)}")?
+    let challenged = false
+    let ignored: u32 = 0
+    while true {
+        match c.answer(tag, mut ignored)? {
+            .Continue => {
+                if challenged { fail .Lost("protocol") }
+                challenged = true
+                put("\r\n")?
+            },
+            .Tagged(.Ok) => return true,
+            .Tagged(.No) => return false,
+            .Tagged(.Bad) => fail .Lost("auth"),
+        }
+    }
+    false
+}
+
+/// The tagged OK for `tag`. A continuation request or another status ends the connection with
+/// `reason`.
+fn Conn.expect_ok(mut c: Conn, tag: str, reason: str, mut changes: u32) needs { Stream, std.sys.Clock } fails { End } {
+    if c.answer(tag, mut changes)? != .Tagged(.Ok) { fail .Lost(reason.clone()) }
+}
+
+/// The session after the connect: greeting, sign-in, EXAMINE and IDLE rounds until a stop or an
+/// error. `on` gets the time when IDLE started.
+fn Conn.session(mut c: Conn, mut on: Option<i64>) needs { Stream, Account, App, std.sys.Clock, std.sys.Stdio } fails { End } {
+    c.greeting()?
+    let first: Option<str> = try Account.token()
+    let .Some(token) = first else { fail .Lost("token") }
+    if !c.authenticate(Account.user(), token)? {
+        // The token can be expired. A new one gets one more try.
+        let second: Option<str> = try Account.renew(token)
+        let .Some(renewed) = second else { fail .Lost("token") }
+        if !c.authenticate(Account.user(), renewed)? { fail .Refused }
+    }
+    let examine = c.command("EXAMINE INBOX")?
+    // The counts of EXAMINE are the state of the inbox, not changes.
+    let ignored: u32 = 0
+    c.expect_ok(examine, "examine", mut ignored)?
+    on = .Some(wall())
+    App.event(.State(.On))
+    std.sys.Stdio.eprintln("fax: imap connected mailbox=inbox")
+    while true {
+        let tag = c.command("IDLE")?
+        let changes: u32 = 0
+        if c.answer(tag, mut changes)? != .Continue { fail .Lost("idle") }
+        let last = wall()
+        let deadline = last + RENEW
+        let stopped = false
+        while true {
+            if c.read_line()? is .Some(line) {
+                if bye(line) { fail .Lost("bye") }
+                if change(line) { changes += 1 }
+            }
+            if changes > 0 {
+                App.event(.Change)
+                changes = 0
+            }
+            let now = wall()
+            if since(last, now) > WOKE { fail .Woke }
+            last = now
+            stopped = App.stopped()
+            if stopped || now >= deadline { break }
+        }
+        put("DONE\r\n")?
+        c.expect_ok(tag, "done", mut changes)?
+        if changes > 0 { App.event(.Change) }
+        if stopped {
+            let logout = c.command("LOGOUT")?
+            // The connection ends anyway.
+            let _last: Option<Answer> = try c.answer(logout, mut ignored)
+            return
+        }
+    }
+}
+
+/// One connection from the connect to the close.
+fn connection(mut on: Option<i64>) needs { Stream, Account, App, std.sys.Clock, std.sys.Stdio } fails { End } {
+    let opened = try Stream.connect()
+    if opened is .Err(_) { fail .Lost("connect") }
+    defer Stream.close()
+    let c = Conn {}
+    c.session(mut on)?
+}
+
+/// The wait before the next connect after `failures` failures in a row (1 or more): 2 s, 4 s, 8 s
+/// and so on, up to 5 minutes.
+fn backoff(failures: u32) -> i64 {
+    let wait = SECOND
+    for _i in 0..std.num.min(std.num.max(failures, 1), 20) { wait = std.num.min(wait * 2, MAX_BACKOFF) }
+    wait
+}
+
+/// Keeps the connection until a stop. A lost connection connects again after a backoff. A sign-in
+/// without the scope, or a refused sign-in, ends the loop: then the app goes on with the check each
+/// minute. Blocks.
+pub fn run() needs { Stream, Account, App, std.sys.Clock, std.sys.Stdio } {
+    let failures: u32 = 0
+    while !App.stopped() {
+        let on: Option<i64> = .None
+        let end: Option<End> = .None
+        match try Account.permitted() {
+            .Ok(false) => {
+                std.sys.Stdio.eprintln("fax: imap off reason=scope")
+                App.event(.State(.SignInAgain))
+                return
+            },
+            .Ok(true) => {
+                let result = try connection(mut on)
+                if result is .Err(e) { end = .Some(e.clone()) }
+            },
+            .Err(_) => end = .Some(.Lost("token")),
+        }
+        let uptime = "none"
+        if on is .Some(start) {
+            let time = since(start, wall())
+            if time >= HEALTHY { failures = 0 }
+            uptime = "${time / SECOND}s"
+        }
+        let reason = match end {
+            .None => {
+                std.sys.Stdio.eprintln("fax: imap disconnected reason=stopped uptime=$uptime")
+                return
+            },
+            .Some(.Refused) => {
+                std.sys.Stdio.eprintln("fax: imap off reason=refused")
+                App.event(.State(.Refused))
+                return
+            },
+            .Some(.Woke) => {
+                std.sys.Stdio.eprintln("fax: imap disconnected reason=wake uptime=$uptime next=0s")
+                failures = 0
+                App.event(.State(.Connecting))
+                continue
+            },
+            .Some(.Lost(text)) => text.clone(),
+        }
+        failures += 1
+        let left = backoff(failures)
+        std.sys.Stdio.eprintln("fax: imap disconnected reason=$reason uptime=$uptime failures=$failures next=${left / SECOND}s")
+        App.event(.State(.Connecting))
+        while left > 0 && !App.stopped() {
+            let step = std.num.min(left, SECOND)
+            let before = wall()
+            std.sys.Clock.sleep(std.time.Duration { ns: step })
+            // The Mac slept during the wait. The network can be different now, so Fax connects
+            // again at once.
+            if since(before, wall()) > WOKE {
+                failures = 0
+                break
+            }
+            left -= step
+        }
+    }
+}

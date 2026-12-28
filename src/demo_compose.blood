@@ -1,0 +1,107 @@
+/// The invented data for new messages in demo mode: the signature, the send-as addresses, the
+/// contacts, the templates and the files. As in `demo.blood`, use only `example.com`.
+namespace fax.demo
+
+/// A signature as signature generators write it: nested tables, inline styles and a logo. The
+/// logo is a `data:` image, so a capture needs no network.
+pub const SIGNATURE: str = r##"<div dir="ltr"><table cellpadding="0" cellspacing="0" border="0" style="font-family:Arial,Helvetica,sans-serif;font-size:13px;color:#33373d;border-collapse:collapse">
+<tbody>
+<tr><td colspan="2" style="padding:0 0 12px 0;color:#33373d">Best regards,</td></tr>
+<tr><td colspan="2" style="padding:0 0 2px 0"><span style="font-size:16px;font-weight:bold;color:#14532d">Alex Morgan</span></td></tr>
+<tr><td colspan="2" style="padding:0 0 10px 0;color:#6b7280">Product Lead · Fernhill Studio</td></tr>
+<tr><td colspan="2" style="padding:0 0 14px 0"><a href="https://example.com/book" style="display:inline-block;padding:6px 12px;border-radius:4px;background:#14532d;color:#ffffff;text-decoration:none;font-weight:bold">Book a call &rarr;</a></td></tr>
+<tr>
+<td valign="top" style="padding:0 14px 0 0;border-right:2px solid #86efac"><img src="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSI2NCIgaGVpZ2h0PSI2NCIgdmlld0JveD0iMCAwIDY0IDY0Ij48cmVjdCB3aWR0aD0iNjQiIGhlaWdodD0iNjQiIHJ4PSIxMiIgZmlsbD0iIzE0NTMyZCIvPjxwYXRoIGQ9Ik0zMiAxMiBMNTAgNDYgSDE0IFoiIGZpbGw9IiM4NmVmYWMiLz48cGF0aCBkPSJNMzIgMjYgTDQyIDQ2IEgyMiBaIiBmaWxsPSIjMjJjNTVlIi8+PHJlY3QgeD0iMzAiIHk9IjQ0IiB3aWR0aD0iNCIgaGVpZ2h0PSI4IiBmaWxsPSIjODZlZmFjIi8+PC9zdmc+" width="64" height="64" alt="Fernhill Studio" style="display:block;border:0"></td>
+<td valign="top" style="padding:0 0 0 14px">
+<table cellpadding="0" cellspacing="0" border="0" style="font-size:12px;line-height:18px;color:#4b5563">
+<tbody>
+<tr><td style="font-style:italic;color:#15803d;padding:0 0 4px 0">Design that ships.</td></tr>
+<tr><td>Fernhill Studio Ltd.</td></tr>
+<tr><td>12 Harbour Lane</td></tr>
+<tr><td>Example City 10115</td></tr>
+<tr><td>+1 555 0100</td></tr>
+<tr><td style="padding:4px 0 0 0"><a href="https://example.com" style="color:#15803d;text-decoration:none;font-weight:bold">www.example.com</a></td></tr>
+</tbody>
+</table>
+</td>
+</tr>
+</tbody>
+</table></div>"##
+
+pub const BILLING_SIGNATURE: str = r##"<p><b>Fernhill Billing</b><br>Invoices and payments<br>billing@example.com</p>"##
+
+/// The send-as addresses of a scene.
+pub fn aliases() -> Vec<fax.gmail.Alias> {
+    [
+        fax.gmail.Alias { email: ME.clone(), name: "Alex Morgan", signature: .Some(SIGNATURE.clone()), default: true, primary: true }
+        fax.gmail.Alias { email: "team@example.com", name: "Fernhill Team", reply_to: .Some("hello@example.com") }
+        fax.gmail.Alias { email: "billing@example.com", name: "Fernhill Billing", signature: .Some(BILLING_SIGNATURE.clone()) }
+    ]
+}
+
+pub fn contacts() -> fax.contacts.Contacts {
+    fax.contacts.Contacts.from_headers([
+        MAYA, "$MAYA, $THEO", THEO, "Priya Nair <priya.nair@example.com>", LENA, "Marco Anand <marco.anand@example.com>"
+        "Anna Lindqvist <anna.lindqvist@example.com>", "Andrés Molina <andres.molina@example.com>", "team@example.com"
+    ], ME)
+}
+
+/// The body of the template "Invoice reminder".
+pub const REMINDER: str = r##"This is a reminder that **invoice 2318** is due on Friday. You can pay it in the [billing portal](https://example.com/billing).
+
+- Amount: 1,240 EUR
+- Reference: `2318`
+
+Thanks, and have a good week."##
+
+/// The templates of demo mode. They are in memory only.
+pub fn templates() -> Vec<fax.templates.Template> {
+    let out: Vec<fax.templates.Template> = []
+    for t in [
+        ("Invoice reminder", REMINDER)
+        ("Meeting follow-up", "Thanks for the call today. Here are the next steps:\n\n1. Send the draft contract\n2. Book the workshop room")
+        ("Out of office", "I am away until **Monday, 12 January**. For urgent questions, write to help@example.com.")
+        ("Received, thanks", "Thanks, I got it. I will answer in detail by Friday.")
+        ("Referral to support", "Our support team can help with this. Please write to help@example.com.")
+    ] { out.push(fax.templates.Template { name: t.0.clone(), subject: if t.0 == "Invoice reminder" { "Invoice 2318 is due on Friday" } else { "" }, body: t.1.clone() }) }
+    out
+}
+
+/// A template with script, event attributes and unsafe links in its body.
+pub const HOSTILE_TEMPLATE: str = r##"Hostile <script>window.faxHostile = 1</script> text
+
+<img src="x" onerror="window.faxHostile = 2">
+
+[a link](javascript:window.faxHostile=3) and <a href="javascript:window.faxHostile=4">raw</a>
+
+<iframe srcdoc="<script>parent.faxHostile = 5</script>"></iframe>
+
+![image](javascript:window.faxHostile=6) <style>body { display: none }</style>"##
+
+/// Content for a file of `size` bytes.
+pub fn file_bytes(size: u64) -> Vec<u8> {
+    let line = std.bytes.of_str("Fax demo file. The text is invented.\n")
+    let out: Vec<u8> = []
+    for i in 0..size { out.push(line[i % line.len()]) }
+    out
+}
+
+/// A signature with each kind of hostile content. Each script would set `window.faxHostile`.
+const HOSTILE_SIGNATURE: str = r##"<p>Kim Doe, Example Ltd.</p><script>window.faxHostile = 1</script><img src="x" onerror="window.faxHostile = 2"><a href="javascript:window.faxHostile = 3">a link</a><iframe srcdoc="<script>parent.faxHostile = 4</script>"></iframe><form action="https://example.com/"><input name="a"><button>Go</button></form><div data-fax-signature="fax:formal">Forged</div>"##
+
+/// Two Fax signatures. With `short`, "Short" is the reply default of the account. With `below`, a
+/// signature goes below the quote. `hostile` adds a hostile one.
+pub fn signatures(kind: str) -> fax.signatures.Signatures {
+    let items: Vec<fax.signatures.FaxSignature> = [
+        fax.signatures.FaxSignature { id: "formal", name: "Formal", html: r##"<p>Kind regards,<br><b>Alex Morgan</b><br>Project lead, Fernhill Studio<br><a href="https://www.example.com">www.example.com</a></p>"## }
+        fax.signatures.FaxSignature { id: "short", name: "Short", html: "<p>Alex · Fernhill Studio</p>" }
+    ]
+    if kind == "hostile" { items.push(fax.signatures.FaxSignature { id: "hostile", name: "Hostile", html: HOSTILE_SIGNATURE.clone() }) }
+    let store = fax.signatures.with(items)
+    provide { std.sys.Fs.Empty } {
+        if kind == "below" { let _ = try store.set_below_quote(true) }
+        // The account without send-as addresses, and with them.
+        if kind == "short" { for email in ["", ME] { let _ = try store.set_default(email, .Reply, .Fax("short")) } }
+    }
+    store
+}

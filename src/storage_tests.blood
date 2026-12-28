@@ -1,0 +1,249 @@
+namespace fax.storage
+
+fn mail(id: str, label: str, full: bool) -> fax.gmail.Fetched {
+    let m = fax.gmail.parse_rfc822("From: Mara <mara@example.com>\nSubject: $id\n\nHi")
+    m.id = "$id-1"
+    m.label_ids = [label.clone()]
+    m.body = if full { "Hi" } else { "" }
+    m.attachments = []
+    fax.gmail.Fetched { thread: fax.gmail.Thread { id: id.clone(), messages: [m] }, history_id: "1", full }
+}
+
+fn send(mut s: fax.app.State, move e: fax.jobs.Event) needs { fax.app.World } { fax.app.play(mut s, [.Answer(move e)]) }
+
+/// Signed in, with the threads of `ids` in the inbox.
+fn signed_in(ids: Vec<str>) -> fax.app.State needs { fax.app.World, std.sys.Env.TestControl } {
+    std.sys.Env.Test.set("HOME", "/home")
+    std.sys.Env.Test.set("FAX_GOOGLE_CLIENT_ID", "id")
+    std.sys.Env.Test.set("FAX_GOOGLE_CLIENT_SECRET", "secret")
+    let _ = fax.oauth.store_refresh_token(fax.accounts.FIRST, "token")
+    let s = fax.app.State.new()
+    fax.session.start(mut s)
+    send(mut s, .Labels { me: .Some("me@example.com"), labels: [] })
+    list(mut s, ids)
+    let _ = work(mut s)
+    s
+}
+
+fn list(mut s: fax.app.State, ids: Vec<str>) needs { fax.app.World } {
+    let run = if s.mail.run is .Some(r) { r.id } else { 0 }
+    send(mut s, .Listed { run, listed: ids.map({ id => fax.gmail.ThreadRef { id: id.clone(), history_id: "1" } }), next: .None })
+    if s.mail.run is .Some(r) { if r.wanted is .Some(w) { send(mut s, .Piece { run, asked: w.len(), fetched: w.map({ x => mail(x.id, "INBOX", false) }), error: .None }) } }
+}
+
+fn ids(s: fax.app.State) -> str { std.text.join(s.mail.listed.map({ r => r.id.clone() }), " ") }
+
+/// The names of the new work.
+fn work(mut s: fax.app.State) -> str {
+    let out: Vec<str> = []
+    for w in std.mem.take(mut s.work) {
+        match w {
+            .Change { id, .. } => out.push("change $id")
+            .Replay(q) => out.push("replay ${q.thread}")
+            .Cache { ids, .. } => out.push("cache ${std.text.join(ids, "+")}")
+            _ => ()
+        }
+    }
+    std.text.join(out, " ")
+}
+
+fn lost() -> Option<fax.net.Error> { .Some(.NotReached("host not found")) }
+
+/// Archive the thread. Its request does not reach Gmail.
+fn archive_offline(mut s: fax.app.State, id: str) needs { fax.app.World } {
+    fax.app.play(mut s, [.Act { kind: .Archive, id: .Some(id.clone()) }])
+    send(mut s, .Changed { why: .Action(s.last_action), id: id.clone(), ops: [.Labels { add: [], remove: ["INBOX"] }], error: lost() })
+    let _ = work(mut s)
+}
+
+test "an action without a connection stays, waits, and its undo sends nothing" {
+    provide { fax.app.Fake } {
+        let s = signed_in(["a", "b"])
+        archive_offline(mut s, "a")
+        assert ids(s) == "b" && s.offline.line() == .Some("Offline. 1 change waits")
+        assert s.notice is .Some(n) && n.undo is .Some(_)
+        // Gmail still lists the thread.
+        fax.app.play(mut s, [.Sync])
+        list(mut s, ["a", "b"])
+        assert ids(s) == "b"
+        assert work(mut s) == "cache b replay a"
+        let q = s.offline.queue[0].clone()
+        send(mut s, .Replayed { queued: q, error: lost() })
+        fax.app.play(mut s, [.Undo])
+        assert ids(s) == "a b" && s.offline.queue.is_empty() && work(mut s) == ""
+    }
+}
+
+test "a later action on a thread that waits goes behind it, and a request that works sends the queue" {
+    provide { fax.app.Fake } {
+        let s = signed_in(["a", "b"])
+        fax.app.play(mut s, [.Act { kind: .Star, id: .Some("a") }])
+        send(mut s, .Changed { why: .Action(s.last_action), id: "a", ops: [.Labels { add: ["STARRED"], remove: [] }], error: lost() })
+        assert s.offline.queue.len() == 1
+        fax.app.play(mut s, [.Act { kind: .Star, id: .Some("a") }])
+        assert s.offline.queue.is_empty()
+        archive_offline(mut s, "a")
+        archive_offline(mut s, "b")
+        send(mut s, .Changed { why: .Edit, id: "c", ops: [], error: .None })
+        assert s.offline.sending && work(mut s) == "replay a"
+        let first = s.offline.queue[0].clone()
+        send(mut s, .Replayed { queued: first, error: .None })
+        assert work(mut s) == "replay b"
+        let second = s.offline.queue[0].clone()
+        send(mut s, .Replayed { queued: second, error: lost() })
+        assert !s.offline.sending && work(mut s) == "" && s.offline.line() == .Some("Offline. 1 change waits")
+    }
+}
+
+test "a refused change comes back into the list, and the status says why" {
+    provide { fax.app.Fake } {
+        let s = signed_in(["a", "b"])
+        archive_offline(mut s, "a")
+        send(mut s, .Changed { why: .Edit, id: "c", ops: [], error: .None })
+        let q = s.offline.queue[0].clone()
+        send(mut s, .Replayed { queued: q, error: .Some(.Other("HTTP 400")) })
+        assert s.mail.listed.len() == 2 && s.offline.queue.is_empty() && s.mail.status == "1 change refused by Gmail: HTTP 400"
+        assert !s.session.removed.contains("a")
+    }
+}
+
+test "a sync caches the bodies, and a stored thread opens without a request" {
+    provide { fax.app.Fake } {
+        let s = signed_in([])
+        fax.app.play(mut s, [.Sync])
+        // The list of the first sync gives the sync no history id, so it is a full one.
+        list(mut s, ["a", "b"])
+        assert work(mut s) == "cache a+b"
+        let (run, ticket) = (s.mail.tickets.run, s.mail.tickets.tick)
+        // The answer of an older run writes nothing.
+        send(mut s, .Cached { run: run - 1, ticket, result: .Ok([("b", .Some(mail("b", "INBOX", true)))]) })
+        send(mut s, .Cached { run, ticket, result: .Ok([("a", .Some(mail("a", "INBOX", true)))]) })
+        let _ = std.mem.take(mut s.mail.jobs)
+        fax.app.play(mut s, [.Open("a")])
+        let there = false
+        fax.disk.Disk.with(s.session.account) { mut d => there = d.get("me@example.com", "a") is .Some(_) }
+        assert there
+        let .Some(x) = s.mail.data.get_cloned("a") else { assert false; return }
+        assert x.thread.messages[0].body.contains("Hi")
+        assert x.bodies
+        assert s.mail.jobs.is_empty()
+        fax.app.play(mut s, [.Open("b")])
+        assert s.mail.jobs.len() == 1
+    }
+}
+
+test "clear keeps the queue and empties the store" {
+    provide { fax.app.Fake } {
+        let s = signed_in(["a", "b"])
+        send(mut s, .Cached { run: s.mail.tickets.run, ticket: s.mail.tickets.tick, result: .Ok([("b", .Some(mail("b", "INBOX", true)))]) })
+        archive_offline(mut s, "a")
+        fax.app.play(mut s, [.Question(.Ask(.SignOut))])
+        assert s.storage.lost == .Some("1 change not in Gmail yet")
+        fax.app.play(mut s, [.Question(.Ask(.ClearLocalMail))])
+        assert s.storage.lost is .None
+        fax.app.play(mut s, [.Question(.Confirm)])
+        assert s.mail.status == "Local mail cleared" && s.offline.queue.len() == 1
+        let (stored, queue): (bool, u64) = (true, 0)
+        fax.disk.Disk.with(s.session.account) { mut d => stored = d.get("me@example.com", "b") is .Some(_); queue = d.queue("me@example.com").len() }
+        assert !stored && queue == 1
+    }
+}
+
+test "sign out drops the queue and closes the store" {
+    provide { fax.app.Fake } {
+        let s = signed_in(["a", "b"])
+        archive_offline(mut s, "a")
+        fax.app.play(mut s, [.Question(.Ask(.SignOut)), .Question(.Confirm)])
+        let open = false
+        fax.disk.Disk.with(s.session.account) { mut _d => open = true }
+        assert !open && s.offline.queue.is_empty() && s.offline.line() is .None
+    }
+}
+
+test "the first page of the inbox forgets the triage of the threads that left" {
+    provide { fax.app.Fake } {
+        let s = signed_in(["a", "b"])
+        for id in ["a", "b", "c"] { s.session.cache.insert(id, "$id-1", fax.jev.Triage { action: 0.1, category: .Social }) }
+        fax.app.play(mut s, [.Act { kind: .Archive, id: .Some("b") }, .Sync])
+        list(mut s, ["a"])
+        // Undo can put `b` back.
+        assert s.session.cache.get("a", "a-1") is .Some(_) && s.session.cache.get("b", "b-1") is .Some(_) && s.session.cache.get("c", "c-1") is .None
+    }
+}
+
+test "each account has its own store" {
+    provide { fax.app.Fake } {
+        let (one, two) = (fax.accounts.FIRST, fax.accounts.Account { number: 2 })
+        fax.disk.Disk.open(one, true)
+        fax.disk.Disk.open(two, true)
+        fax.disk.Disk.with(one) { mut d => let _ = d.put("me@example.com", [fax.mail_store.Versioned { thread: mail("a", "INBOX", true).thread, history_id: "1" }]) }
+        let (first, second) = (false, true)
+        fax.disk.Disk.with(two) { mut d => second = d.get("me@example.com", "a") is .Some(_) }
+        assert !second && fax.disk.Disk.close(two, true) is .None
+        fax.disk.Disk.with(one) { mut d => first = d.get("me@example.com", "a") is .Some(_) }
+        assert first
+    }
+}
+
+test "the removal of the client counts the changes of all accounts that use it" {
+    provide { fax.app.Fake } {
+        let s = fax.account_ui.several(2)
+        let two = fax.accounts.Account { number: 2 }
+        fax.account_ui.within(mut s, 0, { mut s =>
+            s.offline.account = s.me.clone()
+            archive_offline(mut s, "t20")
+            fax.account_ui.report(mut s)
+        })
+        assert s.accounts.hub.directory.get(two) is .Some(e) && e.live.waiting_changes == 1
+        assert waiting(s).line() is .None
+        fax.app.play(mut s, [.Question(.Ask(.SignOut))])
+        assert s.storage.lost is .None
+        fax.app.play(mut s, [.Question(.Cancel), .Question(.Ask(.RemoveClient))])
+        assert s.storage.lost == .Some("1 change not in Gmail yet")
+    }
+}
+
+test "an import of a new client says first that it drops the changes" {
+    provide { fax.app.Fake } {
+        let s = signed_in(["a", "b"])
+        archive_offline(mut s, "a")
+        std.sys.Env.Test.set("FAX_GOOGLE_CLIENT_ID", "")
+        std.sys.Env.Test.set("FAX_GOOGLE_CLIENT_SECRET", "")
+        let c = s.session.config.clone() ?? return
+        c.client_from = .Keychain
+        s.session.config = .Some(c)
+        let file = fax.setup_file.SetupFile { client: .Some(fax.setup_file.Client { id: "other", secret: "secret-two" }), jev_key: .None }
+        fax.app.play(mut s, [.SetupFile(.Show(.Confirm(file))), .SetupFile(.Confirm)])
+        assert s.session.on && s.setup_file.dialog is .Some(_)
+        assert s.mail.status == "1 change not in Gmail yet. Import again to drop them"
+        assert s.storage.warning == .Some("1 change not in Gmail yet. Import again to drop them.")
+        // The warning ends, so the next import warns again.
+        fax.app.play(mut s, [.Storage(.WarningEnds(s.session.number))])
+        assert s.mail.status == "" && s.storage.warning is .None
+        fax.app.play(mut s, [.SetupFile(.Confirm)])
+        assert s.storage.warning is .Some(_)
+        fax.app.play(mut s, [.SetupFile(.Confirm)])
+        assert s.setup_file.dialog is .None && s.offline.queue.is_empty()
+    }
+}
+
+test "the history sync of another view alerts once for new inbox mail, and the check does not sync again" {
+    provide { fax.app.Fake } {
+        let s = signed_in(["a"])
+        s.config.notify_new_mail = true
+        fax.app.play(mut s, [.Show(.Label("L1"))])
+        list(mut s, [])
+        let _ = work(mut s)
+        s.mail.base = .Some("1")
+        s.accounts.hub.desk.asks = []
+        s.sync()
+        let run = if s.mail.run is .Some(r) { r.id } else { 0 }
+        let change = fax.gmail.Change { id: "2", thread: "n", message: "n-1", kind: .Added }
+        send(mut s, .Changes { run, changes: .Some(fax.gmail.Changes { changes: [change], history_id: "9" }) })
+        assert s.notify.poll.history_id == "9"
+        let new = mail("n", "INBOX", false)
+        new.thread.messages[0].unread = true
+        send(mut s, .Piece { run, asked: 1, fetched: [new], error: .None })
+        assert s.accounts.hub.desk.asks.count({ a => a is .Post(_) }) == 1 && s.mail.new_inbox.is_empty()
+    }
+}

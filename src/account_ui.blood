@@ -1,0 +1,471 @@
+/// The accounts: the menu at the profile, and the states of the accounts that do not show.
+///
+/// `State` is one account. The one that shows holds the states of the others in its `Hub`, and the
+/// hub moves with the front. The high half of a session number is the serial number of its state,
+/// so an answer finds its state.
+namespace fax.account_ui
+
+/// What belongs to the app and not to one account.
+pub struct Hub {
+    pub directory: fax.accounts.Directory = fax.accounts.Directory {}
+    pub others: Vec<fax.app.State> = []
+    /// The states that the app made after the first one.
+    pub serials: u64 = 0
+    pub pictures: fax.picture.Pictures = fax.picture.Pictures {}
+    pub desk: fax.notify_ui.Desk = fax.notify_ui.Desk {}
+    /// The account whose setup screen the demo mail covers.
+    before: fax.accounts.Account = fax.accounts.FIRST
+}
+
+pub struct Part {
+    pub hub: Hub
+    /// The row with the highlight while the menu is open.
+    pub menu: Option<u64> = .None
+    /// The thread of "All inboxes" that opens at the end of the update.
+    pub next: Option<str> = .None
+}
+
+/// A default of the field in `State` cannot do this, because the hub has states.
+pub fn none() -> Part { Part { hub: Hub {} } }
+
+pub enum Msg {
+    Open, Close,
+    /// The pointer is over this row, or an arrow key goes to it.
+    At(u64),
+    /// The row of an account, or "Add account" after the last one.
+    Choose(u64),
+    Show(fax.accounts.Account),
+    /// The background answered a session that does not show.
+    Elsewhere { session: u64, event: fax.jobs.Event },
+    /// A page of an editor of an account that does not show sent this message.
+    Editor { account: fax.accounts.Account, kind: fax.editor.Kind, text: str },
+    Stage(fax.scenes.Stage),
+    /// Show demo mail over the setup screen, and go back.
+    Demo, EndDemo,
+}
+
+pub fn update(mut s: fax.app.State, m: Msg, mut cmds: ui.Cmds<fax.app.Msg>) needs { fax.app.World } {
+    match m {
+        .Open => {
+            let list = entries(s)
+            let at: u64 = 0
+            for i in 0..list.len() { if list[i].account == s.session.account { at = i } }
+            s.accounts.menu = .Some(at)
+        }
+        .Close => { let _ = close(mut s) }
+        .At(row) => if s.accounts.menu is .Some(_) { s.accounts.menu = .Some(row) }
+        .Choose(row) => choose(mut s, row)
+        .Show(account) => show(mut s, account)
+        .Elsewhere { session, event } => {
+            if !of_session(mut s, session, { mut s => fax.app.update(mut s, .Answer(event.clone()), mut cmds) }) {
+                if event is .Files(x) { fax.files_ui.drop(x) }
+                return
+            }
+            if s.view is .Unified { s.refresh(.None) }
+        }
+        .Editor { account, kind, text } => if index(s, account) is .Some(i) { within(mut s, i, { mut s => fax.editor_view.update(mut s, kind, text, mut cmds) }) }
+        .Stage(stage) => fax.scenes.set(mut s, stage)
+        .Demo => start_demo(mut s)
+        .EndDemo => end_demo(mut s)
+    }
+}
+
+/// Escape. The result is true when something closed.
+pub fn close(mut s: fax.app.State) -> bool {
+    let was = s.accounts.menu is .Some(_)
+    s.accounts.menu = .None
+    was
+}
+
+// ---- the states ----
+
+/// Load the list of the accounts, and one state for each of them.
+pub fn start(mut s: fax.app.State) needs { fax.app.World } {
+    let directory = fax.accounts.load(std.path.join(fax.os.config_dir(), "accounts.json"))
+    s.accounts.hub.directory = directory.clone()
+    s.session.account = directory.active
+    fax.session.start(mut s)
+    for e in directory.entries {
+        if e.account == directory.active { continue }
+        let o = another(mut s, e.account)
+        fax.session.start(mut o)
+        s.accounts.hub.others.push(move o)
+    }
+    // A Fax without the list had one account.
+    if directory.entries.is_empty() && s.session.on { s.accounts.hub.directory.put(fax.accounts.FIRST, "") }
+    report(mut s)
+}
+
+/// A state for an account that has none.
+pub fn another(mut s: fax.app.State, account: fax.accounts.Account) -> fax.app.State needs { std.sys.Clock } {
+    s.accounts.hub.serials += 1
+    let first = s.accounts.hub.serials << 32
+    let o = fax.app.State.new()
+    o.session.account = account
+    o.session.number = first
+    o.config = s.config.clone()
+    o
+}
+
+/// The demo mail of the setup screen. It has the account `GONE`, so it is never in the list.
+pub fn is_demo_mail(s: fax.app.State) -> bool { s.is_demo() && s.session.account == fax.accounts.GONE }
+
+fn start_demo(mut s: fax.app.State) needs { std.sys.Clock } {
+    if s.signed_in() { return }
+    s.accounts.hub.serials += 1
+    let demo = fax.app.State.demo()
+    demo.session.account = fax.accounts.GONE
+    demo.session.number = s.accounts.hub.serials << 32
+    demo.config.theme = s.config.theme.clone()
+    s.accounts.hub.before = s.session.account
+    s.accounts.hub.others.push(move demo)
+    leave(mut s)
+    exchange(mut s, s.accounts.hub.others.len() - 1)
+    front(mut s)
+}
+
+/// The next demo starts with all mail again.
+pub fn end_demo(mut s: fax.app.State) needs { std.sys.Clock } {
+    if !is_demo_mail(s) { return }
+    let .Some(i) = index(s, s.accounts.hub.before) else { return }
+    leave(mut s)
+    exchange(mut s, i)
+    let _ = s.accounts.hub.others.try_remove(i)
+    front(mut s)
+}
+
+fn index(s: fax.app.State, account: fax.accounts.Account) -> Option<u64> {
+    for i in 0..s.accounts.hub.others.len() { if s.accounts.hub.others[i].session.account == account { return .Some(i) } }
+    .None
+}
+
+fn with_session(s: fax.app.State, session: u64) -> Option<u64> {
+    for i in 0..s.accounts.hub.others.len() { if s.accounts.hub.others[i].session.number == session { return .Some(i) } }
+    .None
+}
+
+/// The state `i` of the others takes the place of `s`. What belongs to the window and to the app
+/// stays.
+fn exchange(mut s: fax.app.State, i: u64) {
+    let hub = std.mem.replace(mut s.accounts.hub, Hub {})
+    std.mem.swap(mut s, mut hub.others[i])
+    let (w, h, dark, token, config) = (hub.others[i].w, hub.others[i].h, hub.others[i].dark, hub.others[i].token.clone(), hub.others[i].config.clone())
+    s.w = w
+    s.h = h
+    s.dark = dark
+    s.token = token
+    // The settings and the templates of the demo mail do not stay.
+    if !is_demo_mail(s) && !is_demo_mail(hub.others[i]) {
+        s.config = config
+        std.mem.swap(mut s.templates, mut hub.others[i].templates)
+    }
+    std.mem.swap(mut s.still, mut hub.others[i].still)
+    std.mem.swap(mut s.editors, mut hub.others[i].editors)
+    std.mem.swap(mut s.check, mut hub.others[i].check)
+    std.mem.swap(mut s.updates, mut hub.others[i].updates)
+    std.mem.swap(mut s.scene, mut hub.others[i].scene)
+    std.mem.swap(mut s.notices, mut hub.others[i].notices)
+    std.mem.swap(mut s.timed, mut hub.others[i].timed)
+    std.mem.swap(mut s.accounts.next, mut hub.others[i].accounts.next)
+    s.accounts.hub = move hub
+}
+
+/// Change the state `i` of the others while it does not show.
+pub fn within(mut s: fax.app.State, i: u64, change: (mut fax.app.State) -> ()) {
+    exchange(mut s, i)
+    let was = std.mem.replace(mut s.accounts.hub.desk.behind, true)
+    change(mut s)
+    s.accounts.hub.desk.behind = was
+    exchange(mut s, i)
+}
+
+/// Change the state with this session. False when the session ended.
+pub fn of_session(mut s: fax.app.State, session: u64, change: (mut fax.app.State) -> ()) -> bool {
+    if s.session.number == session { change(mut s); return true }
+    let .Some(i) = with_session(s, session) else { return false }
+    within(mut s, i, change)
+    true
+}
+
+/// Show another account.
+pub fn show(mut s: fax.app.State, account: fax.accounts.Account) needs { fax.app.World } {
+    let .Some(i) = index(s, account) else { return }
+    end_unified(mut s)
+    leave(mut s)
+    exchange(mut s, i)
+    let old = s.accounts.hub.others[i].session.account
+    s.accounts.hub.directory.show(account)
+    // The user went away from the sign-in of a new account.
+    if s.accounts.hub.directory.get(old) is .None {
+        forget_client(old)
+        let _ = s.accounts.hub.others.try_remove(i)
+    }
+    front(mut s)
+}
+
+/// The account `i` of "All inboxes" comes to the front.
+pub fn bring(mut s: fax.app.State, i: u64) needs { fax.app.World } {
+    s.mail.selected = .None
+    s.closed = .None
+    leave(mut s)
+    exchange(mut s, i)
+    s.accounts.hub.directory.show(s.session.account)
+    front(mut s)
+}
+
+/// Each account shows its own inbox again.
+fn end_unified(mut s: fax.app.State) needs { std.sys.Clock } { if s.view is .Unified { s.show(.Inbox) } }
+
+fn leave(mut s: fax.app.State) {
+    s.accounts.menu = .None
+    s.settings = .None
+    s.tip = .None
+}
+
+/// The state came to the front: the window can have another size now.
+fn front(mut s: fax.app.State) needs { std.sys.Clock } {
+    s.now = fax.dates.now()
+    s.page += 1
+    fax.editor_view.came(mut s)
+    fax.editor_view.restyle(mut s)
+    s.refresh(.None)
+}
+
+/// Delete the Google client of an account without a sign-in.
+fn forget_client(account: fax.accounts.Account) needs { fax.app.World } {
+    let removed = try fax.config.remove_own_client(fax.config.own_path(account), account)
+    if removed is .Err(e) { std.sys.Stdio.eprintln("fax: client of a new account not deleted: ${e.text()}") }
+}
+
+pub fn add(mut s: fax.app.State) needs { fax.app.World } {
+    end_demo(mut s)
+    if s.is_demo() { return }
+    let account = s.accounts.hub.directory.free()
+    if account == s.session.account { return }
+    // An account that the user did not finish to add can have left a client.
+    forget_client(account)
+    let o = another(mut s, account)
+    fax.session.load_config(mut o)
+    s.accounts.hub.others.push(move o)
+    show(mut s, account)
+}
+
+fn choose(mut s: fax.app.State, row: u64) needs { fax.app.World } {
+    let _ = close(mut s)
+    let list = entries(s)
+    if row >= list.len() { add(mut s) } else if list[row].account == s.session.account { end_unified(mut s) } else { show(mut s, list[row].account) }
+}
+
+/// Sign out. With other accounts, the account also goes out of the list.
+pub fn sign_out(mut s: fax.app.State) needs { fax.app.World } {
+    if is_demo_mail(s) { end_demo(mut s); return }
+    let demo = s.is_demo()
+    fax.session.end(mut s, .SignOut)
+    if demo || s.accounts.hub.others.is_empty() { return }
+    let old = s.session.account
+    s.accounts.hub.directory.remove(old)
+    old.delete_files()
+    let i = index(s, s.accounts.hub.directory.active) ?? 0
+    leave(mut s)
+    exchange(mut s, i)
+    let _ = s.accounts.hub.others.try_remove(i)
+    front(mut s)
+    if !has_others(s) { end_unified(mut s) }
+}
+
+/// The Google client of the app changed: the accounts that used it sign out and leave the list.
+pub fn new_client(mut s: fax.app.State) needs { fax.app.World } {
+    let i: u64 = 0
+    while i < s.accounts.hub.others.len() {
+        if own_client(s.accounts.hub.others[i]) { i += 1; continue }
+        let account = s.accounts.hub.others[i].session.account
+        within(mut s, i, { mut s => fax.session.end(mut s, .SignOut) })
+        let _ = s.accounts.hub.others.try_remove(i)
+        s.accounts.hub.directory.remove(account)
+        account.delete_files()
+    }
+    s.accounts.hub.directory.show(s.session.account)
+}
+
+/// The settings of the accounts changed on disk, for example the Jev key.
+pub fn reload(mut s: fax.app.State) needs { fax.app.World } {
+    for o in mut s.accounts.hub.others {
+        fax.session.load_config(mut o)
+        fax.session.ask_jev(mut o)
+    }
+}
+
+pub fn own_client(s: fax.app.State) -> bool { if s.session.config is .Some(c) { c.own } else { false } }
+
+/// The Google client `id` is for this account only: the account has its own client, or another
+/// account uses the client of the app. A new secret of a client goes to the place of the old one.
+pub fn takes_own(s: fax.app.State, id: str) -> bool {
+    if s.session.config is .Some(c) { if !c.own && c.google_client_id == id { return false } }
+    own_client(s) || s.accounts.hub.directory.others(s.session.account).any({ e => !e.live.own_client })
+}
+
+pub fn has_others(s: fax.app.State) -> bool { !is_demo_mail(s) && !s.accounts.hub.directory.others(s.session.account).is_empty() }
+
+/// The reason why this account cannot sign in with `address`.
+pub fn refuses(s: fax.app.State, address: str) -> Option<str> {
+    if has_others(s) { s.accounts.hub.directory.refuses(s.session.account, address) } else { .None }
+}
+
+/// Tell the list what the menu shows of this account.
+pub fn report(mut s: fax.app.State) needs { fax.app.World } {
+    if s.is_demo() { return }
+    let account = s.session.account
+    if s.session.on { s.accounts.hub.directory.put(account, s.me) }
+    let old = s.accounts.hub.directory.get(account) ?? return
+    // Signed out, the files have them, and `fax.storage.waiting_everywhere` reads the files.
+    let waiting = if s.session.on { fax.storage.waiting(s) } else { fax.offline.Waiting { changes: 0, messages: 0 } }
+    let live = fax.accounts.Live {
+        name: s.name.clone()
+        photo: s.session.photo.clone()
+        signed_in: s.session.on
+        unread: if s.session.on { s.mail.inbox_unread() } else { 0 }
+        waiting_changes: waiting.changes
+        waiting_messages: waiting.messages
+        own_client: own_client(s)
+        asks: s.later.schedule.asked() is .Some(_)
+    }
+    if old.live != live { s.accounts.hub.directory.set_live(account, live) }
+}
+
+/// The number of a notice whose time ended, when its account does not show.
+pub fn notice_ends(mut s: fax.app.State, number: u64) {
+    for o in mut s.accounts.hub.others { if o.notice is .Some(n) { if n.number == number { o.notice = .None } } }
+}
+
+/// The rows of the menu. Without a list, it is the account that shows.
+pub fn entries(s: fax.app.State) -> Vec<fax.accounts.Entry> {
+    if !s.accounts.hub.directory.entries.is_empty() && !is_demo_mail(s) { return s.accounts.hub.directory.entries.clone() }
+    let live = fax.accounts.Live { name: s.name.clone(), photo: s.session.photo.clone(), signed_in: true }
+    [fax.accounts.Entry { account: s.session.account, address: s.me.clone(), live }]
+}
+
+/// Why an account needs the user.
+pub fn need(live: fax.accounts.Live) -> Option<str> {
+    if !live.signed_in { .Some("Sign in again") } else if live.asks { .Some("A scheduled message waits for you") } else { .None }
+}
+
+/// Another account needs the user.
+pub fn calls(s: fax.app.State) -> bool { s.accounts.hub.directory.others(s.session.account).any({ e => need(e.live) is .Some(_) }) }
+
+/// The first and the second line of an account. Without a name, the address is the only one.
+pub fn lines(name: str, me: str) -> (str, Option<str>) {
+    if name.is_empty() { (me.clone(), .None) } else { (name.clone(), .Some(me.clone())) }
+}
+
+// ---- the drawing ----
+
+/// Below the sign-in, when other accounts are in the list: the way back to one of them, and the way
+/// to remove an account that is signed out.
+pub fn others(s: fax.app.State, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    let list = s.accounts.hub.directory.others(s.session.account)
+    if list.is_empty() { return }
+    let own = s.accounts.hub.directory.get(s.session.account)
+    if own is .Some(e) { fax.control.paragraph(mut v, "signed out", "${e.title()} is signed out.", p.text_secondary, 14.0, ui.FACE_REGULAR, 0.0, .Center) }
+    v.row("others", ui.Box { w: .Hug, h: .Hug, gap: 6.5 }) { mut v =>
+        fax.control.button(mut v, p, "back", fax.control.Button { label: "Back to ${list[0].title()}" }, .Accounts(.Show(list[0].account)))
+        if own is .Some(_) { fax.control.button(mut v, p, "remove", fax.control.Button { label: "Remove account", color: .Some(p.destructive_text) }, .Question(.Ask(.SignOut))) }
+    }
+}
+
+/// `⌘1` to `⌘9` show an account, and `⌘0` shows all inboxes.
+pub fn keys(s: fax.app.State, mut v: ui.View<fax.app.Msg>) {
+    if fax.unified.has(s) { v.key(.Char { ch: '0' }, ui.Mods { cmd: true }, .Show(.Unified)) }
+    let digits = "123456789"
+    for i in 0..std.num.min(entries(s).len(), 9) {
+        for c in digits[i..i + 1].chars() { v.key(.Char { ch: c }, ui.Mods { cmd: true }, .Accounts(.Choose(i))) }
+    }
+}
+
+pub fn covers(s: fax.app.State) -> bool { s.accounts.menu is .Some(_) }
+
+/// The photo of the account in a circle, or else the first letter of its first line.
+pub fn avatar(s: fax.app.State, mut v: ui.View<fax.app.Msg>, p: fax.theme.Palette, name: str, photo: Option<str>) {
+    if photo is .Some(key) {
+        if s.accounts.hub.pictures.get(key) is .Some(image) {
+            let round = v.style(ui.Style { radius: 14.0, clip_children: true })
+            v.row("photo", ui.Box { style: round, ..fax.draw.slot(28.0, 28.0) }) { mut v => v.image_styled("image", ui.Size { w: 28.0, h: 28.0 }, image, round) }
+            return
+        }
+    }
+    let round = v.style(ui.Style { bg: .Some(p.selected), radius: 14.0 })
+    v.row("avatar", ui.Box { style: round, ..fax.draw.slot(28.0, 28.0) }) { mut v =>
+        fax.draw.text(mut v, "initial", fax.mail_html.initial(name, name), fax.draw.Ink { color: p.text_tertiary, pt: 12.0, face: ui.FACE_SEMIBOLD })
+    }
+}
+
+/// The name of an account and the line below it. `color` is for the second line.
+pub fn who(mut v: ui.View<fax.app.Msg>, p: fax.theme.Palette, first: str, second: Option<str>, face: u8, color: ui.Color, room: f32) {
+    v.col("who", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+        let ink = fax.draw.Ink { color: p.text, face }
+        v.row("first", ui.Box { w: .Fill, h: .Fixed(20.0), align: .Center }) { mut v => fax.draw.text(mut v, "text", fax.draw.fit(mut v, first, ink, room), ink) }
+        if second is .Some(x) {
+            let small = fax.draw.Ink { color, pt: 12.0 }
+            v.row("second", ui.Box { w: .Fill, h: .Fixed(17.0), align: .Center }) { mut v => fax.draw.text(mut v, "text", fax.draw.fit(mut v, x, small, room), small) }
+        }
+    }
+}
+
+pub fn draw(s: fax.app.State, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    let .Some(highlight) = s.accounts.menu else { return }
+    let list = entries(s)
+    let rows = list.len() + 1
+    let (down, up) = ((highlight + 1) % rows, (highlight + rows - 1) % rows)
+    let ink = fax.draw.over(p, p.menu)
+    let cover = v.style(ui.Style { overlay: true })
+    v.col("switcher", ui.Box { w: .Fill, h: .Fill, style: cover, pad: ui.Insets { left: 8.0, top: 84.0 } }) { mut v =>
+        // The cover blocks the keys of all that is outside of it.
+        v.key(.Down, ui.Mods {}, .Accounts(.At(down)))
+        v.key(.Char { ch: 'j' }, ui.Mods {}, .Accounts(.At(down)))
+        v.key(.Up, ui.Mods {}, .Accounts(.At(up)))
+        v.key(.Char { ch: 'k' }, ui.Mods {}, .Accounts(.At(up)))
+        v.key(.Enter, ui.Mods {}, .Accounts(.Choose(highlight)))
+        v.key(.Tab, ui.Mods {}, .Accounts(.Close))
+        v.key(.Escape, ui.Mods {}, .Escape)
+        keys(s, mut v)
+        v.on_input { move e => if e.kind is .Down { .. } { .Send(.Accounts(.Close)) } else { .Pass } }
+        let style = v.style(ui.Style { bg: .Some(p.menu), border: .Some(ink.border), border_w: 1.0, radius: fax.theme.RADIUS_12, shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: fax.draw.shade(0.3) })
+        v.col("list", ui.Box { w: .Fixed(300.0), h: .Hug, pad: ui.Insets.all(5.0), style }) { mut v =>
+            for i in 0..list.len() { account(s, ink, mut v, i, list[i], highlight == i) }
+            let line = v.style(ui.Style { bg: .Some(ink.border) })
+            v.col("rule", ui.Box { w: .Fill, h: .Fixed(9.0), justify: .Center }) { mut v => v.col("line", ui.Box { w: .Fill, h: .Fixed(1.0), style: line }) { mut _v => () } }
+            row(mut v, ink, list.len(), highlight == list.len(), 32.0, "Add account", { mut v =>
+                v.row("icon", ui.Box { w: .Fixed(28.0), h: .Hug, justify: .Center }) { mut v => fax.draw.icon(mut v, "plus", "plus", 14.0, ink.text_secondary) }
+                fax.draw.text(mut v, "add", "Add account", fax.draw.Ink { color: ink.text })
+            })
+        }
+    }
+}
+
+fn row(mut v: ui.View<fax.app.Msg>, p: fax.theme.Palette, at: u64, on: bool, h: f32, name: str, body: (mut ui.View<fax.app.Msg>) -> ()) {
+    let bg: Option<ui.Color> = if on { .Some(p.hover) } else { .None }
+    let style = v.style(ui.Style { bg, pressed_bg: .Some(p.accent), radius: fax.theme.RADIUS_6 })
+    v.row("row $at", ui.Box { w: .Fill, h: .Fixed(h), gap: 6.5, align: .Center, style, pad: ui.Insets.xy(6.5, 0.0) }) { mut v =>
+        v.on_click(.Accounts(.Choose(at)))
+        v.describe_click_label(name)
+        v.on_input { move e => if e.kind is .Move { .. } && !on { .Send(.Accounts(.At(at))) } else { .Pass } }
+        body(mut v)
+    }
+}
+
+fn account(s: fax.app.State, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>, at: u64, e: fax.accounts.Entry, on: bool) {
+    let own = e.account == s.session.account
+    let wants: Option<str> = if own { .None } else { need(e.live) }
+    let (first, second) = lines(e.live.name, e.title())
+    let mini = fax.draw.Ink { color: p.text_tertiary, pt: 12.0 }
+    row(mut v, p, at, on, 44.0, e.title(), { mut v =>
+        avatar(s, mut v, p, first, e.live.photo)
+        let count: str = if e.live.unread > 0 { "${e.live.unread}" } else { "" }
+        let room = 290.0 - 13.0 - 28.0 - 22.0 - 13.0 - (if count.is_empty() { 0.0 } else { 6.5 + v.measure_text(count, fax.draw.font(mini)) })
+        let below = if wants is .Some(_) { wants.clone() } else { second.clone() }
+        who(mut v, p, first, below, ui.FACE_MEDIUM, if wants is .Some(_) { p.destructive_text } else { p.text_tertiary }, room)
+        if !count.is_empty() { fax.draw.text(mut v, "count", count, mini) }
+        v.row("end", ui.Box { w: .Fixed(22.0), h: .Hug, justify: .End }) { mut v =>
+            if own { fax.draw.icon(mut v, "own", "check", 14.0, p.primary) } else if at < 9 { fax.draw.text(mut v, "key", "⌘${at + 1}", mini) }
+        }
+    })
+}

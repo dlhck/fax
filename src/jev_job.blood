@@ -1,0 +1,77 @@
+/// One thread for Jev: the triage and the smart filters in one request, and then the labels of the
+/// thread in Gmail.
+namespace fax.jev_job
+
+/// A thread for Jev: the triage when it has none yet, and the smart filters that need an answer.
+pub struct Job {
+    pub thread: fax.gmail.Thread
+    /// The thread has no bodies, so the newest message must load.
+    pub partial: bool = false
+    /// The triage of the cache, or `.None` to ask for it.
+    pub triage: Option<fax.jev.Triage> = .None
+    pub filters: Vec<fax.smart.SmartFilter> = []
+}
+
+/// The answer of Jev for a job, and the label change that Fax made.
+pub struct Asked {
+    pub triage: fax.jev.Triage
+    /// The filters that Jev was asked about: their ids and the revisions that it read.
+    pub revisions: Vec<(u32, u32)> = []
+    pub answers: std.Map<u32, f64>
+    /// The filters whose actions Fax did.
+    pub acted: Vec<u32> = []
+    /// The acts of each filter that changed the thread, for the log.
+    pub done: Vec<(u32, Vec<fax.smart.Act>)> = []
+    /// The labels that the thread got and lost.
+    pub add: Vec<str> = []
+    pub remove: Vec<str> = []
+}
+
+/// Asks Jev about the newest message, in one request for the triage and the smart filters. Then
+/// makes the Gmail labels match: one `Fax/*` label for mail that needs no action, none for mail
+/// that does, and the label of each smart filter that is on and matches. `labels` has the ids of
+/// the `Fax/*` labels by name. `removed` tells if the user took the thread out of the inbox while
+/// Jev read it.
+pub fn triage_thread(gmail: fax.gmail.Gmail, api_key: str, me: str, labels: std.Map<str, str>, job: Job, texts: std.Map<str, fax.smart.ExampleText>, removed: () -> bool) -> Asked
+    needs { fax.gmail.Web } fails { fax.net.Error } {
+    let thread: view fax.gmail.Thread = job.thread
+    let message = if job.partial { gmail.message(thread.last().id)? } else { thread.last().to_owned() }
+    let state = fax.jev.state(me, message)
+    let questions = if job.triage is .Some(_) { std.json.object() } else { fax.jev.questions() }
+    fax.smart.add_questions(mut state, mut questions, job.filters, texts)
+    let response = fax.jev.ask(api_key, fax.jev.request(state, questions))?
+    let triage = if job.triage is .Some(known) { known } else { fax.jev.parse_response(response)? }
+    let out = Asked { triage, answers: fax.smart.parse_response(response, job.filters)? }
+    for f in job.filters { out.revisions.push((f.id, f.revision)) }
+    if job.triage is .None {
+        let found: Option<str> = try labels.get(triage.category.label())
+        let wanted = if triage.needs_action() { "" } else { found ?? "" }
+        if !wanted.is_empty() && !thread.has_label(wanted) { out.add.push(wanted.clone()) }
+        labels.for_each(|_name: str, id: str| -> () { if id != wanted && thread.has_label(id) { out.remove.push(id.clone()) } })
+    }
+    // Smart filters do not act on a thread that holds only drafts.
+    if !thread.only_drafts() {
+        for f in job.filters {
+            // A mail can hide itself only when Jev says that it needs no action, and when its
+            // sender is the sender of an example of the filter.
+            let may_hide = !triage.needs_action() && fax.smart.known_sender(f, texts, message.from_email)
+            let probability: Option<f64> = try out.answers.get(f.id)
+            let acts = fax.smart.decide(f, probability, may_hide)
+            if !fax.smart.changes_gmail(acts) { continue }
+            out.acted.push(f.id)
+            let effective = fax.smart.effective(acts, |label: str| -> bool {
+                (thread.has_label(label) || out.add.contains(label)) && !out.remove.contains(label)
+            })
+            if effective.is_empty() { continue }
+            let (more, less) = fax.smart.changes(effective)
+            out.add.append_cloned(more)
+            out.remove.append_cloned(less)
+            out.done.push((f.id, effective))
+        }
+    }
+    if removed() { return Asked { triage, revisions: out.revisions.clone(), answers: out.answers.clone() } }
+    if !out.add.is_empty() || !out.remove.is_empty() {
+        gmail.change_thread(thread.id, [.Labels { add: out.add.clone(), remove: out.remove.clone() }])?
+    }
+    out
+}

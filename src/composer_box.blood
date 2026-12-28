@@ -1,0 +1,394 @@
+/// The drawing of the window for a new message.
+namespace fax.composer_ui
+
+const WIDTH: f32 = 720.0
+const HEIGHT: f32 = 640.0
+const TOP: f32 = 96.0
+/// The space at the sides of the rows, and the width of their labels.
+const SIDE: f32 = 24.0
+const LABEL: f32 = 40.0
+/// The height of a chip and of a line of an address field.
+const LINE: f32 = 24.0
+const LINE_GAP: f32 = 4.0
+const INNER: f32 = WIDTH - 2.0 * SIDE
+const FIELD_ROOM: f32 = INNER - LABEL
+/// The least width of the text after the chips.
+const INPUT: f32 = 160.0
+const SUBJECT: f32 = 46.0
+const NOTE_LINES: u64 = 3
+
+fn name(f: fax.compose.Field) -> str { match f { .To => "To", .Cc => "Cc", .Bcc => "Bcc" } }
+
+/// The address row of a field: its lines of chips. The last index of the last line is the text.
+struct Lines { widths: Vec<f32>, labels: Vec<str>, lines: Vec<Vec<u64>>, room: f32, toggles: bool }
+
+/// The line with the text field is 2 pt higher than a chip.
+fn field_h(lines: u64) -> f32 { row_h(lines) + 2.0 }
+fn row_h(lines: u64) -> f32 { 16.0 + LINE * lines.to_f32() + LINE_GAP * (lines.to_f32() - 1.0) }
+
+/// The heights of the parts of the window.
+struct Layout { from: bool, fields: [Lines; 3], header: f32, files: f32, link: f32, note: Vec<str>, footer: f32, h: f32 }
+
+fn Layout.body(l: Layout) -> f32 { l.h - l.header - l.files - l.link - l.footer }
+
+fn has_from(c: fax.compose.Composer) -> bool { c.aliases.len() > 1 && c.from is .Some(_) }
+
+fn chips(c: fax.compose.Composer, i: u64, last: bool, mut v: ui.View<fax.app.Msg>) -> Lines {
+    let ink = fax.draw.Ink { color: ui.Color.clear() }
+    // "Cc" and "Bcc" are at the end of the last row while their rows do not show.
+    let toggles: f32 = 0.0
+    if last {
+        for f in 1..3 { if !c.fields[f].shown { toggles += v.measure_text(name(fax.compose.FIELDS[f]), fax.draw.font(ink)) + 12.0 + 3.25 } }
+        if toggles > 0.0 { toggles -= 3.25 }
+    }
+    let room = FIELD_ROOM - std.num.max(toggles - 6.0, 0.0)
+    let labels: Vec<str> = []
+    let widths: Vec<f32> = []
+    for r in c.fields[i].chips {
+        let label = fax.draw.fit(mut v, if r.name.is_empty() { r.email } else { r.name }, ink, room - 13.0)
+        widths.push(v.measure_text(label, fax.draw.font(ink)) + 13.0)
+        labels.push(label)
+    }
+    let all = widths.clone()
+    all.push(INPUT)
+    Lines { lines: fax.attach_ui.flow(all, room, LINE_GAP), widths, labels, room, toggles: last }
+}
+
+pub fn button_w(label: str, mut v: ui.View<fax.app.Msg>) -> f32 {
+    v.measure_text(label, fax.draw.font(fax.draw.Ink { color: ui.Color.clear(), face: ui.FACE_MEDIUM })) + 24.0
+}
+
+fn layout(s: fax.app.State, c: fax.compose.Composer, mut v: ui.View<fax.app.Msg>) -> Layout {
+    let last: u64 = if c.fields[2].shown { 2 } else if c.fields[1].shown { 1 } else { 0 }
+    let fields = [chips(c, 0, last == 0, mut v), chips(c, 1, last == 1, mut v), chips(c, 2, last == 2, mut v)]
+    let header: f32 = 8.0 + SUBJECT + 1.0
+    if has_from(c) { header += row_h(1) }
+    for i in 0..3 { if c.fields[i].shown { header += field_h(fields[i].lines.len()) } }
+    let files: f32 = if c.files.is_empty() { 0.0 } else { 17.0 + fax.attach_ui.height(c.files, INNER, mut v) }
+    // A question takes the place of the buttons.
+    let (text, room): (str, f32) = if c.confirm is .Some(q) {
+        let (question, left, right, _) = fax.compose.question(q.ask)
+        (question, INNER - button_w(left, mut v) - button_w(right, mut v) - 19.5)
+    } else if c.footer_note() is .Some(n) {
+        // Close, the four buttons with an icon, Send later and Send, and the gaps between them.
+        (n.0.clone(), INNER + 12.0 - button_w("Close", mut v) - 4.0 * ICON_BUTTON - button_w("Send later", mut v) - button_w("Send", mut v) - 8.0 * 9.75)
+    } else { ("", 0.0) }
+    let note = wrap(text, room, mut v)
+    let footer = 25.0 + std.num.max(32.0, note.len().to_f32() * 20.0)
+    Layout { from: has_from(c), fields, header, files, link: if c.link is .Some(_) { 49.0 } else { 0.0 }, note, footer, h: std.num.min(HEIGHT, s.h - TOP - 48.0) }
+}
+
+pub const ICON_BUTTON: f32 = 28.0
+
+/// The lines of `text`, at most `NOTE_LINES`. The last one ends with an ellipsis when more follows.
+fn wrap(text: str, width: f32, mut v: ui.View<fax.app.Msg>) -> Vec<str> {
+    let ink = fax.draw.Ink { color: ui.Color.clear() }
+    let out: Vec<str> = []
+    if text.is_empty() { return out }
+    let words = text.split(" ")
+    let line: str = ""
+    for i in 0..words.len() {
+        let next: str = if line.is_empty() { words[i].clone() } else { "$line ${words[i]}" }
+        if line.is_empty() || v.measure_text(next, fax.draw.font(ink)) <= width { line = next; continue }
+        if out.len() + 1 == NOTE_LINES {
+            let rest: Vec<str> = []
+            for k in i..words.len() { rest.push(words[k].clone()) }
+            out.push(fax.draw.fit(mut v, "$line ${std.text.join(rest, " ")}", ink, width))
+            return out
+        }
+        out.push(line.clone())
+        line = words[i].clone()
+    }
+    out.push(fax.draw.fit(mut v, line, ink, width))
+    out
+}
+
+fn left(s: fax.app.State) -> f32 { (s.w - WIDTH) / 2.0 }
+
+/// The place of the page of the body, inside of the edge of the window.
+pub fn frame(s: fax.app.State, mut v: ui.View<fax.app.Msg>) -> Option<fax.editor_view.Frame> {
+    let .Some(c) = s.composer.composer else { return .None }
+    let l = layout(s, c, mut v)
+    .Some(fax.editor_view.Frame { x: left(s) + 1.0, y: TOP + l.header, w: WIDTH - 2.0, h: l.body() })
+}
+
+/// What has the keys: the focus, an open list and the field of a link go before it.
+@derive(Copy, Eq)
+struct Place { focus: fax.compose.Focus, link: bool, list: bool, templates: bool }
+
+fn place(c: fax.compose.Composer) -> Place { Place { focus: c.focus, link: c.link is .Some(_), list: c.lists(), templates: c.templates } }
+
+/// The path of the field that gets the keys of the window of Blood.
+fn Place.id(at: Place) -> ui.Id {
+    let box = ui.key("root").child("compose").child("box")
+    if at.templates { return fax.template_ui.field(ui.key("root").child("compose popup").child("card")) }
+    if at.list { return ui.NO_KEY }
+    if at.link { return box.child("link").child("input") }
+    match at.focus {
+        .Field(f) => box.child("header").child(name(f)).child("place").child("input")
+        .Subject => box.child("header").child("subject").child("input")
+        _ => ui.NO_KEY
+    }
+}
+
+/// Over the window, below the dialogs.
+pub fn draw(s: fax.app.State, palette: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    let .Some(c) = s.composer.composer else { return }
+    let p = fax.draw.over(palette, palette.elevated)
+    let l = layout(s, c, mut v)
+    let scrim = v.style(ui.Style { bg: .Some(fax.draw.dim(p.scrim)) })
+    // The page is over this window of Blood, so the scrim is no overlay of Blood: that would take the clicks of the page.
+    v.col("compose", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets { top: TOP }, style: scrim }) { mut v =>
+        v.on_click(.Nothing)
+        v.describe_click_label("Message")
+        let style = v.style(ui.Style {
+            bg: .Some(p.elevated), border: .Some(p.border_strong), border_w: 1.0, radius: fax.theme.RADIUS_12, clip_children: true
+            shadow_blur: 40.0, shadow_dy: 16.0, shadow_alpha: fax.draw.shade(if p.dark { 0.6 } else { 0.18 })
+        })
+        v.col("box", ui.Box { w: .Fixed(WIDTH), h: .Fixed(l.h), style }) { mut v =>
+            v.col("header", ui.Box { w: .Fill, h: .Fixed(l.header - 1.0), pad: ui.Insets { top: 8.0 } }) { mut v =>
+                if l.from { from(mut v, p, c) }
+                for i in 0..3 { if c.fields[i].shown { field(mut v, p, c, fax.compose.FIELDS[i], c.fields[i], l.fields[i]) } }
+                subject(mut v, p, c)
+            }
+            fax.draw.hline(mut v, p)
+            v.col("body", ui.Box { w: .Fill, h: .Fixed(l.body()), pad: ui.Insets.xy(1.0, 0.0) }) { mut v =>
+                v.on_click(.Composer(.ToBody))
+                v.describe_click_label("Text")
+                fax.editor_view.still(s, .Compose, WIDTH - 2.0, l.body(), mut v)
+            }
+            if l.files > 0.0 {
+                v.col("files row", ui.Box { w: .Fill, h: .Fixed(l.files) }) { mut v =>
+                    fax.draw.hline(mut v, p)
+                    v.col("in", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(SIDE, 8.0) }) { mut v =>
+                        let focus: Option<u64> = if c.focus is .File(i) { .Some(i) } else { .None }
+                        fax.attach_ui.draw(mut v, p, c.files, INNER, focus, { i => .Composer(.RemoveFile(i)) }, { i => .Composer(.PreviewFile(i)) })
+                    }
+                }
+            }
+            if c.link is .Some(url) {
+                fax.draw.hline(mut v, p)
+                v.row("link", ui.Box { w: .Fill, h: .Fixed(l.link - 1.0), align: .Center, pad: ui.Insets.xy(SIDE, 0.0) }) { mut v =>
+                    label(mut v, p, "Link")
+                    fax.control.field(mut v, p, "input", "https://", url, { move text => .Composer(.LinkText(move text)) })
+                    v.on_key(.Enter, ui.Mods {}, .Composer(.LinkEnter))
+                }
+            }
+            footer(mut v, p, c, l)
+        }
+    }
+    popups(s, palette, c, l, mut v)
+    if !s.dialog_over() { composer_keys(s, c, mut v) }
+}
+
+fn label(mut v: ui.View<fax.app.Msg>, p: fax.theme.Palette, text: str) {
+    v.row("label", ui.Box { w: .Fixed(LABEL), h: .Fixed(LINE), align: .Center }) { mut v => fax.draw.text(mut v, "text", text, fax.draw.Ink { color: p.text_tertiary }) }
+}
+
+fn from(mut v: ui.View<fax.app.Msg>, p: fax.theme.Palette, c: fax.compose.Composer) {
+    v.row("from row", ui.Box { w: .Fill, h: .Fixed(row_h(1)), align: .Center, pad: ui.Insets.xy(SIDE, 0.0) }) { mut v =>
+        // The text of the button lines up with the chips below.
+        v.row("label", ui.Box { w: .Fixed(LABEL - 6.0), h: .Fixed(LINE), align: .Center }) { mut v => fax.draw.text(mut v, "text", "From", fax.draw.Ink { color: p.text_tertiary }) }
+        fax.menu_ui.from_button(mut v, p, c.aliases[c.from ?? 0], FIELD_ROOM, .Composer(.From))
+    }
+}
+
+/// A field without a frame. An empty `name` shows no placeholder.
+fn bare(mut v: ui.View<fax.app.Msg>, p: fax.theme.Palette, value: str, w: f32, h: f32, color: ui.Color, name: str, font: ui.Font, send: (move str) -> fax.app.Msg) {
+    // The style has the color of the placeholder too.
+    let style = fax.control.bare_style(mut v, p, p.elevated, if value.is_empty() { p.text_tertiary } else { color }, font)
+    v.field("input", name, value, ui.FieldSpec { w: .Fixed(w), h: .Fixed(h), style }, { move text => send(move text) })
+}
+
+fn field(mut v: ui.View<fax.app.Msg>, p: fax.theme.Palette, c: fax.compose.Composer, f: fax.compose.Field, state: fax.compose.AddressField, l: Lines) {
+    let none = ui.Mods {}
+    v.stack(name(f), ui.Box { w: .Fill, h: .Fixed(field_h(l.lines.len())) }) { mut v =>
+        let last = l.lines.len() - 1
+        v.row("line", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: SIDE, top: 8.0 } }) { mut v =>
+            label(mut v, p, name(f))
+            v.col("lines", ui.Box { w: .Fixed(l.room), h: .Hug, gap: LINE_GAP }) { mut v =>
+                for n in 0..l.lines.len() {
+                    v.row("chips $n", ui.Box { w: .Fill, h: .Fixed(if n == last { LINE + 2.0 } else { LINE }), gap: LINE_GAP, align: .Center }) { mut v =>
+                        for i in l.lines[n] { if i < l.labels.len() { chip(mut v, p, i, l.labels[i], l.widths[i]) } }
+                    }
+                }
+            }
+            if l.toggles {
+                v.row("toggles", ui.Box { w: .Hug, h: .Fixed(LINE), gap: 3.25 }) { mut v =>
+                    for i in 1..3 { if !c.fields[i].shown { toggle(mut v, p, fax.compose.FIELDS[i]) } }
+                }
+            }
+        }
+        // The text is after the last chip. Its path does not change with the lines.
+        let x: f32 = SIDE + LABEL
+        for i in l.lines[last] { if i < l.widths.len() { x += l.widths[i] + LINE_GAP } }
+        let pad = ui.Insets { left: x, top: field_h(l.lines.len()) - 9.0 - LINE }
+        v.col("place", ui.Box { w: .Fill, h: .Fill, pad }) { mut v =>
+            bare(mut v, p, state.text, SIDE + LABEL + l.room - x, LINE, if state.invalid { p.destructive_text } else { p.text }, "", ui.Font.sized(14.0, ui.FACE_REGULAR)
+                { move text => .Composer(.Address { field: f, text }) })
+            if c.popup is .Some(popup) && popup.field == f {
+                v.on_key(.Up, none, .Composer(.Select { field: f, down: false }))
+                v.on_key(.Down, none, .Composer(.Select { field: f, down: true }))
+            }
+            v.on_key(.Tab, none, .Composer(.Accept(f)))
+            v.on_key(.Enter, none, .Composer(.Enter(f)))
+            if state.text.is_empty() && !state.chips.is_empty() { v.on_key(.Backspace, none, .Composer(.Backspace(f))) }
+            focuses(mut v, .Field(f), .Some(f))
+        }
+    }
+}
+
+/// Tell the composer that the field just drawn got the focus or lost it.
+fn focuses(mut v: ui.View<fax.app.Msg>, at: fax.compose.Focus, field: Option<fax.compose.Field>) {
+    v.on_input { move e => match e.kind {
+        .Focus => .Send(.Composer(.Focus(at)))
+        .Blur => if field is .Some(f) { .Send(.Composer(.Blur(f))) } else { .Pass }
+        _ => .Pass
+    } }
+}
+
+fn chip(mut v: ui.View<fax.app.Msg>, p: fax.theme.Palette, i: u64, label: str, w: f32) {
+    let style = v.style(ui.Style { bg: .Some(p.selected), radius: fax.theme.RADIUS_6 })
+    v.row("chip $i", ui.Box { w: .Fixed(w), h: .Fixed(LINE), align: .Center, pad: ui.Insets.xy(6.5, 0.0), style }) { mut v =>
+        fax.draw.text(mut v, "label", label, fax.draw.Ink { color: p.text_secondary })
+    }
+}
+
+/// "Cc" or "Bcc": it shows the row of the field.
+fn toggle(mut v: ui.View<fax.app.Msg>, p: fax.theme.Palette, f: fax.compose.Field) {
+    let style = v.style(ui.Style { hover_bg: .Some(p.hover), radius: fax.theme.RADIUS_6 })
+    v.row(name(f), ui.Box { w: .Hug, h: .Fixed(LINE), align: .Center, pad: ui.Insets.xy(6.0, 0.0), style }) { mut v =>
+        v.on_click(.Composer(.Show(f)))
+        v.describe_click_label(name(f))
+        let ink = v.style(ui.Style { color: .Some(p.text_tertiary), hover_color: .Some(p.text_secondary), inherit_hover: true, font: fax.draw.font(fax.draw.Ink { color: p.text }) })
+        v.text("label", name(f), ink)
+    }
+}
+
+fn subject(mut v: ui.View<fax.app.Msg>, p: fax.theme.Palette, c: fax.compose.Composer) {
+    v.col("subject", ui.Box { w: .Fill, h: .Fixed(SUBJECT), pad: ui.Insets { left: SIDE, right: SIDE, top: 7.0 } }) { mut v =>
+        bare(mut v, p, c.subject, INNER, 28.0, p.text, "Subject", ui.Font.sized(fax.theme.TEXT_TITLE, ui.FACE_SEMIBOLD)) { move text => .Composer(.Subject(text)) }
+        v.on_key(.Enter, ui.Mods {}, .Composer(.ToBody))
+        focuses(mut v, .Subject, .None)
+    }
+}
+
+fn footer(mut v: ui.View<fax.app.Msg>, p: fax.theme.Palette, c: fax.compose.Composer, l: Layout) {
+    fax.draw.hline(mut v, p)
+    let gap: f32 = 9.75
+    let left = if c.confirm is .Some(_) { SIDE } else { SIDE - 12.0 }
+    v.row("footer", ui.Box { w: .Fill, h: .Fixed(l.footer - 1.0), gap, align: .Center, pad: ui.Insets { left, right: SIDE } }) { mut v =>
+        if c.confirm is .Some(q) {
+            let (_, left, right, deletes) = fax.compose.question(q.ask)
+            note(mut v, l.note, p.text_secondary, false)
+            fax.control.button(mut v, p, "keep", fax.control.Button { label: left, look: .Ghost }, .Composer(.Decline))
+            fax.control.button(mut v, p, "confirm", fax.control.Button { label: right, look: if deletes { .Destructive } else { .Primary } }, .Composer(.Confirm))
+            return
+        }
+        fax.control.button(mut v, p, "close", fax.control.Button { label: "Close", look: .Ghost }, .Composer(.Close))
+        fax.draw.icon_button(mut v, p, "paperclip", "Attach files", "⌘⇧A", p.text_tertiary, .Composer(.Attach))
+        fax.draw.icon_button(mut v, p, "file-text", "Templates", "⌘⇧T", p.text_tertiary, .Composer(.Templates))
+        fax.draw.icon_button(mut v, p, "signature", "Signature", "⌘⇧L", p.text_tertiary, .Composer(.Signatures))
+        fax.draw.icon_button(mut v, p, "trash", "Discard draft", "⌘⇧D", p.text_tertiary, .Composer(.Discard))
+        let color = if c.footer_note() is .Some(n) { match n.1 { .Error => p.destructive_text, .Secondary => p.text_secondary, .Tertiary => p.text_tertiary } } else { p.text }
+        note(mut v, l.note, color, true)
+        fax.control.button(mut v, p, "later", fax.control.Button { label: "Send later", look: .Ghost }, .Composer(.Later))
+        let blocked = c.blocked()
+        let style = v.style(ui.Style { opacity: if blocked is .Some(_) { 0.5 } else { 1.0 } })
+        v.row("send", ui.Box { w: .Hug, h: .Hug, style }) { mut v =>
+            fax.control.button(mut v, p, "button", fax.control.Button { label: "Send", look: .Primary }, .Composer(.Send))
+            if blocked is .Some(reason) { fax.draw.tip(mut v, reason, "") } else { fax.draw.tip(mut v, "Send", "⌘↵") }
+        }
+    }
+}
+
+fn note(mut v: ui.View<fax.app.Msg>, lines: Vec<str>, color: ui.Color, right: bool) {
+    v.col("note", ui.Box { w: .Fill, h: .Hug, align: if right { .End } else { .Start } }) { mut v =>
+        v.describe_live_polite()
+        for i in 0..lines.len() {
+            v.row("line $i", ui.Box { w: .Hug, h: .Fixed(20.0), align: .Center }) { mut v => fax.draw.text(mut v, "text", lines[i], fax.draw.Ink { color }) }
+        }
+    }
+}
+
+/// A popup is over the page, which draws above all of Blood. Then an image takes its place.
+pub fn popup_open(s: fax.app.State) -> bool {
+    let .Some(c) = s.composer.composer else { return false }
+    c.popup is .Some(_) || c.lists()
+}
+
+/// A list or a picker is open. It has the keys.
+fn fax.compose.Composer.lists(c: fax.compose.Composer) -> bool { c.from_picker is .Some(_) || c.signature_menu is .Some(_) || c.templates || c.later }
+
+fn popups(s: fax.app.State, p: fax.theme.Palette, c: fax.compose.Composer, l: Layout, mut v: ui.View<fax.app.Msg>) {
+    // Below a row of the header: the left edge is that of the chips.
+    let y = TOP + 8.0
+    if l.from { y += row_h(1) }
+    if c.from_picker is .Some(picker) {
+        below(s, y, mut v) { mut v => fax.menu_ui.list(mut v, p, "list", fax.menu_ui.alias_rows(c.aliases), picker.highlighted, .Some(picker.selected)) { i => .Composer(.PickFrom(i)) } }
+    }
+    if c.popup is .Some(popup) {
+        for i in 0..3 {
+            if c.fields[i].shown { y += field_h(l.fields[i].lines.len()) }
+            if fax.compose.FIELDS[i] == popup.field { break }
+        }
+        let rows: Vec<fax.menu_ui.Row> = []
+        for r in popup.items { rows.push(fax.menu_ui.Row { name: r.name.clone(), detail: r.email.clone() }) }
+        let field = popup.field
+        below(s, y, mut v) { mut v => fax.menu_ui.list(mut v, p, "list", rows, popup.selected, .None) { i => .Composer(.Suggestion { field, at: i }) } }
+    }
+    if c.signature_menu is .Some(picker) {
+        let items = fax.signatures.items(s.signatures.store, c.aliases, c.account)
+        above(s, l, false, mut v) { mut v => fax.menu_ui.list(mut v, p, "list", fax.menu_ui.signature_rows(items), picker.highlighted, .Some(picker.selected)) { i => .Composer(.PickSignature(i)) } }
+    }
+    if c.templates { above(s, l, false, mut v) { mut v => fax.template_ui.picker(s, p, mut v) } }
+    if c.later { above(s, l, true, mut v) { mut v => fax.compose_hooks.later_picker(s, p, mut v) } }
+}
+
+fn below(s: fax.app.State, y: f32, mut v: ui.View<fax.app.Msg>, body: (mut ui.View<fax.app.Msg>) -> ()) {
+    v.col("compose popup", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: left(s) + SIDE + LABEL, top: y - 4.0 } }) { mut v => body(mut v) }
+}
+
+fn above(s: fax.app.State, l: Layout, right: bool, mut v: ui.View<fax.app.Msg>, body: (mut ui.View<fax.app.Msg>) -> ()) {
+    let side = left(s) + SIDE
+    let pad = ui.Insets { left: side, right: side, bottom: s.h - TOP - l.h + l.footer + 8.0 }
+    v.col("compose popup", ui.Box { w: .Fill, h: .Fill, justify: .End, align: if right { .End } else { .Start }, pad }) { mut v => body(mut v) }
+}
+
+/// The keys of the window. The page of the body has the same ones: see `command`.
+fn composer_keys(s: fax.app.State, c: fax.compose.Composer, mut v: ui.View<fax.app.Msg>) {
+    let none = ui.Mods {}
+    if c.from_picker is .Some(_) || c.signature_menu is .Some(_) { fax.menu_ui.keys(mut v) { key => .Composer(.ListKey(key.clone())) } }
+    if c.templates { fax.template_ui.picker_keys(s, mut v) }
+    v.key(.Escape, none, .Composer(.Escape))
+    for (key, shift) in COMMANDS { if command(key, shift) is .Some(m) { v.key(if key == "enter" { .Enter } else { .Char { ch: std.text.Char(key.byte(0).to_u32()) } }, ui.Mods { cmd: true, shift }, .Composer(m)) } }
+    if c.lists() { return }
+    v.key(.Tab, none, .Composer(.Tab { back: false }))
+    v.key(.Tab, ui.Mods { shift: true }, .Composer(.Tab { back: true }))
+    if c.focus == .Question { v.key(.Enter, none, .Composer(.Confirm)) }
+    if c.focus is .File(at) {
+        for key in [ui.KeyIn.Enter, ui.KeyIn.Space] { v.key(key, none, .Composer(.PreviewFile(at))) }
+        for key in [ui.KeyIn.Backspace, ui.KeyIn.Delete] { v.key(key, none, .Composer(.RemoveFile(at))) }
+    }
+}
+
+const COMMANDS: [(str, bool); 12] = [("enter", false), ("enter", true), ("a", true), ("b", true), ("c", true), ("d", true), ("f", true), ("l", true), ("t", true), ("o", true), ("s", true), ("y", false)]
+
+/// What `⌘` and this key do.
+fn command(key: str, shift: bool) -> Option<Msg> {
+    match (key, shift) {
+        ("enter", false) => .Some(.Send)
+        ("enter", true) => .Some(.Later)
+        ("a", true) => .Some(.Attach)
+        ("b", true) => .Some(.Show(.Bcc))
+        ("c", true) => .Some(.Show(.Cc))
+        ("d", true) => .Some(.Discard)
+        ("f", true) => .Some(.From)
+        ("l", true) => .Some(.Signatures)
+        ("t", true) => .Some(.Templates)
+        ("o", true) => .Some(.ToggleQuote)
+        ("s", true) => .Some(.ToggleSignature)
+        ("y", false) => .Some(.PreviewFiles)
+        _ => .None
+    }
+}

@@ -1,0 +1,167 @@
+namespace fax.theme
+
+/// Each palette with a name for the failures.
+fn palettes() -> Vec<(str, Palette)> {
+    let out: Vec<(str, Palette)> = []
+    for s in SCHEMES {
+        out.push(("${s.id()} light", palette(s, false)))
+        out.push(("${s.id()} dark", palette(s, true)))
+    }
+    out
+}
+
+fn near(a: f32, b: f32) -> bool {
+    let d = encode(a.to_f64()) - encode(b.to_f64())
+    d < 1.5 / 255.0 && d > -1.5 / 255.0
+}
+
+/// `color` after the dark filter.
+fn dark_filter(s: Scheme, color: ui.Color) -> ui.Color {
+    let p = s.invert()
+    let k = 2.0 * p - 1.0
+    let r = encode(color.r.to_f64())
+    let g = encode(color.g.to_f64())
+    let b = encode(color.b.to_f64())
+    let y = luma(r, g, b)
+    of_srgb(p + k * (r - 2.0 * y), p + k * (g - 2.0 * y), p + k * (b - 2.0 * y), color.a)
+}
+
+test "a theme has an id and an unknown id is the default" {
+    for s in SCHEMES { assert scheme_of(s.id()) == s }
+    assert scheme_of("sepia") == .Graphite
+}
+
+test "the dark filter inverts the luma and keeps the hue" {
+    let low: Vec<str> = []
+    let paper: Scheme = .Paper
+    // White becomes almost the dark panel, black almost the dark text.
+    assert css(dark_filter(paper, ui.Color.from_rgb(0xffffff, 1.0))) == "#141414"
+    assert css(dark_filter(paper, ui.Color.from_rgb(0x000000, 1.0))) == "#ebebeb"
+    // A dark green becomes a light green: green stays the largest channel.
+    let green = dark_filter(paper, ui.Color.from_rgb(0x14532d, 1.0))
+    assert green.g > green.r && green.g > green.b && encode(green.g.to_f64()) > 0.7
+    // The filter makes the source of each color of the editor and of the mail view that color again.
+    for s in SCHEMES {
+        let p = palette(s, true)
+        for color in [p.panel, p.elevated, p.text_secondary] {
+            let back = dark_filter(s, s.dark_source(color))
+            if !(near(back.r, color.r) && near(back.g, color.g) && near(back.b, color.b)) { low.push("${s.id()}: ${css(color)} gives ${css(back)}") }
+        }
+    }
+    // The link color is too saturated for the filter. It gives the nearest color, a light blue.
+    assert css(dark_filter(paper, paper.dark_source(palette(paper, true).brand_text))) == "#2199ee"
+    assert low == []
+}
+
+test "converts OKLCH to sRGB" {
+    assert css(solid(WHITE)) == "#ffffff"
+    assert css(solid(BLACK)) == "#000000"
+    // The sRGB red of CSS Color 4.
+    assert css(solid(Oklch { l: 0.627955, c: 0.257683, h: 29.234 })) == "#ff0000"
+    assert css(solid(BRAND_500)) == "#0aaaff"
+    assert css(solid(NEUTRAL_900)) == "#121110"
+    assert css(solid(PAPER_WINDOW)) == "#f6f3ed"
+    // Out of gamut: the red channel is clipped to 0.
+    assert css(solid(BRAND_600)) == "#0084e4"
+}
+
+test "mixes in OKLab" {
+    assert css(mix(WHITE, BLACK, 0.0)) == "#ffffff"
+    assert css(mix(WHITE, BLACK, 1.0)) == "#000000"
+    assert css(mix(BRAND_500, BRAND_500, 0.5)) == css(solid(BRAND_500))
+    assert css(alpha(BLACK, 0.45)) == "rgba(0, 0, 0, 0.45)"
+}
+
+/// `top` blended over the opaque `below`, in sRGB as a browser does.
+fn over(top: ui.Color, below: ui.Color) -> ui.Color {
+    let t = top.a
+    of_srgb(blend(top.r, below.r, t), blend(top.g, below.g, t), blend(top.b, below.b, t), 1.0)
+}
+
+fn blend(x: f32, y: f32, t: f32) -> f64 { encode(x.to_f64()) * t.to_f64() + encode(y.to_f64()) * (1.0 - t.to_f64()) }
+
+fn luminance(c: ui.Color) -> f64 { 0.2126 * c.r.to_f64() + 0.7152 * c.g.to_f64() + 0.0722 * c.b.to_f64() }
+
+fn contrast(text: ui.Color, fill: ui.Color) -> f64 {
+    let a = luminance(text)
+    let b = luminance(fill)
+    if a > b { (a + 0.05) / (b + 0.05) } else { (b + 0.05) / (a + 0.05) }
+}
+
+/// Each text slot on each fill that the app puts it on, in light and dark, holds 4.5:1.
+test "text holds contrast on its surfaces" {
+    let low: Vec<str> = []
+    for (mode, p) in palettes() {
+        let fills: Vec<(str, ui.Color)> = []
+        for (name, surface) in [("bg", p.bg), ("panel", p.panel), ("elevated", p.elevated), ("menu", p.menu)] {
+            fills.push((name.clone(), surface))
+            for (fill_name, fill) in [("hover", p.hover), ("selected", p.selected), ("accent", p.accent), ("code", p.code), ("field", p.field)] {
+                fills.push(("$fill_name on $name", over(fill, surface)))
+            }
+        }
+        fills.push(("sidebar_active", over(p.sidebar_active, p.bg)))
+        fills.push(("row_selected", over(p.row_selected, p.panel)))
+        for (text_name, text) in [("text", p.text), ("text_secondary", p.text_secondary), ("text_tertiary", p.text_tertiary),
+            ("brand_text", p.brand_text), ("destructive_text", p.destructive_text)] {
+            for (fill_name, fill) in fills {
+                if !(contrast(text, fill) >= 4.5) { low.push("$mode: $text_name on $fill_name is ${contrast(text, fill)}:1") }
+            }
+        }
+        for (name, text, fill) in [
+            ("primary_text on primary", p.primary_text, p.primary),
+            ("primary_text on primary_hover", p.primary_text, p.primary_hover),
+            ("primary_text on primary_active", p.primary_text, p.primary_active),
+            ("destructive_foreground on destructive", p.destructive_foreground, p.destructive),
+            ("destructive_foreground on destructive_active", p.destructive_foreground, p.destructive_active),
+            ("brand_foreground on brand_fill", p.brand_foreground, p.brand_fill),
+            // The tooltip.
+            ("bg on text", p.bg, p.text),
+        ] {
+            if !(contrast(text, fill) >= 4.5) { low.push("$mode: $name is ${contrast(text, fill)}:1") }
+        }
+    }
+    assert low == []
+}
+
+/// The sidebar is translucent, so its text holds 4.5:1 on each desktop.
+test "sidebar text holds contrast on each desktop" {
+    let low: Vec<str> = []
+    for (mode, plain) in palettes() {
+        let p = plain.on_window()
+        for desktop in [solid(BLACK), solid(WHITE)] {
+            let window = over(p.window, desktop)
+            for fill in [window, over(p.sidebar_active, window), over(p.hover, window)] {
+                for text in [p.text, p.text_secondary, p.text_tertiary] {
+                    if !(contrast(text, fill) >= 4.5) { low.push("$mode: ${css(text)} on ${css(fill)} is ${contrast(text, fill)}:1") }
+                }
+            }
+        }
+    }
+    assert low == []
+}
+
+test "the initial of a tile holds contrast" {
+    let low: Vec<str> = []
+    for (mode, p) in palettes() {
+        for key in ["a", "b", "c", "d", "e", "f", "g", "h"] {
+            let (fill, text) = p.tile(key)
+            if !(contrast(text, fill) >= 4.5) { low.push("$mode: $key is ${contrast(text, fill)}:1") }
+        }
+    }
+    assert low == []
+}
+
+/// The marks that are not text hold 3:1 in light and in dark mode.
+test "marks hold contrast" {
+    let low: Vec<str> = []
+    for (mode, p) in palettes() {
+        for surface in [p.panel, p.elevated] {
+            for fill in [surface, over(p.selected, surface)] {
+                if !(contrast(p.brand, fill) >= 3.0) { low.push("$mode: brand mark is ${contrast(p.brand, fill)}:1") }
+            }
+        }
+        let control = over(p.control_border, p.menu)
+        if !(contrast(control, p.menu) >= 3.0) { low.push("$mode: control_border is ${contrast(control, p.menu)}:1") }
+    }
+    assert low == []
+}

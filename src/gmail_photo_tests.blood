@@ -1,0 +1,97 @@
+namespace fax.gmail
+
+fn photo_png(width: u8, height: u8) -> Vec<u8> {
+    // The sizes are in units of 32 pixels, plus one byte for the test of the limit.
+    let bytes = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec()
+    for side in [width, height] { for b in [0u8, 0, side / 8, side % 8 * 32] { bytes.push(b) } }
+    bytes
+}
+
+/// A start of image, an APP0 segment and a baseline start of frame.
+fn photo_jpeg(width: u16, height: u16) -> Vec<u8> {
+    let bytes: Vec<u8> = [0xff, 0xd8, 0xff, 0xe0, 0, 4, 0, 0, 0xff, 0xc0, 0, 11, 8]
+    for side in [height, width] { bytes.push((side / 256).to_u8()); bytes.push((side % 256).to_u8()) }
+    bytes
+}
+
+test "accepts only https on a Google host" {
+    assert photo_allowed("https://lh3.googleusercontent.com/a/photo=s96-c")
+    assert photo_allowed("https://LH3.GoogleUserContent.com/a/photo")
+    let bad: Vec<str> = [
+        "http://lh3.googleusercontent.com/a/photo",
+        "file:///lh3.googleusercontent.com/a/photo",
+        "https://googleusercontent.com/a/photo",
+        "https://lh3.googleusercontent.com.example.com/a/photo",
+        "https://evilgoogleusercontent.com/a/photo",
+        "https://example.com/lh3.googleusercontent.com/a/photo",
+        "https://user@lh3.googleusercontent.com/a/photo",
+        "https://lh3.googleusercontent.com:8443/a/photo",
+        "lh3.googleusercontent.com/a/photo",
+        "",
+        "https://example.com\\.googleusercontent.com/a/photo",
+        "https://example.com%2f.googleusercontent.com/a/photo",
+        "https://example.com?.googleusercontent.com/a/photo",
+        "https://lh3.googleusercontent.com/a photo",
+    ]
+    for url in bad { assert !photo_allowed(url) }
+}
+
+test "accepts a PNG or a JPEG in the limits" {
+    assert (try photo_check(photo_png(3, 3))) == .Ok(PhotoFormat.Png)
+    assert (try photo_check(photo_jpeg(96, 96))) == .Ok(PhotoFormat.Jpeg)
+    assert (try photo_check(photo_jpeg(1024, 1024))) == .Ok(PhotoFormat.Jpeg)
+    assert photo_size(photo_png(3, 32)) == .Some((PhotoFormat.Png, 96, 1024))
+    assert photo_size(photo_jpeg(300, 200)) == .Some((PhotoFormat.Jpeg, 300, 200))
+}
+
+test "refuses an image over the limits" {
+    let wide = photo_png(32, 3)
+    assert (try photo_check(wide)) is .Ok(_)
+    // One more pixel: 1025.
+    wide[19] = 1
+    assert (try photo_check(wide)) is .Err(_)
+    assert (try photo_check(photo_jpeg(96, 4000))) is .Err(_)
+    assert (try photo_check(photo_png(0, 3))) is .Err(_)
+    let large = photo_jpeg(96, 96)
+    while large.len() < PHOTO_BYTES { large.push(0) }
+    assert (try photo_check(large)) is .Ok(_)
+    large.push(0)
+    assert (try photo_check(large)) is .Err(_)
+}
+
+test "refuses another format" {
+    assert (try photo_check(b"<svg xmlns='http://www.w3.org/2000/svg'/>")) is .Err(_)
+    assert (try photo_check(b"GIF89a")) is .Err(_)
+    assert (try photo_check(b"\xff\xd8\xff")) is .Err(_)
+    assert (try photo_check(b"")) is .Err(_)
+}
+
+/// Answers with a JPEG, or with a redirect for a URL that ends with `moved`.
+layer FakePhoto: fax.os.LimitedHttp {
+    fn send(r: fax.os.Request, max: u64, redirects: bool) -> fax.os.Reply fails { fax.os.NoAnswer } {
+        if redirects || max != PHOTO_BYTES + 1 || !r.headers.is_empty() { fail fax.os.NoAnswer { cause: "wrong request" } }
+        if r.url.ends_with("moved") { fax.os.Reply { status: 302 } } else { fax.os.Reply { status: 200, body: photo_jpeg(96, 96) } }
+    }
+}
+
+test "the photo comes from the URL of the profile without a redirect" {
+    provide { FakeWeb, FakePhoto } {
+        fax.os.HttpTape.push(.Some(fax.os.Reply { status: 200, body: std.bytes.of_str("{\"access_token\": \"one\", \"expires_in\": 3600, \"scope\": \"https://www.googleapis.com/auth/gmail.modify https://www.googleapis.com/auth/gmail.settings.basic ${fax.oauth.PROFILE_SCOPE}\"}") }))
+        let g = connect(fax.oauth.auth(fax.config.Config { google_client_id: "client", google_client_secret: "secret", client_from: .Keychain, own: false, typesafe_api_key: .None, jev_key_from: .None }, "refresh"))
+        answer(200, "{\"picture\": \"https://lh3.googleusercontent.com/a/photo\"}")
+        let found = try g.photo()
+        assert found is .Ok(.Some(p)) && p.format == PhotoFormat.Jpeg
+        let sent = fax.os.HttpTape.requests()
+        assert sent.len() == 2 && sent[1].url == USERINFO && bearer(sent[1]) == "Bearer one"
+        answer(200, "{\"picture\": \"https://lh3.googleusercontent.com/moved\"}")
+        let moved = try g.photo()
+        assert moved is .Err(e) && e == fax.net.Error.Other("HTTP 302")
+        answer(200, "{\"picture\": \"https://example.com/a/photo\"}")
+        let other = try g.photo()
+        assert other is .Err(e) && e == fax.net.Error.Other("The photo is not on a Google host")
+        answer(200, "{}")
+        let none = try g.photo()
+        assert none is .Ok(.None)
+        g.release()
+    }
+}

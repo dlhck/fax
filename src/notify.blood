@@ -1,0 +1,49 @@
+/// The calls to macOS for new mail. `fax.notify_ui` decides what to show.
+namespace fax.notify
+
+pub extern service Mac {
+    /// Call it when the window is there.
+    fn start() = "fax_notify_start"
+    fn active() -> u32 = "fax_window_active"
+    fn post(id: [u8], title: [u8], address: [u8], body: [u8], sound: u32) = "fax_notify_post"
+    fn badge(count: u64) = "fax_notify_badge"
+    fn ask_blocked() = "fax_notify_ask_blocked"
+    fn blocked() -> i32 = "fax_notify_blocked"
+    fn click_size() -> u64 = "fax_notify_click_size"
+    fn click_take(mut out: [u8]) = "fax_notify_click_take"
+    fn play(name: [u8]) = "fax_notify_play"
+    fn open_settings() = "fax_notify_open_settings"
+    fn activity(on: u32) = "fax_notify_activity"
+}
+
+/// What macOS has to say since the last call.
+pub fn news(s: fax.app.State) -> Vec<fax.app.Msg> needs { Mac } {
+    let out: Vec<fax.app.Msg> = []
+    let active = Mac.active() == 1
+    if active != s.accounts.hub.desk.active { out.push(.Notify(.Active(active))) }
+    let blocked = Mac.blocked()
+    if blocked >= 0 { out.push(.Notify(.Blocked(blocked == 1))) }
+    loop {
+        let size = Mac.click_size()
+        if size == 0 { break }
+        let bytes: Vec<u8> = Vec.filled(size, 0)
+        Mac.click_take(mut bytes.items.slice_mut(0, bytes.len()))
+        out.push(.Notify(.Clicked(std.text.from_utf8_lossy(bytes))))
+    }
+    out
+}
+
+/// Do what the state asks for. `shown` is the count on the Dock icon.
+pub fn show(mut s: fax.app.State, mut shown: u64) needs { Mac } {
+    for a in move std.mem.take(mut s.accounts.hub.desk.asks) {
+        match a {
+            .Post(n) => Mac.post(n.id, n.title, n.address, n.body, if n.sound { 1 } else { 0 })
+            .Play(x) => Mac.play(x.name())
+            .Blocked => Mac.ask_blocked()
+            .OpenSettings => Mac.open_settings()
+        }
+    }
+    let count = fax.notify_ui.badge(s)
+    if count != shown && !s.is_demo() { shown = count; Mac.badge(count) }
+    Mac.activity(if fax.poll.needs_activity(s) { 1 } else { 0 })
+}

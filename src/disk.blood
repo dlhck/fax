@@ -1,0 +1,79 @@
+/// The local mail stores of the accounts, for the states of the window. A state is not linear, so a
+/// layer owns the stores.
+namespace fax.disk
+
+pub service Disk {
+    /// Opens the store of the account, or one in `memory`. An open store of the account closes first.
+    fn open(a: fax.accounts.Account, memory: bool)
+    /// Calls `f` with the open store of the account. Without one, it does nothing.
+    fn with(a: fax.accounts.Account, f: (mut fax.mail_store.MailStore) -> ())
+    /// Closes the store. `delete` also deletes its files. The result is the error of the delete.
+    fn close(a: fax.accounts.Account, delete: bool) -> Option<str>
+}
+
+linear struct Slot { account: u32, store: fax.mail_store.MailStore }
+linear struct Shelf { slots: Vec<Slot> }
+
+fn shelf() -> std.sync.Shared<std.sync.Mutex<Shelf>> { std.sync.Shared.new_mutex<Shelf>(Shelf { slots: Vec.new_linear() }) }
+
+/// Takes the store of the account from the shelf and closes it.
+fn take(mut shelf: Shelf, account: u32, delete: bool) -> Option<str> needs { std.sys.Fs } {
+    let error: Option<str> = .None
+    let kept: Vec<Slot> = Vec.new_linear()
+    let slots = move std.mem.replace(mut shelf.slots, Vec.new_linear())
+    slots.drain_with { move slot =>
+        if slot.account != account { kept.push_linear(move slot) }
+        else {
+            let Slot { store, .. } = move slot
+            if delete { if (try fax.mail_store.MailStore.delete(move store)) is .Err(e) { error = .Some("$e") } }
+            else { fax.mail_store.MailStore.close(move store) }
+        }
+    }
+    let empty = move std.mem.replace(mut shelf.slots, move kept)
+    empty.drain_with { move slot => let Slot { store, .. } = move slot; fax.mail_store.MailStore.close(move store) }
+    error
+}
+
+fn release(move state: std.sync.Shared<std.sync.Mutex<Shelf>>) needs { std.sys.Fs } {
+    std.sync.Shared.release_mutex_with(move state) { move shelf =>
+        let Shelf { slots } = move shelf
+        slots.drain_with { move slot => let Slot { store, .. } = move slot; fax.mail_store.MailStore.close(move store) }
+    }
+}
+
+fn with_store(state: std.sync.Shared<std.sync.Mutex<Shelf>>, account: u32, f: (mut fax.mail_store.MailStore) -> ()) {
+    std.sync.Shared.with_mutex(state) { mut shelf =>
+        for i in 0..shelf.slots.len() { if shelf.slots[i].account == account { f(mut shelf.slots[i].store) } }
+    }
+}
+
+/// The files of the accounts.
+pub layer Disk.File: Disk needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc } {
+    let state: std.sync.Shared<std.sync.Mutex<Shelf>> = shelf()
+    defer release(move state)
+    fn open(a: fax.accounts.Account, memory: bool) {
+        std.sync.Shared.with_mutex(state) { mut shelf =>
+            let _ = take(mut shelf, a.number, false)
+            match move if memory { move try fax.mail_store.MailStore.memory() } else { move try fax.mail_store.MailStore.open(a) } {
+                .Ok(store) => shelf.slots.push_linear(Slot { account: a.number, store })
+                .Err(e) => std.sys.Stdio.eprintln("fax: no local mail store: ${bsqlite.error_text(e)}")
+            }
+        }
+    }
+    fn with(a: fax.accounts.Account, f: (mut fax.mail_store.MailStore) -> ()) { with_store(state, a.number, f) }
+    fn close(a: fax.accounts.Account, delete: bool) -> Option<str> { std.sync.Shared.with_mutex(state) { mut shelf => take(mut shelf, a.number, delete) } }
+}
+
+/// Always stores in memory, for the tests.
+pub layer Disk.Memory: Disk needs { std.sys.Fs } {
+    let state: std.sync.Shared<std.sync.Mutex<Shelf>> = shelf()
+    defer release(move state)
+    fn open(a: fax.accounts.Account, _memory: bool) {
+        std.sync.Shared.with_mutex(state) { mut shelf =>
+            let _ = take(mut shelf, a.number, false)
+            match move try fax.mail_store.MailStore.memory() { .Ok(store) => shelf.slots.push_linear(Slot { account: a.number, store }), .Err(_) => () }
+        }
+    }
+    fn with(a: fax.accounts.Account, f: (mut fax.mail_store.MailStore) -> ()) { with_store(state, a.number, f) }
+    fn close(a: fax.accounts.Account, delete: bool) -> Option<str> { std.sync.Shared.with_mutex(state) { mut shelf => take(mut shelf, a.number, delete) } }
+}

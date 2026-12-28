@@ -1,0 +1,125 @@
+/// The steps of the scenes that no user can do, such as an answer of Gmail. They work in demo mode
+/// only.
+namespace fax.stage
+
+pub enum Msg {
+    /// The view "Promotion", with this many promotions in the inbox below its first page.
+    Promotions(u64),
+    /// Gmail lists the messages of the whole view, and this many arrived.
+    Finding(u64),
+    /// This many older threads in the inbox. Jev has sorted those of the first page.
+    Older(u64),
+    /// The end of the list.
+    End,
+    /// The next page of the list loads.
+    More,
+    /// The list of the open view fails with this error.
+    Fail(str),
+    /// The user archives all mail with another client, and a sync ends.
+    Zero,
+    /// The search of the palette takes a minute, or it fails with this error.
+    SlowFind, FailFind(str),
+    /// A thread with a long sender, subject and text.
+    Long,
+    /// A sync loads the open view: this many rows have data.
+    Loading(u64),
+    /// The pointer is on the row of this thread. A capture has no pointer.
+    Hover(str),
+    /// The start of the list.
+    Top,
+    /// Add this thread to All Mail.
+    Add(Added),
+    Theme(fax.theme.Scheme),
+    Images(bool),
+    /// More than this many threads are selected.
+    Selected(u64),
+    /// Make a label with this name.
+    Label(str),
+}
+
+pub enum Added { Hostile, Large, Huge }
+
+pub fn update(mut s: fax.app.State, msg: Msg) needs { fax.app.World } {
+    let .Some(all) = s.fixture.clone() else { return }
+    match msg {
+        .Promotions(count) => {
+            for t in fax.demo.older(count, s.now) {
+                let label = s.session.fax_labels.get_cloned(fax.jev.Category.Promotion.label()) ?? ""
+                let promotion = t.clone()
+                promotion.messages[0].label_ids.push(label)
+                all.push(promotion)
+            }
+            s.fixture = .Some(all)
+            s.show(.Category(.Promotion))
+        }
+        .Older(count) => {
+            all.append_move(fax.demo.older(count, s.now))
+            s.fixture = .Some(all)
+            s.sync()
+            for i in 0..std.num.min(s.mail.listed.len(), fax.gmail.PAGE_SIZE) {
+                let id = s.mail.listed[i].id
+                if !s.triage.contains(id) { s.triage.insert(id.clone(), fax.jev.Triage { action: 0.1, category: .Update }) }
+            }
+            s.refresh(.None)
+        }
+        .End => { let _ = s.list.scroll_to(ui.engine.units(1_000_000.0)) }
+        .More => {
+            s.mail.run = .Some(fax.mailbox.Run { id: 0, source: s.mail.loaded.clone(), page: .Some("demo"), size: fax.gmail.PAGE_SIZE })
+            s.mail.status = "Loading older threads…"
+            s.refresh(.None)
+            let _ = s.list.scroll_to(ui.engine.units(1_000_000.0))
+        }
+        .Fail(error) => {
+            s.mail.status = error.clone()
+            fax.search_ui.synced(mut s, error)
+        }
+        .Zero => {
+            for i in 0..all.len() { for k in 0..all[i].messages.len() { all[i].messages[k].label_ids.retain({ l => l != fax.gmail.INBOX }) } }
+            s.fixture = .Some(all)
+            s.sync()
+        }
+        .SlowFind => s.command.slow = true
+        .FailFind(error) => fax.command_ui.fail_with(mut s, error)
+        .Long => {
+            let t = all[0].clone()
+            t.id = "long"
+            t.messages.truncate(1)
+            t.messages[0].id = "long-0"
+            t.messages[0].from_name = "Facilities and Workplace Operations Team of the Northern Region Office"
+            t.messages[0].from_email = "facilities.workplace.operations@example.com"
+            t.messages[0].subject = "Quarterly maintenance window for the elevators, the heating system and the parking garage access control in building C"
+            t.messages[0].snippet = "The maintenance window starts on Monday at 06:00 and ends on Wednesday at 22:00, with short breaks for the parking garage access control."
+            t.messages[0].body = t.messages[0].snippet.clone()
+            t.messages[0].unread = true
+            let with: Vec<fax.gmail.Thread> = [t]
+            with.append_move(all)
+            s.fixture = .Some(with)
+            s.sync()
+        }
+        .Loading(count) => {
+            s.sync()
+            let ids: Vec<str> = []
+            for r in s.mail.listed { ids.push(r.id.clone()) }
+            for i in count..ids.len() { let _ = s.mail.data.remove(ids[i]) }
+            s.mail.run = .Some(fax.mailbox.Run { id: 0, source: s.mail.loaded.clone(), size: ids.len(), wanted: .Some([]), listed: ids.len(), fetched: count })
+            s.mail.status = "Syncing…"
+            s.refresh(.None)
+        }
+        .Hover(id) => s.hovered = .Some(id.clone())
+        .Top => { let _ = s.list.scroll_to(0) }
+        .Add(which) => {
+            all.push(match which { .Hostile => fax.demo.hostile(s.now), .Large => fax.demo.large("large", 1, s.now), .Huge => fax.demo.large("huge", 4, s.now) })
+            s.fixture = .Some(all)
+            s.sync()
+        }
+        .Theme(scheme) => {
+            s.config.theme = scheme.id()
+            s.page += 1
+            fax.editor_view.restyle(mut s)
+        }
+        .Images(on) => { s.config.show_images = on; s.page += 1 }
+        .Selected(count) => if s.select.ids.len() <= count { s.check.failed("only ${s.select.ids.len()} threads are selected") }
+        .Label(name) => fax.label_edit_ui.create(mut s, name, .None, .None)
+        .Finding(count) => s.select.whole = .Some(.Finding(fax.sweep.Finding { number: 0, count }))
+    }
+}

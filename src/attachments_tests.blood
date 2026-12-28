@@ -1,0 +1,127 @@
+namespace fax.attachments
+
+priv fn file(name: str, mime: str, cid: Option<str>) -> fax.gmail.Attachment {
+    fax.gmail.Attachment { part_id: name.clone(), name: name.clone(), mime_type: mime.clone(), size: 10, content_id: cid.clone(), inline: cid.is_some(), body: .Id("id-$name") }
+}
+
+priv fn calendar(id: str, name: str, mime: str, size: u64, body: fax.gmail.AttachmentBody) -> fax.gmail.Attachment {
+    fax.gmail.Attachment { part_id: id.clone(), name: name.clone(), mime_type: mime.clone(), size, body: body.clone() }
+}
+
+priv fn names(list: Vec<fax.gmail.Attachment>) -> str {
+    let out: Vec<str> = []
+    for a in list { out.push(a.name.clone()) }
+    std.text.join(out, " ")
+}
+
+test "removes directory parts and hidden names" {
+    assert safe_name("../../etc/passwd") == "passwd"
+    assert safe_name("..\\..\\Windows\\evil.bat") == "evil.bat"
+    assert safe_name("/Users/someone/.zshrc") == "zshrc"
+    assert safe_name("...") == "attachment"
+    assert safe_name("") == "attachment"
+    assert safe_name("a\u{0}b\nc\u{7f}.txt") == "abc.txt"
+    assert safe_name("invoice\u{202e}fdp.exe") == "invoicefdp.exe"
+    assert safe_name("a:b.txt") == "a_b.txt"
+    assert safe_name("  .  report.pdf ") == "report.pdf"
+}
+
+test "limits the length and keeps the extension" {
+    let long: str = ""
+    for _ in 0..300 { long.push("ä") }
+    let name = safe_name("$long.pdf")
+    assert name.len() <= MAX_NAME && name.ends_with("ä.pdf")
+}
+
+test "opens only document types" {
+    for name in ["a.pdf", "b.JPG", "c.docx", "d.txt", "e.eml"] { assert safe_to_open(name) }
+    for name in ["a.app", "b.command", "c.terminal", "d.pkg", "e.dmg", "f.sh", "g.zip", "h.html", "i.svg", "j.shortcut", "k.scpt", "l.jar", "m.docm", "n.webloc", "o.inetloc", "p.fileloc", "noextension", "q.pdf.app", "r.workflow", "s.py"] {
+        assert !safe_to_open(name)
+    }
+}
+
+test "reads rfc 2231 and rfc 2047 names" {
+    assert part_name("", "attachment; filename*=UTF-8''Gr%C3%BC%C3%9Fe%20an%20alle.pdf", "") == .Some("Grüße an alle.pdf")
+    assert part_name("", "attachment; filename*0*=utf-8''Quar%C3%A4tal; filename*1=\" report\"; filename*2=.xlsx", "") == .Some("Quarätal report.xlsx")
+    assert part_name("", "", "application/pdf; name=\"=?UTF-8?B?UmVjaG51bmcgw5Yu?= =?UTF-8?Q?pdf?=\"") == .Some("Rechnung Ö.pdf")
+    assert part_name("=?iso-8859-1?Q?caf=E9_menu.txt?=", "", "") == .Some("café menu.txt")
+    assert part_name("plain.txt", "inline", "") == .Some("plain.txt")
+    assert part_name("", "inline", "image/png") == .None
+    assert part_name("", "attachment; filename=\"semi;colon.txt\"", "") == .Some("semi;colon.txt")
+}
+
+test "keeps text that only looks encoded" {
+    assert decode_words("a =? b") == "a =? b"
+    assert decode_words("x =?utf-8?X?abc?= y") == "x =?utf-8?X?abc?= y"
+}
+
+test "an invite with both parts lists one calendar file" {
+    let bytes: fax.gmail.AttachmentBody = .Data(b"BEGIN:VCALENDAR")
+    let list: Vec<fax.gmail.Attachment> = [calendar("1", "attachment.ics", "text/calendar", 15, bytes), calendar("2", "invite.ics", "application/ics", 15, bytes)]
+    drop_calendar_copies(mut list)
+    assert names(list) == "invite.ics"
+    // Only the size is known when Gmail gives attachment ids.
+    let ids: Vec<fax.gmail.Attachment> = [calendar("1", "attachment.ics", "text/calendar", 15, .Id("a")), calendar("2", "invite.ics", "application/ics", 15, .Id("b"))]
+    drop_calendar_copies(mut ids)
+    assert names(ids) == "invite.ics"
+    // The named file stays when it comes first, too.
+    let first: Vec<fax.gmail.Attachment> = [calendar("2", "invite.ics", "application/ics", 15, .Id("b")), calendar("1", "attachment.ics", "text/calendar", 15, .Id("a"))]
+    drop_calendar_copies(mut first)
+    assert names(first) == "invite.ics"
+}
+
+test "a calendar file with other content stays" {
+    let list: Vec<fax.gmail.Attachment> = [calendar("1", "attachment.ics", "text/calendar", 15, .Data(b"BEGIN:VCALENDAR")), calendar("2", "other.ics", "application/ics", 15, .Data(b"BEGIN:VEVENT!!!"))]
+    drop_calendar_copies(mut list)
+    assert names(list) == "attachment.ics other.ics"
+    let sizes: Vec<fax.gmail.Attachment> = [calendar("1", "attachment.ics", "text/calendar", 15, .Id("a")), calendar("2", "other.ics", "application/ics", 40, .Id("b"))]
+    drop_calendar_copies(mut sizes)
+    assert names(sizes) == "attachment.ics other.ics"
+}
+
+test "two named copies keep the first and other files stay" {
+    let list: Vec<fax.gmail.Attachment> = [calendar("1", "a.ics", "text/calendar", 15, .Id("a")), calendar("2", "plan.pdf", "application/pdf", 15, .Id("p")), calendar("3", "b.ics", "application/ics", 15, .Id("b"))]
+    drop_calendar_copies(mut list)
+    assert names(list) == "a.ics plan.pdf"
+}
+
+test "lists inline images once" {
+    let m = fax.gmail.Message {
+        html: .Some("<img src=\"cid:logo@x\"><img src='CID:missing'>")
+        attachments: [file("logo.png", "image/png", .Some("logo@x")), file("chart.png", "image/png", .Some("chart@x")), file("report.pdf", "application/pdf", .None)]
+    }
+    assert names(listed(m)) == "chart.png report.pdf"
+    assert names(images(m)) == "logo.png"
+}
+
+test "an svg or a large image is listed and not shown" {
+    let large = file("big.png", "image/png", .Some("big"))
+    large.size = MAX_IMAGE + 1
+    let m = fax.gmail.Message {
+        html: .Some("<img src=\"cid:svg\"><img src=\"cid:big\">")
+        attachments: [file("a.svg", "image/svg+xml", .Some("svg")), large]
+    }
+    assert listed(m).len() == 2 && images(m).is_empty()
+}
+
+test "replaces only known cid references" {
+    let html = "<img src=\"cid:a%40x\"> <td background=cid:b>cid:</td> <img src='cid:c'>"
+    let out = replace_cids(html) { id => if id == "b" { Option<str>.None } else { .Some("[$id]") } }
+    assert out == "<img src=\"[a@x]\"> <td background=cid:b>cid:</td> <img src='[c]'>"
+    assert std.text.join(cid_refs(html), " ") == "a@x b c"
+}
+
+test "a data url needs image bytes" {
+    assert (data_url(b"\x89PNG\r\n\x1a\nrest") ?? "").starts_with("data:image/png;base64,")
+    assert (data_url(b"GIF89a....") ?? "").starts_with("data:image/gif;")
+    assert data_url(b"<svg xmlns='http://www.w3.org/2000/svg'><script/></svg>") == .None
+    assert data_url(b"<html>") == .None
+}
+
+test "formats sizes and long names" {
+    assert size(512) == "512 B" && size(1_500) == "2 KB" && size(1_240_000) == "1.2 MB"
+    let short = short_name("Board summary revenue hiring and infrastructure plan FINAL v3.xlsx", 32)
+    assert fax.text.char_count(short) == 32
+    assert short.ends_with("v3.xlsx") && short.contains("…")
+    assert short_name("a.pdf", 32) == "a.pdf"
+}

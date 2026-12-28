@@ -1,0 +1,215 @@
+/// Feedback: a small dialog (`⌘⇧I`) that opens a new issue of the Fax repository in the browser.
+/// The app has no GitHub token and calls no GitHub API. It opens `issues/new` with the issue form
+/// `.github/ISSUE_TEMPLATE/feedback.yml` and fills its fields with query parameters. The user reads
+/// the issue and creates it in GitHub with their own account.
+///
+/// The text stays in the dialog for the session after a close, so that a close by accident loses
+/// nothing. The app writes no file for it.
+namespace fax.feedback_ui
+
+const NEW_ISSUE: str = "https://github.com/dlhck/fax/issues/new"
+/// The file name of the issue form in `.github/ISSUE_TEMPLATE`.
+const TEMPLATE: str = "feedback.yml"
+/// The longest URL that the app opens, in bytes. RFC 9110 recommends support for 8000 octets.
+/// Without a session, GitHub sends the user to the login page with the URL encoded again, so it can
+/// grow by 5/3. 4000 bytes stay below 8000 after this second encoding.
+const MAX_URL: u64 = 4000
+/// The longest issue title without the prefix of the kind, in characters.
+const MAX_TITLE: u64 = 80
+const PASTE: str = "Paste the feedback here. Fax put it on the pasteboard."
+const PLACEHOLDER: str = "What works badly, or what do you want?"
+const LONG: str = "Too long for the link: Fax copies the text, and you paste it in GitHub."
+const W: f32 = 480.0
+const TOP: f32 = 96.0
+/// The height of the title and of the space below it.
+const HEAD: f32 = 52.0
+/// The space above and below the text.
+const PAD: f32 = 8.0
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Bug, Idea, Other }
+
+fn Kind.name(k: Kind) -> str { match k { .Bug => "Bug", .Idea => "Idea", .Other => "Other" } }
+
+pub struct Part {
+    /// The system data of the open dialog. `.None` while the dialog is closed.
+    pub system: Option<str> = .None
+    /// It stays after a close.
+    pub text: str = ""
+    pub lines: u64 = 1
+    pub kind: Kind = .Other
+    /// The last URL that a submit made. A capture and a test open nothing, so they read it here.
+    pub opened: Option<str> = .None
+}
+
+pub enum Msg {
+    Open, Close,
+    Kind(Kind),
+    /// The text and the number of its lines.
+    Text(str, u64),
+    Submit,
+}
+
+/// The issue title: the kind, and the first line of the feedback, cut at a word to at most
+/// `MAX_TITLE` characters.
+fn title(kind: Kind, text: str) -> str {
+    let first: str = ""
+    for line in text.split("\n") { if !line.trim().is_empty() { first = line.trim().clone(); break } }
+    if fax.text.char_count(first) > MAX_TITLE {
+        // Room for the ellipsis.
+        let head = fax.jev.first_chars(first, MAX_TITLE - 1)
+        let next = first.byte(head.len())
+        if next != ' ' && next != '\t' {
+            if fax.text.rfind(head, " ") is .Some(at) { if at > 0 { head = head[0..at].clone() } }
+        }
+        first = "${head.trim()}…"
+    }
+    "${kind.name()}: $first"
+}
+
+/// Percent-encode each byte except the unreserved characters of RFC 3986.
+fn encode(text: str) -> str {
+    let out: str = ""
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if fax.text.is_alnum(b) || b == '-' || b == '.' || b == '_' || b == '~' { out.push_scalar(b.to_u32()) } else { fax.text.push_percent(mut out, b) }
+    }
+    out
+}
+
+/// The URL of a new issue with the feedback and the system data, and whether the feedback was too
+/// long for it. Then the feedback field asks the user to paste.
+fn link(kind: Kind, text: str, system: str) -> (str, bool) {
+    let trimmed = text.trim()
+    let start = "$NEW_ISSUE?template=$TEMPLATE&title=${encode(title(kind, trimmed))}&feedback="
+    let end = "&system=${encode(system)}"
+    let url = "$start${encode(trimmed)}$end"
+    if url.len() <= MAX_URL { return (url, false) }
+    ("$start${encode(PASTE)}$end", true)
+}
+
+/// The system data: the Fax version, the macOS version, the architecture, the appearance and the
+/// kind of the open view. Nothing else.
+fn system(macos: str, dark: bool, view: str) -> str {
+    let arch: str = match std.os.host_cpu() { .Aarch64 => "aarch64", .X86_64 => "x86_64" }
+    let look: str = if dark { "dark" } else { "light" }
+    "Fax ${fax.update.VERSION} · macOS $macos · $arch · $look · $view"
+}
+
+/// The kind of the open view, never a label name or a query.
+fn view_kind(s: fax.app.State) -> str {
+    if !s.signed_in() { return "setup" }
+    let view: str = match s.view {
+        .Inbox => "inbox"
+        .Unified => "all inboxes"
+        .Action => "action required"
+        .Rest => "everything else"
+        .Category(_) => "category"
+        .Label(id) => {
+            let name: str = "label"
+            for (system, title, _) in fax.views.SYSTEM { if system == id { name = fax.text.lower(title) } }
+            name
+        }
+        .All => "all mail"
+        .Search(_) => "search"
+        .Smart(_) => "smart filter"
+        .Scheduled => "scheduled"
+    }
+    if s.thread() is .Some(_) { "$view, thread open" } else { view }
+}
+
+pub fn update(mut s: fax.app.State, m: Msg, mut cmds: ui.Cmds<fax.app.Msg>) needs { fax.app.World } {
+    let _ = cmds
+    match m {
+        .Open => {
+            // The web view of the composer is above all that Blood draws.
+            if s.dialog_open() { return }
+            s.feedback.system = .Some(system(fax.native.Native.macos(), s.dark, view_kind(s)))
+        }
+        .Close => { let _ = close(mut s) }
+        .Kind(kind) => s.feedback.kind = kind
+        .Text(text, lines) => { s.feedback.text = text.clone(); s.feedback.lines = lines }
+        .Submit => submit(mut s)
+    }
+}
+
+/// Open the new issue in the browser. A feedback that is too long for the URL goes on the
+/// pasteboard.
+fn submit(mut s: fax.app.State) needs { fax.app.World } {
+    let .Some(system) = s.feedback.system.clone() else { return }
+    if s.feedback.text.trim().is_empty() { return }
+    let (url, long) = link(s.feedback.kind, s.feedback.text, system)
+    if long { fax.os.Desktop.copy(s.feedback.text.trim()) }
+    fax.os.Desktop.open(url)
+    s.feedback = Part { opened: .Some(url) }
+    // The status line is narrow.
+    s.mail.status = if long { "Paste in GitHub" } else { "Opened in GitHub" }
+}
+
+/// Escape. The result is true when something closed.
+pub fn close(mut s: fax.app.State) -> bool {
+    let was = covers(s)
+    s.feedback.system = .None
+    was
+}
+
+/// The keys while no dialog is open and a list shows.
+pub fn keys(_s: fax.app.State, mut v: ui.View<fax.app.Msg>) {
+    v.key(.Char { ch: 'i' }, ui.Mods { cmd: true, shift: true }, .Feedback(.Open))
+}
+
+pub fn covers(s: fax.app.State) -> bool { s.feedback.system is .Some(_) }
+
+fn text_height(s: fax.app.State) -> f32 { fax.area.LINE * std.num.clamp(s.feedback.lines, 5, 12).to_f32() }
+
+/// The native text view of the dialog.
+pub fn area(s: fax.app.State) -> Option<fax.area.Area> {
+    if !covers(s) { return .None }
+    .Some(fax.area.Area {
+        name: PLACEHOLDER, text: s.feedback.text.clone(), x: (s.w - W) / 2.0 + 16.0, y: TOP + HEAD + PAD, w: W - 32.0, h: text_height(s)
+    })
+}
+
+pub fn draw(s: fax.app.State, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    let .Some(system) = s.feedback.system.clone() else { return }
+    v.key(.Enter, ui.Mods { cmd: true }, .Feedback(.Submit))
+    fax.control.dialog(mut v, p, "feedback", "Send feedback", fax.control.Frame { w: W, top: TOP, subtle: true, native: true }, .Feedback(.Close), { mut v, p =>
+        v.row("head", ui.Box { w: .Fill, h: .Fixed(HEAD), gap: 8.0, align: .Center, pad: ui.Insets { left: 16.0, right: 16.0, top: 14.0, bottom: 10.0 } }) { mut v =>
+            v.row("title", ui.Box { w: .Fill, h: .Hug }) { mut v => fax.draw.text(mut v, "text", "Send feedback", fax.draw.Ink { color: p.text, face: ui.FACE_SEMIBOLD }) }
+            fax.control.segments(mut v, p, "kinds", { mut v =>
+                for kind in [Kind.Bug, Kind.Idea, Kind.Other] {
+                    fax.control.segment(mut v, p, kind.name(), kind == s.feedback.kind, .Feedback(.Kind(kind)), { mut _v => () }, 12.0, 11.0)
+                }
+            }, true)
+        }
+        // The native text view is over this place.
+        v.col("text", ui.Box { w: .Fill, h: .Fixed(text_height(s) + 2.0 * PAD + 10.0), pad: ui.Insets.xy(16.0, PAD - 1.0) }) { mut v =>
+            if s.feedback.text.is_empty() { fax.draw.text(mut v, "hint", PLACEHOLDER, fax.draw.Ink { color: p.text_tertiary }) }
+        }
+        fax.draw.hline(mut v, p)
+        v.col("notes", ui.Box { w: .Fill, h: .Hug, gap: 6.0, pad: ui.Insets.xy(16.0, 10.0) }) { mut v =>
+            note(mut v, "info", "Sent along: $system", p.text_tertiary)
+            note(mut v, "globe", "The feedback becomes a public issue on GitHub. You create it there.", p.text_tertiary)
+            if link(s.feedback.kind, s.feedback.text, system).1 { note(mut v, "clipboard", LONG, p.text_secondary) }
+        }
+        fax.control.footer(mut v, p, { mut v =>
+            v.row("keep", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 4.0 } }) { mut v =>
+                fax.draw.text(mut v, "text", "Esc keeps the text until you quit.", fax.draw.Ink { color: p.text_tertiary, pt: 12.0 })
+            }
+            fax.control.button(mut v, p, "cancel", fax.control.Button { label: "Cancel", look: .Ghost }, .Feedback(.Close))
+            let dim = v.style(ui.Style { opacity: if s.feedback.text.trim().is_empty() { 0.5 } else { 1.0 } })
+            v.row("send", ui.Box { w: .Hug, h: .Hug, style: dim }) { mut v =>
+                fax.control.button(mut v, p, "submit", fax.control.Button { label: "Open in GitHub", look: .Primary }, .Feedback(.Submit))
+            }
+            fax.draw.tip(mut v, "Open in GitHub", "⌘↵")
+        })
+    })
+}
+
+fn note(mut v: ui.View<fax.app.Msg>, symbol: str, text: str, color: ui.Color) {
+    v.row(symbol, ui.Box { w: .Fill, h: .Fixed(17.1), gap: 6.0, align: .Center }) { mut v =>
+        fax.draw.icon(mut v, "icon", symbol, fax.draw.ICON, color)
+        let ink = fax.draw.Ink { color, pt: 12.0 }
+        fax.draw.text(mut v, "text", fax.draw.fit(mut v, text, ink, W - 32.0 - 19.0), ink)
+    }
+}

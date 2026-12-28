@@ -1,0 +1,158 @@
+/// A message that Fax writes: its headers and its RFC 5322 text.
+namespace fax.gmail
+
+/// The header that holds the state of a draft that Fax wrote. See `fax.drafts`.
+pub const MARKER: str = "X-Fax-Draft"
+
+pub struct Draft {
+    /// The `From` header. `.None` lets Gmail use the default send-as address.
+    pub from: Option<str> = .None
+    /// The `Reply-To` header of the send-as address.
+    pub reply_address: Option<str> = .None
+    /// The `X-Fax-Draft` header of a saved draft.
+    pub marker: Option<str> = .None
+    /// Each item is one address or `Name <address>`.
+    pub to: Vec<str> = []
+    pub cc: Vec<str> = []
+    pub bcc: Vec<str> = []
+    pub subject: str = ""
+    /// Plain text. It is the fallback part when `html` is set.
+    pub body: str = ""
+    pub html: Option<str> = .None
+    /// `Message-ID` and `References` of the message that this draft answers or forwards.
+    pub reply_id: str = ""
+    pub references: str = ""
+    /// The images that the HTML shows with `cid:`.
+    pub inline: Vec<fax.mime.File> = []
+    pub files: Vec<fax.mime.File> = []
+}
+
+/// The headers, then the text part and the HTML part, without an encoding, and one line for each
+/// file and image. Demo mode keeps it for the checks of the scenes.
+pub fn Draft.readable(d: Draft) -> str {
+    let out: str = ""
+    d.write_headers(mut out)
+    out.push("\r\n${d.body}\r\n\r\n${d.html ?? ""}")
+    for f in d.inline { push_file(mut out, "Inline", f) }
+    for f in d.files { push_file(mut out, "Attachment", f) }
+    out
+}
+
+fn push_file(mut out: str, kind: str, f: fax.mime.File) {
+    out.push("\r\n$kind: ${f.name} <${f.content_id ?? ""}> ${f.mime_type} ${f.data.len()} bytes")
+}
+
+/// RFC 5322 text for `messages.send`, and for drafts.
+pub fn Draft.rfc822(d: Draft) -> str {
+    let out: str = ""
+    d.write_headers(mut out)
+    fax.mime.write_body(mut out, d.body, d.html, d.inline, d.files)
+    out
+}
+
+fn address_list(list: Vec<str>) -> str { fax.text.one_line(std.text.join(list, ", ")) }
+
+fn Draft.write_headers(d: Draft, mut out: str) {
+    if d.from is .Some(from) { out.push("From: ${fax.text.one_line(from)}\r\n") }
+    if d.reply_address is .Some(address) { out.push("Reply-To: ${fax.text.one_line(address)}\r\n") }
+    let subject = fax.text.one_line(d.subject)
+    if !fax.text.is_ascii(subject) { subject = "=?UTF-8?B?${std.enc.base64_str(std.bytes.of_str(subject), .Standard)}?=" }
+    out.push("To: ${address_list(d.to)}\r\n")
+    if !d.cc.is_empty() { out.push("Cc: ${address_list(d.cc)}\r\n") }
+    // Gmail removes the Bcc header when it sends the message.
+    if !d.bcc.is_empty() { out.push("Bcc: ${address_list(d.bcc)}\r\n") }
+    out.push("Subject: $subject\r\n")
+    if !d.reply_id.is_empty() {
+        let references = "${d.references} ${d.reply_id}"
+        out.push("In-Reply-To: ${d.reply_id}\r\nReferences: ${references.trim()}\r\n")
+    }
+    if d.marker is .Some(marker) { out.push("$MARKER: ${fax.text.one_line(marker)}\r\n") }
+}
+
+/// A draft and the message that it holds now. A draft is a container with a fixed id. Each update
+/// replaces its message, and the message gets a new id.
+@derive(Eq, Show)
+pub struct DraftRef { pub id: str, pub message_id: str, pub thread_id: str = "" }
+
+/// A draft with its message, for the composer.
+pub struct Opened {
+    pub reference: DraftRef
+    pub message: Message
+    pub bcc: str = ""
+    /// The `X-Fax-Draft` header, if Fax wrote the draft.
+    pub marker: Option<str> = .None
+    /// The `In-Reply-To` header: the message that the draft answers.
+    pub in_reply_to: str = ""
+}
+
+fn parse_ref(draft: std.json.Value) -> Option<DraftRef> {
+    let m = json_at(draft, "message")
+    let r = DraftRef { id: json_text(draft, "id"), message_id: json_text(m, "id"), thread_id: json_text(m, "threadId") }
+    if r.id.is_empty() || r.message_id.is_empty() { .None } else { .Some(r) }
+}
+
+/// The drafts of a `drafts.list` answer, and whether the list is complete.
+fn parse_drafts(list: std.json.Value) -> (Vec<DraftRef>, bool) {
+    let out: Vec<DraftRef> = []
+    for d in json_list(list, "drafts") { if parse_ref(d) is .Some(r) { out.push(r) } }
+    (out, next_page(list) is .None)
+}
+
+fn parse_opened(draft: std.json.Value) -> Option<Opened> {
+    let reference = parse_ref(draft)?
+    let decoded: Option<RawMessage> = try std.json.decode<RawMessage>(json_at(draft, "message").encode())
+    let raw = decoded?
+    let marker = raw.payload.header(MARKER)
+    let bcc = raw.payload.header("Bcc")
+    let in_reply_to = raw.payload.header("In-Reply-To")
+    .Some(Opened { reference, message: parse_message(raw), bcc, marker: if marker.is_empty() { .None } else { .Some(marker) }, in_reply_to })
+}
+
+/// A draft from raw RFC 5322 text, as demo mode keeps it.
+pub fn open_raw(reference: DraftRef, raw: str) -> Opened {
+    let message = parse_rfc822(raw)
+    message.id = reference.message_id.clone()
+    message.label_ids = [DRAFT]
+    let head = match fax.text.split_once(raw, "\r\n\r\n") { .Some((h, _)) => h, .None => raw.clone() }
+    let marker = raw_header(head, MARKER)
+    Opened {
+        reference: reference.clone(), message, bcc: raw_header(head, "Bcc"), in_reply_to: raw_header(head, "In-Reply-To"),
+        marker: if marker.is_empty() { .None } else { .Some(marker) },
+    }
+}
+
+pub fn raw_header(head: str, name: str) -> str {
+    for line in head.replace("\r\n ", " ").split("\r\n") {
+        if fax.text.split_once(line, ":") is .Some((key, value)) && fax.text.lower(key.trim()) == fax.text.lower(name) { return value.trim().clone() }
+    }
+    ""
+}
+
+/// The raw message of a draft without the `X-Fax-Draft` header, for a send of the draft as it is.
+pub fn without_marker(raw: str) -> str {
+    let (head, rest) = fax.text.split_once(raw, "\r\n\r\n") ?? (raw.clone(), "")
+    let kept: Vec<str> = []
+    let marker = false
+    for line in head.split("\r\n") {
+        // A line that starts with a space or a tab continues the header above it.
+        if !line.starts_with(" ") && !line.starts_with("\t") {
+            marker = if fax.text.split_once(line, ":") is .Some((name, _)) { fax.text.lower(name.trim()) == fax.text.lower(MARKER) } else { false }
+        }
+        if !marker { kept.push(line.clone()) }
+    }
+    "${std.text.join(kept, "\r\n")}\r\n\r\n$rest"
+}
+
+/// The JSON of a draft for `create`, `update` and `send`, with the message `raw` in base64, or
+/// without it for an upload.
+fn draft_body(id: Option<str>, thread_id: Option<str>, raw: Option<str>) -> std.json.Value {
+    let message = std.json.object()
+    if thread_id is .Some(t) { message.push("threadId", .Str(t.clone())) }
+    if raw is .Some(r) { message.push("raw", .Str(encode_raw(r))) }
+    let body = std.json.object()
+    if id is .Some(i) { body.push("id", .Str(i.clone())) }
+    body.push("message", message.finish())
+    body.finish()
+}
+
+fn encode_raw(raw: str) -> str { std.enc.base64_str(std.bytes.of_str(raw), .Url) }

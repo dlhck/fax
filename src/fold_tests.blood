@@ -1,0 +1,116 @@
+namespace fax.fold
+
+/// The thread "a" with four messages: read, unread, read, and a draft. "b" has one message.
+fn four() -> fax.app.State needs { fax.app.World, std.sys.Env.TestControl } {
+    let s = fax.session.signed_in(["a", "b"])
+    s.token = "0123456789abcdef"
+    let .Some(x) = s.mail.data.get_cloned("a") else { return s }
+    let first = x.thread.messages[0].clone()
+    x.thread.messages = []
+    for n in 1..5 {
+        let m = first.clone()
+        m.id = "a-$n"
+        m.unread = n == 2
+        if n == 4 { m.label_ids = ["DRAFT"] }
+        x.thread.messages.push(m)
+    }
+    s.mail.data.insert("a", x)
+    s
+}
+
+fn open_ids(s: fax.app.State) -> str { if s.thread() is .Some(t) { std.text.join(expanded(s, t), " ") } else { "" } }
+fn follow(mut s: fax.app.State, path: str) { link(mut s, "fax:${s.token}/$path") }
+
+test "a thread opens with its newest, unread and draft messages" {
+    provide { fax.app.Fake } {
+        let s = four()
+        fax.app.play(mut s, [.Open("a")])
+        assert open_ids(s) == "a-2 a-3 a-4" && s.fold.anchor == "m-a-2"
+        // A message that arrives is open, and the others keep their state.
+        follow(mut s, "collapse/a-2")
+        let .Some(x) = s.mail.data.get_cloned("a") else { assert false; return }
+        let new = x.thread.messages[0].clone()
+        new.id = "a-5"
+        x.thread.messages.push(new)
+        s.mail.data.insert("a", x)
+        assert open_ids(s) == "a-3 a-4 a-5"
+        follow(mut s, "expand/a-1")
+        assert open_ids(s) == "a-1 a-3 a-4 a-5" && s.fold.anchor == "m-a-1"
+    }
+}
+
+test "the key opens and closes all messages, and the state stays for the session" {
+    provide { fax.app.Fake } {
+        let s = four()
+        fax.app.play(mut s, [.Open("a")])
+        fax.app.press(mut s, ";")
+        assert open_ids(s) == "a-1 a-2 a-3 a-4"
+        fax.app.press(mut s, ";")
+        assert open_ids(s) == "a-3"
+        // The only open message does not close.
+        let page = s.page
+        follow(mut s, "collapse/a-3")
+        // A link of the mail has no token, and another thread has other messages.
+        link(mut s, "fax:0000000000000000/expand/a-1")
+        link(mut s, "fax:/expand/a-1")
+        follow(mut s, "expand/b-1")
+        follow(mut s, "open/a-1")
+        follow(mut s, "quote/a-1/x")
+        assert open_ids(s) == "a-3" && s.page == page
+        fax.app.play(mut s, [.Open("b"), .Open("a")])
+        assert open_ids(s) == "a-3"
+    }
+}
+
+test "a quote opens and closes" {
+    provide { fax.app.Fake } {
+        let s = four()
+        fax.app.play(mut s, [.Open("a")])
+        let none: Vec<str> = []
+        follow(mut s, "quote/a-1")
+        assert shown(s, "a").0 == ["a-1"] && s.fold.anchor == "q-a-1"
+        follow(mut s, "quote/a-1")
+        follow(mut s, "recipients/a-1")
+        assert shown(s, "a").0 == none && shown(s, "a").1 == ["a-1"]
+    }
+}
+
+test "a search opens the messages that match" {
+    provide { fax.app.Fake } {
+        let s = fax.app.State.demo()
+        fax.app.play(mut s, [.Open("contract")])
+        let .Some(t) = s.thread() else { assert false; return }
+        for i in 0..t.messages.len() { t.messages[i].unread = false }
+        assert defaults(t, "legal from:okafor") == ["contract-2"]
+        assert defaults(t, "legal") == ["contract-1", "contract-2"]
+        assert defaults(t, "Contract") == ["contract-0", "contract-2"]
+        assert defaults(t, "") == ["contract-2"]
+    }
+}
+
+test "the empty inbox shows only after a sync that listed no thread" {
+    provide { fax.app.Fake } {
+        let s = fax.session.signed_in(["a"])
+        assert !s.shows_inbox_zero()
+        fax.app.play(mut s, [.Sync])
+        fax.session.list(mut s, [])
+        assert s.shows_inbox_zero()
+        // A check for new mail keeps it while it runs. A failed one removes it.
+        fax.app.play(mut s, [.Sync])
+        let run = if s.mail.run is .Some(r) { r.id } else { 0 }
+        assert run > 0 && s.shows_inbox_zero()
+        fax.session.take(mut s, .ListFailed { run, error: .Other("HTTP 500") })
+        assert !s.shows_inbox_zero()
+        fax.app.play(mut s, [.Sync])
+        fax.session.list(mut s, [])
+        assert s.shows_inbox_zero()
+        // Another empty view does not show it, and the inbox then loads its rows.
+        fax.app.play(mut s, [.Show(.Label("1"))])
+        fax.session.list(mut s, [])
+        assert !s.shows_inbox_zero()
+        fax.app.play(mut s, [.Show(.Inbox)])
+        assert !s.shows_inbox_zero()
+        fax.session.list(mut s, ["n"])
+        assert !s.shows_inbox_zero()
+    }
+}

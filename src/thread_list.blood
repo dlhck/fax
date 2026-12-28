@@ -1,0 +1,239 @@
+/// The content panel and the list of threads.
+namespace fax.draw
+
+fn panel(s: fax.app.State, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    if !s.signed_in() && s.settings is .None { fax.setup.draw(s, over(s.palette(), p.bg), mut v); return }
+    let style = v.style(ui.Style { bg: .Some(p.panel), border: .Some(p.border), border_w: 1.0, radius: fax.theme.RADIUS_12, clip_children: true })
+    // Signed out, the panel leaves room for the buttons of the window.
+    let around = if s.signed_in() { ui.Insets { top: fax.app.INSET, bottom: fax.app.INSET, right: fax.app.INSET } } else { ui.Insets { top: 40.0, bottom: fax.app.INSET, left: fax.app.INSET, right: fax.app.INSET } }
+    v.row("around", ui.Box { w: .Fill, h: .Fill, pad: around }) { mut v =>
+        v.row("panel", ui.Box { w: .Fill, h: .Fill, style }) { mut v =>
+            if s.settings is .Some(page) { fax.settings.draw(s, page, p, mut v); return }
+            list(s, p, mut v)
+            if s.view is .Scheduled { fax.later_ui.detail(s, p, mut v); return }
+            if !fax.select_ui.panel(s, p, mut v) { if s.thread() is .Some(t) { detail(s, t, p, mut v) } }
+        }
+    }
+}
+
+fn list(s: fax.app.State, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    let w = s.list_w()
+    v.col("threads", ui.Box { w: .Fixed(w), h: .Fill }) { mut v =>
+        v.row("header", ui.Box { w: .Fill, h: .Fixed(fax.app.HEADER - 1.0), align: .Center, pad: ui.Insets { left: fax.search_ui.inset(s), right: 6.5 } }) { mut v =>
+            fax.search_ui.head(s, p, mut v)
+            if s.search.open { () } else {
+                if !(s.view is .Scheduled || s.view is .Unified) { icon_button(mut v, p, "list-checks", "Select all", "⌘A", p.text_tertiary, .Select(.Open)) }
+                icon_button(mut v, p, "search", "Search", "/", p.text_tertiary, .Search(.Open))
+            }
+            icon_button(mut v, p, "refresh-cw", if fax.unified.syncs(s) { "Syncing…" } else { "Sync" }, "⌘R", p.text_tertiary, .Sync)
+        }
+        hline(mut v, p)
+        fax.smart_ui.banner(s, p, mut v)
+        if s.view is .Scheduled { fax.later_ui.list(s, p, mut v) }
+        else if s.setup.gmail_off && s.rows.is_empty() { fax.setup.gmail_off(s, p, mut v) }
+        else if s.shows_inbox_zero() { inbox_zero(p, mut v) }
+        else if s.rows.is_empty() && s.loading == 0 { empty(s, p, mut v) }
+        else {
+            v.list("rows", ui.Box { w: .Fill, h: .Fill }, s.list.shown()) { mut v =>
+                let shown = s.list.shown()
+                for i in shown.first..shown.end {
+                    if i >= s.rows.len() { if i < s.rows.len() + s.loading { waiting(s, i, p, mut v) }; continue }
+                    match s.rows[i] {
+                        .Header { group, count } => header(i, group, count, p, mut v)
+                        .Thread { id, line, .. } => match line {
+                            .Some(l) => row(s, i, id, l, p, mut v)
+                            .None => waiting(s, i, p, mut v)
+                        }
+                    }
+                }
+            }
+            v.on_input { move e => match e.kind { .Wheel { dy, .. } => .Send(.Wheel(dy)), _ => .Pass } }
+        }
+    }
+    if s.pane_open() { vline(mut v, p) }
+}
+
+pub fn hline(mut v: ui.View<fax.app.Msg>, p: fax.theme.Palette) {
+    let style = v.style(ui.Style { bg: .Some(p.border) })
+    v.col("hline", ui.Box { w: .Fill, h: .Fixed(1.0), style }) { mut _v => () }
+}
+
+pub fn vline(mut v: ui.View<fax.app.Msg>, p: fax.theme.Palette) {
+    let style = v.style(ui.Style { bg: .Some(p.border) })
+    v.col("vline", ui.Box { w: .Fixed(1.0), h: .Fill, style }) { mut _v => () }
+}
+
+/// The empty inbox: a calm state in place of the list.
+fn inbox_zero(p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    v.col("zero", ui.Box { w: .Fill, h: .Fill, gap: 9.75, align: .Center, justify: .Center }) { mut v =>
+        let disc = v.style(ui.Style { bg: .Some(p.hover), radius: 19.5 })
+        v.row("disc", ui.Box { style: disc, ..slot(39.0, 39.0) }) { mut v => icon(mut v, "icon", "mail-check", 19.5, p.text_tertiary) }
+        v.col("words", ui.Box { w: .Hug, h: .Hug, gap: 3.25, align: .Center }) { mut v =>
+            v.row("title", ui.Box { w: .Hug, h: .Fixed(20.0), align: .Center }) { mut v => text(mut v, "text", "Inbox zero", Ink { color: p.text, face: ui.FACE_SEMIBOLD }) }
+            v.row("help", ui.Box { w: .Hug, h: .Fixed(20.0), align: .Center }) { mut v => text(mut v, "text", "Nothing in your inbox. New mail shows here.", Ink { color: p.text_tertiary }) }
+        }
+    }
+}
+
+fn empty(s: fax.app.State, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    v.col("empty", ui.Box { w: .Fill, h: .Fill, gap: 9.75, align: .Center, justify: .Center }) { mut v =>
+        let (symbol, words) = fax.search_ui.empty(s)
+        icon(mut v, "icon", symbol, 26.0, p.text_quaternary)
+        text(mut v, "text", words, Ink { color: p.text_tertiary })
+    }
+}
+
+fn header(i: u64, group: fax.views.Group, count: u64, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    v.row_ix(i, ui.Box { h: .Fixed(fax.app.GROUP_ROW), gap: 6.5, align: .Center, pad: ui.Insets { left: 13.0, right: 13.0, top: 6.5 } }) { mut v =>
+        let (symbol, color) = match group {
+            .Action => ("circle-dot", p.yellow)
+            .Rest => ("circle-check", p.brand)
+            .Unsorted => ("circle-dashed", p.text_tertiary)
+            .Older => ("clock-arrow-down", p.text_tertiary)
+        }
+        v.row("icon", slot(ICON, ICON)) { mut v => icon(mut v, "symbol", symbol, ICON, color) }
+        text(mut v, "title", group.title(), Ink { color: p.text, face: ui.FACE_SEMIBOLD })
+        text(mut v, "count", "$count", Ink { color: p.text_tertiary })
+    }
+}
+
+const SENDER_BARS: [f32; 4] = [128.0, 96.0, 152.0, 112.0]
+const SUBJECT_BARS: [f32; 4] = [236.0, 280.0, 200.0, 256.0]
+
+/// A row whose thread loads.
+fn waiting(s: fax.app.State, i: u64, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    let narrow = s.pane_open()
+    let bar = v.style(ui.Style { bg: .Some(p.selected), radius: 4.0 })
+    let h = if narrow { fax.app.NARROW_ROW } else { fax.app.WIDE_ROW }
+    v.row_ix(i, ui.Box { h: .Fixed(h), gap: 6.5, align: .Center, pad: ui.Insets { left: 32.5, right: 13.0 } }) { mut v =>
+        let size = if narrow { 28.0 } else { 20.0 }
+        let square = v.style(ui.Style { bg: .Some(p.selected), radius: size * 0.25 })
+        v.col("tile", ui.Box { w: .Fixed(size), h: .Fixed(size), style: square }) { mut _v => () }
+        let sender = ui.Box { w: .Fixed(SENDER_BARS[i % 4]), h: .Fixed(8.0), style: bar }
+        let subject = ui.Box { w: .Fixed(SUBJECT_BARS[i % 4]), h: .Fixed(8.0), style: bar }
+        if narrow {
+            v.col("lines", ui.Box { w: .Fill, gap: 14.0 }) { mut v =>
+                v.row("top", ui.Box { w: .Fill, h: .Fixed(8.0) }) { mut v =>
+                    v.row("left", ui.Box { w: .Fill }) { mut v => v.col("sender", sender) { mut _v => () } }
+                    v.col("date", ui.Box { w: .Fixed(32.0), h: .Fixed(8.0), style: bar }) { mut _v => () }
+                }
+                v.col("subject", subject) { mut _v => () }
+            }
+        } else {
+            v.row("name", ui.Box { w: .Fixed(208.0) }) { mut v => v.col("sender", sender) { mut _v => () } }
+            v.row("rest", ui.Box { w: .Fill }) { mut v => v.col("subject", subject) { mut _v => () } }
+            v.col("date", ui.Box { w: .Fixed(32.0), h: .Fixed(8.0), style: bar }) { mut _v => () }
+        }
+    }
+}
+
+fn row(s: fax.app.State, i: u64, id: str, line: fax.views.Line, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    let narrow = s.pane_open()
+    let h = if narrow { fax.app.NARROW_ROW } else { fax.app.WIDE_ROW }
+    v.row_ix(i, ui.Box { h: .Fixed(h), pad: ui.Insets.xy(6.5, 1.0) }) { mut v =>
+        let checked = s.select.checked(id)
+        // During a selection, the open row is only the cursor, so it has the hover fill.
+        let selecting = !s.select.is_empty()
+        let open = s.mail.selected == .Some(id.clone())
+        let marked = checked || (open && !selecting)
+        let hot = v.hover_within(v.scope_id()) || s.hovered == .Some(id.clone())
+        let bg: Option<ui.Color> = if marked { .Some(p.row_selected) } else if hot || open || (s.mail.selected is .None && s.closed == .Some(id.clone())) { .Some(p.hover) } else { .None }
+        let style = v.style(ui.Style { bg, radius: fax.theme.RADIUS_8 })
+        v.row("row", ui.Box { w: .Fill, h: .Fill, gap: 6.5, align: .Center, style, pad: ui.Insets.xy(6.5, 0.0) }) { mut v =>
+            v.on_click(.Select(.Click(id.clone())))
+            v.describe_click_label("${line.sender}, ${line.subject}")
+            v.row("unread", slot(ICON, ICON)) { mut v =>
+                if (selecting || hot) && !(s.view is .Unified) { fax.select_ui.row_check(mut v, p, id, checked) }
+                else if line.unread && !selecting { dot(mut v, "dot", p.brand) }
+            }
+            tile(mut v, p, s, line.sender, line.email, if narrow { 28.0 } else { 20.0 })
+            // The room to the right of the tile.
+            let room = s.list_w() - 26.0 - ICON - (if narrow { 28.0 } else { 20.0 }) - 13.0
+            let small = Ink { color: p.text_tertiary, pt: 12.0 }
+            let date_w = v.measure_text(line.date, font(small))
+            let account_w = account_width(mut v, line, small)
+            let marks: f32 = account_w + (if line.starred { 18.5 } else { 0.0 }) + (if line.attachment { 18.5 } else { 0.0 })
+            let (tag, tag_color) = if !line.percent.is_empty() { (line.percent.clone(), p.violet) } else if line.category is .Some(c) { (c.name(), category_color(p, c)) } else { ("", p.text) }
+            let pill_w = if tag.is_empty() { 0.0 } else { v.measure_text(tag, font(small)) + 37.0 }
+            if narrow {
+                v.col("lines", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                    v.row("top", ui.Box { w: .Fill, h: .Fixed(20.0), gap: 6.5, align: .Center }) { mut v =>
+                        sender(mut v, p, line, room - (if hot { 94.5 } else { date_w + 6.5 + marks }))
+                        if hot { tools(mut v, s, p, id, line) } else { marks_of(mut v, p, line); text(mut v, "date", line.date, small) }
+                    }
+                    let ink = Ink { color: if line.unread { p.text_secondary } else { p.text_tertiary } }
+                    v.row("second", ui.Box { w: .Fill, h: .Fixed(20.0), gap: 6.5, align: .Center }) { mut v =>
+                        v.row("subject", ui.Box { w: .Fill, h: .Hug }) { mut v => text(mut v, "text", fit(mut v, line.subject, ink, room - pill_w), ink) }
+                        if !tag.is_empty() && !hot { pill(mut v, p, "category", tag, tag_color) }
+                    }
+                }
+            } else {
+                v.row("name", ui.Box { w: .Fixed(208.0), h: .Fixed(20.0), align: .Center }) { mut v => sender(mut v, p, line, 208.0) }
+                let ink = Ink { color: if line.unread { p.text } else { p.text_secondary }, face: if line.unread { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR } }
+                let date_box = std.num.max(date_w, 52.0)
+                let subject_w = room - 214.5 - (if hot { 94.5 } else { date_box + 6.5 + marks + pill_w })
+                v.row("subject", ui.Box { w: .Fill, h: .Fixed(20.0), align: .Center }) { mut v => text(mut v, "text", fit(mut v, line.subject, ink, subject_w), ink) }
+                if hot { tools(mut v, s, p, id, line) }
+                else {
+                    if !tag.is_empty() { pill(mut v, p, "category", tag, tag_color) }
+                    marks_of(mut v, p, line)
+                    v.row("date", ui.Box { w: .Fixed(date_box), h: .Fixed(20.0), align: .Center, justify: .End }) { mut v => text(mut v, "text", line.date, small) }
+                }
+            }
+        }
+        // With ⌘ or Shift, a click changes the selection. The list of all inboxes has none.
+        let selects = !(s.view is .Unified)
+        v.on_input { move e => match e.kind {
+            .Down { button: .Left, .. } => if !selects { .Pass } else if e.mods.cmd { .Send(.Select(.Toggle(.Some(id.clone())))) } else if e.mods.shift { .Send(.Select(.Range(id.clone()))) } else { .Pass }
+            .Down { button: .Right, .. } => .Send(.Context(.Row { id: id.clone(), x: e.rect.x + e.x, y: e.rect.y + e.y }))
+            _ => .Pass
+        } }
+    }
+}
+
+/// The name of the sender. It takes all of the line in a narrow row, so the date is at the right.
+fn sender(mut v: ui.View<fax.app.Msg>, p: fax.theme.Palette, line: fax.views.Line, room: f32) {
+    v.row("sender", ui.Box { w: .Fill, h: .Fixed(20.0), gap: 6.5, align: .Center }) { mut v =>
+        let left = room
+        if line.draft {
+            let red = Ink { color: p.destructive_text }
+            text(mut v, "draft", "Draft", red)
+            left -= v.measure_text("Draft", font(red)) + 6.5
+        }
+        let ink = if line.unread { Ink { color: p.text, face: ui.FACE_SEMIBOLD } } else { Ink { color: p.text_secondary } }
+        text(mut v, "text", fit(mut v, line.sender, ink, left), ink)
+    }
+}
+
+/// The largest width of the name of an account in a row.
+const ACCOUNT: f32 = 140.0
+
+/// The room of the name of the account, with the gap after it.
+fn account_width(mut v: ui.View<fax.app.Msg>, line: fax.views.Line, small: Ink) -> f32 {
+    if line.account.is_empty() { return 0.0 }
+    std.num.min(v.measure_text(line.account, font(small)), ACCOUNT) + 6.5
+}
+
+fn marks_of(mut v: ui.View<fax.app.Msg>, p: fax.theme.Palette, line: fax.views.Line) {
+    if !line.account.is_empty() {
+        let small = Ink { color: p.text_tertiary, pt: 12.0 }
+        text(mut v, "account", fit(mut v, line.account, small, ACCOUNT), small)
+    }
+    if line.starred { icon(mut v, "star", "star-fill", 12.0, p.yellow) }
+    if line.attachment { icon(mut v, "files", "paperclip", 12.0, p.text_tertiary) }
+}
+
+/// The buttons of the row under the pointer.
+fn tools(mut v: ui.View<fax.app.Msg>, s: fax.app.State, p: fax.theme.Palette, id: str, line: fax.views.Line) {
+    let one: Option<str> = .Some(id.clone())
+    if line.draft { icon_button(mut v, p, "trash", "Discard draft", "#", p.text_tertiary, .Drafts(.AskDiscard([id.clone()]))); return }
+    v.row("tools", ui.Box { w: .Hug, h: .Fixed(28.0), gap: 2.0, align: .Center }) { mut v =>
+        let .Some(t) = fax.unified.thread(s, id) else { return }
+        if t.has_label(fax.gmail.INBOX) { icon_button(mut v, p, "archive", "Archive", "E", p.text_tertiary, act(.Archive, one)) }
+        if t.has_label(fax.gmail.TRASH) { icon_button(mut v, p, "inbox", "Move to inbox", "#", p.text_tertiary, act(.Restore, one)) }
+        else { icon_button(mut v, p, "trash", "Delete", "#", p.text_tertiary, act(.Delete, one)) }
+        if line.unread { icon_button(mut v, p, "mail-open", "Mark as read", "⇧I", p.text_tertiary, act(.MarkRead, one)) }
+        else { icon_button(mut v, p, "mail", "Mark as unread", "⇧U", p.text_tertiary, act(.MarkUnread, one)) }
+    }
+}
+

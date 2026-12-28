@@ -14,7 +14,7 @@
 #                       Without it, the app offers no install of an update,
 #                       only its release page. See RELEASING.md.
 #   FAX_BUNDLE_ID       The bundle identifier. Default: io.github.dlhck.fax.
-#   FAX_VERSION         The version in Info.plist. Default: the version in Cargo.toml.
+#   FAX_VERSION         The version in Info.plist. Default: VERSION in src/update.blood.
 #   FAX_SIGN_IDENTITY   A "Developer ID Application" identity in the keychain.
 #                       Without it, the script signs ad hoc. With it, the script
 #                       calls scripts/sign-app, which also notarizes the app when
@@ -35,7 +35,7 @@ while [ $# -gt 0 ]; do
 done
 
 bundle_id=${FAX_BUNDLE_ID:-io.github.dlhck.fax}
-version=${FAX_VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' "$root/Cargo.toml" | head -n 1)}
+version=${FAX_VERSION:-$(sed -n 's/^pub const VERSION: str = "\(.*\)"/\1/p' "$root/src/update.blood")}
 state() { if [ -n "$(printenv "$1" || true)" ]; then echo set; else echo "not set"; fi; }
 echo "FAX_GOOGLE_CLIENT_ID: $(state FAX_GOOGLE_CLIENT_ID)"
 echo "FAX_GOOGLE_CLIENT_SECRET: $(state FAX_GOOGLE_CLIENT_SECRET)"
@@ -46,14 +46,30 @@ if [ "$(state FAX_GOOGLE_CLIENT_ID)" != "$(state FAX_GOOGLE_CLIENT_SECRET)" ]; t
 fi
 echo "Bundle id: $bundle_id, version $version"
 
-export PATH="$HOME/.cargo/bin:$PATH"
-cargo build --release --locked --manifest-path "$root/Cargo.toml"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+source=$root
+if [ -n "${FAX_UPDATE_PUBLIC_KEY:-}" ]; then
+    # Blood reads no variable at compile time. Put the key into a copy of the source.
+    echo "$FAX_UPDATE_PUBLIC_KEY" | grep -Eq '^[0-9a-f]{64}$' || { echo "FAX_UPDATE_PUBLIC_KEY is not 64 hex characters." >&2; exit 1; }
+    source="$work/source"
+    mkdir -p "$source/assets"
+    cp -R "$root/src" "$root/package.blood" "$root/package.lock" "$source/"
+    cp -R "$root/assets/fonts" "$source/assets/"
+    sed "s/^const PUBLIC_KEY: str = \"\"$/const PUBLIC_KEY: str = \"$FAX_UPDATE_PUBLIC_KEY\"/" "$root/src/update.blood" > "$source/src/update.blood"
+    grep -q "$FAX_UPDATE_PUBLIC_KEY" "$source/src/update.blood"
+fi
+(cd "$source" && blood build --release -o "$work/Fax")
 
 app="$out/Fax.app"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-cp "$root/target/release/fax-mail" "$app/Contents/MacOS/Fax"
+cp "$work/Fax" "$app/Contents/MacOS/Fax"
 cp "$root/LICENSE" "$root/NOTICE" "$root/THIRD_PARTY_NOTICES.md" "$app/Contents/Resources/"
+# The binary contains the standard library of Blood. Its notices are next to the compiler.
+blood_dir=$(dirname "$(realpath "$(command -v blood)")")
+mkdir "$app/Contents/Resources/Blood"
+cp "$blood_dir/LICENSE" "$blood_dir/THIRD-PARTY-NOTICES.md" "$blood_dir/UNICODE-LICENSE.txt" "$app/Contents/Resources/Blood/"
 cp "$root/assets/icon/Fax.icns" "$app/Contents/Resources/Fax.icns"
 cat > "$app/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -71,7 +87,7 @@ cat > "$app/Contents/Info.plist" <<EOF
     <key>CFBundleVersion</key><string>${version%%-*}</string>
     <key>CFBundleIconFile</key><string>Fax</string>
     <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
-    <key>LSMinimumSystemVersion</key><string>13.0</string>
+    <key>LSMinimumSystemVersion</key><string>15.0</string>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSHumanReadableCopyright</key><string>Copyright David Höck. Apache License 2.0.</string>
     <key>CFBundleURLTypes</key>
@@ -106,6 +122,15 @@ cat > "$app/Contents/Info.plist" <<EOF
 </dict>
 </plist>
 EOF
+if [ -n "${FAX_GOOGLE_CLIENT_ID:-}" ]; then
+    # The app reads the client from its Info.plist. The values go through the environment, not the arguments.
+    python3 - "$app/Contents/Info.plist" <<'EOF'
+import os, plistlib, sys
+with open(sys.argv[1], "rb") as f: p = plistlib.load(f)
+p["FaxGoogleClientID"], p["FaxGoogleClientSecret"] = os.environ["FAX_GOOGLE_CLIENT_ID"], os.environ["FAX_GOOGLE_CLIENT_SECRET"]
+with open(sys.argv[1], "wb") as f: plistlib.dump(p, f)
+EOF
+fi
 plutil -lint "$app/Contents/Info.plist"
 
 if [ -n "${FAX_SIGN_IDENTITY:-}" ]; then

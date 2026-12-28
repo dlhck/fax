@@ -1,0 +1,217 @@
+/// The setup file (`.faxsetup`): a Google client, a Jev key, or both, in JSON. An organization
+/// gives the same credentials to its members with it. The file never holds a token, an account, a
+/// mail address or a path. A file from another person is hostile input, so the parse is strict.
+///
+/// Fax also reads the JSON file that Google Cloud gives for a new OAuth client.
+namespace fax.setup_file
+
+pub const EXTENSION: str = "faxsetup"
+/// The extension of the client file of Google Cloud.
+const GOOGLE_EXTENSION: str = "json"
+/// The largest file that Fax reads.
+pub const MAX_BYTES: u64 = 16 * 1024
+const VERSION: u64 = 1
+const MAX_ID: u64 = 256
+const MAX_SECRET: u64 = 256
+const MAX_KEY: u64 = 512
+const TOO_LARGE: str = "The file is larger than 16 kB."
+const NOT_SETUP: str = "The file is not a Fax setup file."
+const UNKNOWN_FIELD: str = "The file has a field that Fax does not know."
+const NOT_CLIENT: str = "The file is not the client file of Google Cloud."
+const NOT_READ: str = "Fax could not read the file."
+
+@derive(Eq, std.Json)
+pub struct Client { pub id: str, pub secret: str }
+
+@derive(Eq)
+pub struct SetupFile {
+    pub client: Option<Client> = .None
+    pub jev_key: Option<str> = .None
+}
+
+/// Why Fax refuses a file. The text never contains a value of the file or its path.
+@derive(Eq, Show)
+pub struct Problem { pub text: str }
+
+fn problem(text: str) -> Problem { Problem { text: text.clone() } }
+
+/// The client file of Google Cloud: `installed` for a desktop app, `web` for a web application.
+/// Google can add fields, so an unknown field is not an error.
+@derive(std.Json)
+struct Google { installed: Option<GoogleClient> = .None, web: Option<std.json.Value> = .None }
+@derive(std.Json)
+struct GoogleClient { client_id: str, client_secret: Option<str> = .None }
+
+/// Parses the client file of Google Cloud.
+pub fn parse_google(bytes: [u8]) -> SetupFile fails { Problem } {
+    if bytes.len > MAX_BYTES { fail problem(TOO_LARGE) }
+    let decoded: Option<Google> = try std.json.decode_bytes<Google>(bytes)
+    let .Some(file) = decoded else { fail problem(NOT_CLIENT) }
+    let .Some(client) = file.installed else {
+        if file.web is .None { fail problem(NOT_CLIENT) }
+        fail problem("The client is not a desktop app. Create a client of the type Desktop app.")
+    }
+    let .Some(secret) = client.client_secret else {
+        fail problem("The file has no client secret. Google gives the secret only when you create the client. Create a new client and download its file.")
+    }
+    SetupFile { client: .Some(checked(client.client_id, secret)?) }
+}
+
+/// The client, when its ID and its secret have the form of Google.
+fn checked(id: str, secret: str) -> Client fails { Problem } {
+    if id.len() > MAX_ID { fail problem("The client ID in the file is too long.") }
+    if !is_client_id(id) { fail problem("The client ID in the file is not the ID of a Google OAuth client.") }
+    if secret.len() > MAX_SECRET { fail problem("The client secret in the file is too long.") }
+    if !is_token(secret) { fail problem("The client secret in the file has characters that a secret cannot have.") }
+    Client { id: id.clone(), secret: secret.clone() }
+}
+
+fn text_of(v: std.json.Value) -> str fails { Problem } {
+    let .Some(text) = v.as_str() else { fail problem(NOT_SETUP) }
+    text.clone()
+}
+
+/// The members of an object. A field that comes two times is an error.
+fn members(v: std.json.Value) -> Vec<(str, std.json.Value)> fails { Problem } {
+    let .Object { keys, values } = v else { fail problem(NOT_SETUP) }
+    let out: Vec<(str, std.json.Value)> = []
+    for i in 0..keys.len() {
+        for old in out { if old.0 == keys[i] { fail problem(NOT_SETUP) } }
+        out.push((keys[i].clone(), values[i].clone()))
+    }
+    out
+}
+
+fn raw_client(v: std.json.Value) -> Client fails { Problem } {
+    let id: Option<str> = .None
+    let secret: Option<str> = .None
+    for (key, value) in members(v)? {
+        match key {
+            "id" => id = .Some(text_of(value)?),
+            "secret" => secret = .Some(text_of(value)?),
+            _ => fail problem(UNKNOWN_FIELD),
+        }
+    }
+    let .Some(i) = id else { fail problem(NOT_SETUP) }
+    let .Some(s) = secret else { fail problem(NOT_SETUP) }
+    Client { id: i.clone(), secret: s.clone() }
+}
+
+/// Parses a setup file.
+pub fn parse(bytes: [u8]) -> SetupFile fails { Problem } {
+    if bytes.len > MAX_BYTES { fail problem(TOO_LARGE) }
+    let decoded: Option<std.json.Value> = try std.json.Value.parse_bytes(bytes)
+    let .Some(root) = decoded else { fail problem(NOT_SETUP) }
+    let version: Option<u64> = .None
+    let client: Option<Client> = .None
+    let jev_key: Option<str> = .None
+    for (key, value) in members(root)? {
+        match key {
+            "version" => {
+                version = value.as_u64()
+                if version is .None { fail problem(NOT_SETUP) }
+            }
+            "google_client" => if !value.is_null() { client = .Some(raw_client(value)?) },
+            "jev_key" => if !value.is_null() { jev_key = .Some(text_of(value)?) },
+            _ => fail problem(UNKNOWN_FIELD),
+        }
+    }
+    let .Some(number) = version else { fail problem(NOT_SETUP) }
+    if number > 0xffff_ffff { fail problem(NOT_SETUP) }
+    if number != VERSION { fail Problem { text: "The file has format version $number. This Fax reads version $VERSION." } }
+    if client is .None && jev_key is .None { fail problem("The file has no Google client and no Jev key.") }
+    let out = SetupFile { jev_key: jev_key.clone() }
+    if client is .Some(c) { out.client = .Some(checked(c.id, c.secret)?) }
+    if jev_key is .Some(k) {
+        if k.len() > MAX_KEY { fail problem("The Jev key in the file is too long.") }
+        if !is_token(k) { fail problem("The Jev key in the file has characters that a key cannot have.") }
+    }
+    out
+}
+
+/// Visible ASCII characters only: no space, no control character.
+fn is_token(value: str) -> bool {
+    for i in 0..value.len() { if value.byte(i) <= ' ' || value.byte(i) > '~' { return false } }
+    !value.is_empty()
+}
+
+/// Whether `id` has the form of the client ID of a Google OAuth client: digits, a dash, a label,
+/// then the domain of Google for client IDs. The domain is in parts, so that the binary does not
+/// contain a client ID.
+pub fn is_client_id(id: str) -> bool {
+    let .Some((number, rest)) = fax.text.split_once(id, "-") else { return false }
+    let labels: Vec<str> = []
+    for label in rest.split(".") { labels.push(label.clone()) }
+    if labels.len() != 4 || labels[1] != "apps" || labels[2] != "googleusercontent" || labels[3] != "com" { return false }
+    let label = labels[0]
+    for i in 0..number.len() { if !fax.text.is_digit(number.byte(i)) { return false } }
+    for i in 0..label.len() {
+        let b = label.byte(i)
+        if !fax.text.is_digit(b) && !(b >= 'a' && b <= 'z') { return false }
+    }
+    !number.is_empty() && !label.is_empty()
+}
+
+@derive(std.Json)
+struct Raw {
+    version: u64
+    @std.Json(omit_empty: true)
+    google_client: Option<Client> = .None
+    @std.Json(omit_empty: true)
+    jev_key: Option<str> = .None
+}
+
+/// The JSON text of the file.
+pub fn to_json(file: SetupFile) -> str {
+    let raw = Raw { version: VERSION, google_client: file.client.clone(), jev_key: file.jev_key.clone() }
+    "${std.json.encode_pretty(raw)}\n"
+}
+
+/// True for the client file of Google Cloud, by its extension.
+pub fn is_google(path: str) -> bool { (std.path.extension(path) ?? "") == GOOGLE_EXTENSION }
+
+/// Reads the setup file or the client file of Google Cloud at `path`. The extension tells which.
+pub fn read(path: str) -> SetupFile needs { std.sys.Fs } fails { Problem } {
+    let google = is_google(path)
+    if !google && (std.path.extension(path) ?? "") != EXTENSION { fail problem("Choose the JSON file of Google Cloud or a .faxsetup file.") }
+    let stat: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    let .Some(s) = stat else { fail problem(NOT_READ) }
+    if !(s.kind is .File) { fail problem(NOT_READ) }
+    if s.len > MAX_BYTES { fail problem(TOO_LARGE) }
+    let bytes: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded(path, MAX_BYTES)
+    let .Some(b) = bytes else { fail problem(NOT_READ) }
+    if google { parse_google(b.view_of())? } else { parse(b.view_of())? }
+}
+
+/// Writes the file to `path`. Only the user can read it (mode 0600). The new file replaces the old
+/// one in one step and never writes through a symbolic link.
+pub fn write(path: str, file: SetupFile) needs { std.sys.Fs } fails { Problem } {
+    let written = try fax.os.write_private(path, std.bytes.of_str(to_json(file)))
+    if written is .Err(e) {
+        try { let _ = std.sys.Fs.remove("$path.new")? } catch { _ => {} }
+        fail Problem { text: "Fax could not write the file (${e.kind.message()})." }
+    }
+}
+
+/// The last 4 characters of a secret, after dots. A secret with less than 12 characters shows no
+/// character.
+pub fn mask(secret: str) -> str {
+    let count = fax.text.char_count(secret)
+    let out: str = "••••"
+    if count < 12 { return out }
+    let at: u64 = 0
+    for c in secret.chars() {
+        if at >= count - 4 { out.push_scalar(c) }
+        at += 1
+    }
+    out
+}
+
+/// The path of a `file:` URL, or `.None` for another URL.
+pub fn file_path(url: str) -> Option<str> {
+    let rest = fax.text.strip_prefix(url, "file://")?
+    let path = fax.text.strip_prefix(rest, "localhost") ?? rest
+    if !path.starts_with("/") { return .None }
+    let text: Option<str> = try std.text.from_utf8_slice(fax.text.percent_bytes(path).view_of())
+    text
+}

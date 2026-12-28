@@ -1,0 +1,552 @@
+/// The local part of the search palette (`⌘K`): a word index of the threads that the app has in
+/// memory, and a matcher for a query. Each word of a query must be the start of a word in the
+/// sender, the subject or the text of a thread, without case and without diacritics. The operators
+/// that local data can answer filter the threads. A query with another operator is for Gmail only.
+namespace fax.local_search
+
+/// The most local results that the palette shows.
+pub const LIMIT: u64 = 30
+/// The tier of a result that only Gmail found. It comes after each local tier.
+pub const GMAIL: u8 = 3
+/// The most values that a completion of an operator shows.
+const SUGGESTIONS: u64 = 5
+
+/// An operator that the local search and Gmail both accept: the text that a completion puts into
+/// the field, what the operator does, and an example.
+pub struct Operator { pub insert: str, pub detail: str, pub example: str = "" }
+
+pub const OPERATORS: [Operator; 10] = [
+    Operator { insert: "from:", detail: "Sender", example: "from:anna" },
+    Operator { insert: "to:", detail: "Recipient", example: "to:ben" },
+    Operator { insert: "subject:", detail: "Word in the subject", example: "subject:invoice" },
+    Operator { insert: "has:attachment", detail: "Has a file" },
+    Operator { insert: "is:unread", detail: "Not read" },
+    Operator { insert: "is:starred", detail: "Starred" },
+    Operator { insert: "label:", detail: "Label", example: "label:clients" },
+    Operator { insert: "in:", detail: "Inbox, sent, drafts, spam, trash or anywhere", example: "in:sent" },
+    Operator { insert: "after:", detail: "On or after a date", example: "after:2026/01/01" },
+    Operator { insert: "before:", detail: "Before a date", example: "before:2026/02/01" },
+]
+/// The values of `in:` that a completion shows.
+const PLACES: [str; 7] = ["inbox", "sent", "starred", "drafts", "spam", "trash", "anywhere"]
+
+/// The Latin letters with a diacritic, in lower case, after their plain letter.
+const LETTERS: [(str, str); 23] = [
+    ("a", "àáâãäåāăą"), ("c", "çćĉċč"), ("d", "ďđð"), ("e", "èéêëēĕėęě"), ("g", "ĝğġģ"), ("h", "ĥħ"),
+    ("i", "ìíîïĩīĭįı"), ("j", "ĵ"), ("k", "ķ"), ("l", "ĺļľŀł"), ("n", "ñńņň"), ("o", "òóôõöøōŏő"), ("r", "ŕŗř"),
+    ("s", "śŝşšș"), ("t", "ţťŧț"), ("u", "ùúûüũūŭůűų"), ("w", "ŵ"), ("y", "ýÿŷ"), ("z", "źżž"),
+    ("ss", "ß"), ("ae", "æ"), ("oe", "œ"), ("th", "þ")
+]
+
+/// The plain letters of `c`, a character in lower case. `.None` for a character that stays.
+priv fn plain(c: u32) -> Option<str> {
+    if is_mark(c) { return .Some("") }
+    // The letters of the table are between `ß` and `ț`.
+    if c < 0xdf || c > 0x21b { return .None }
+    for (letters, marked) in LETTERS {
+        for m in marked.chars() { if m == c { return .Some(letters.clone()) } }
+    }
+    .None
+}
+
+priv fn is_mark(c: u32) -> bool { c >= 0x300 && c <= 0x36f }
+
+/// Lower case without diacritics, for the Latin letters. A combining mark is removed.
+pub fn fold(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let at: u64 = 0
+    while at < text.len() {
+        let b = text.byte(at)
+        if b < 128 {
+            out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+            at += 1
+            continue
+        }
+        let end = at + std.text.scalar_len(b)
+        let letter = std.text.lower(text[at..end])
+        at = end
+        match plain(std.text.scalar_at(letter, 0)) {
+            .Some(letters) => out.push_str(letters)
+            .None => out.push_str(letter)
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn is_word(s: str, at: u64) -> bool {
+    let b = s.byte(at)
+    if b < 128 { return fax.text.is_alnum(b) }
+    std.text.is_alphanumeric(std.text.Char(std.text.scalar_at(s, at)))
+}
+
+/// The folded words of a text: the runs of letters and digits.
+pub fn words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    add_words(mut out, text)
+    out
+}
+
+priv fn add_words(mut out: Vec<str>, text: str) {
+    let s = fold(text)
+    let start: u64 = 0
+    let at: u64 = 0
+    while at < s.len() {
+        let next = at + std.text.scalar_len(s.byte(at))
+        if !is_word(s, at) {
+            if start < at { out.push(s[start..at].clone()) }
+            start = next
+        }
+        at = next
+    }
+    if start < at { out.push(s[start..at].clone()) }
+}
+
+/// A label name as `label:` writes it: folded, with `-` between the words.
+priv fn slug(name: str) -> str { std.text.join(words(name), "-") }
+
+/// A query of the palette.
+pub struct Query {
+    /// The free words.
+    pub words: Vec<str> = []
+    pub from: Vec<str> = []
+    to: Vec<str> = []
+    pub subject: Vec<str> = []
+    unread: bool = false
+    starred: bool = false
+    attachment: bool = false
+    /// `label:` names, as `slug` gives them.
+    labels: Vec<str> = []
+    /// The label ids of `in:`.
+    places: Vec<str> = []
+    /// The query names spam, trash or `in:anywhere`, so these threads count.
+    spam_trash: bool = false
+    /// `after:` and `before:`, in milliseconds: the start of the day in local time.
+    after: Option<i64> = .None
+    before: Option<i64> = .None
+    /// The operators that the local search applies, as the key and the value.
+    pub tokens: Vec<(str, str)> = []
+    /// The query has a part that local data cannot answer.
+    pub gmail_only: bool = false
+}
+
+/// The key and the value of a term with an operator.
+priv fn operator_of(term: str) -> Option<(str, str)> {
+    let (key, value) = fax.text.split_once(term, ":")?
+    if key.is_empty() { return .None }
+    for i in 0..key.len() {
+        if !fax.text.is_alpha(key.byte(i)) && key.byte(i) != '_' { return .None }
+    }
+    .Some((fax.text.lower(key), value))
+}
+
+pub fn Query.parse(text: str) -> Query needs { std.sys.Clock } {
+    let q = Query {}
+    for place in fax.gmail.query_places(text) {
+        if fax.text.one_of(place, ["spam", "trash", "anywhere"]) { q.spam_trash = true }
+    }
+    for term in std.text.split_whitespace(text) {
+        let exact = term.starts_with("-") || term == "OR" || term == "AND"
+        for sign in ["\"", "(", ")", "{", "}"] { if term.contains(sign) { exact = true } }
+        if exact {
+            q.gmail_only = true
+            continue
+        }
+        let .Some(operator) = operator_of(term) else {
+            add_words(mut q.words, term)
+            continue
+        }
+        let (key, value) = operator
+        // An operator without a value is still being typed.
+        if value.is_empty() { continue }
+        if !q.add(key, value) { q.gmail_only = true }
+        if !q.gmail_only { q.tokens.push((key, value)) }
+    }
+    q
+}
+
+/// Adds the filter of an operator. False when local data cannot answer it.
+priv fn Query.add(mut q: Query, key: str, value: str) -> bool needs { std.sys.Clock } {
+    let lower = fax.text.lower_all(value)
+    if key == "from" && lower != "me" {
+        add_words(mut q.from, value)
+    } else if key == "to" && lower != "me" {
+        add_words(mut q.to, value)
+    } else if key == "subject" {
+        add_words(mut q.subject, value)
+    } else if key == "is" && lower == "unread" {
+        q.unread = true
+    } else if key == "is" && lower == "starred" {
+        q.starred = true
+    } else if key == "has" && lower == "attachment" {
+        q.attachment = true
+    } else if key == "label" {
+        q.labels.push(slug(value))
+    } else if key == "in" && lower == "anywhere" {
+        return true
+    } else if key == "in" {
+        let .Some(label) = place_label(lower) else { return false }
+        q.places.push(label)
+    } else if key == "after" {
+        let .Some(time) = day_start(lower) else { return false }
+        if q.after is .Some(t) { if t > time { time = t } }
+        q.after = .Some(time)
+    } else if key == "before" {
+        let .Some(time) = day_start(lower) else { return false }
+        if q.before is .Some(t) { if t < time { time = t } }
+        q.before = .Some(time)
+    } else {
+        return false
+    }
+    true
+}
+
+/// The query asks for nothing yet.
+pub fn Query.is_empty(q: Query) -> bool {
+    q.words.is_empty() && q.from.is_empty() && q.to.is_empty() && q.subject.is_empty() && q.labels.is_empty() && q.places.is_empty()
+        && !q.unread && !q.starred && !q.attachment && q.after is .None && q.before is .None && !q.gmail_only
+}
+
+/// The number of 1 to `most` digits.
+priv fn digits(s: str, most: u64) -> Option<i64> {
+    if s.is_empty() || s.len() > most { return .None }
+    let n: i64 = 0
+    for i in 0..s.len() {
+        if !fax.text.is_digit(s.byte(i)) { return .None }
+        n = n * 10 + (s.byte(i) - '0').to_i64()
+    }
+    .Some(n)
+}
+
+/// The start of the day `date` (`2026/01/31` or `2026-01-31`) in local time, in milliseconds.
+/// Gmail takes other forms too: these are for Gmail only.
+fn day_start(date: str) -> Option<i64> needs { std.sys.Clock } {
+    let parts = date.split(if date.contains("/") { "/" } else { "-" })
+    if parts.len() != 3 { return .None }
+    let year = digits(parts[0], 4)?
+    let month = digits(parts[1], 2)?
+    let day = digits(parts[2], 2)?
+    // The constructors of a month and a day trap for a number that is out of range.
+    if month < 1 || month > 12 || day < 1 || day > 31 { return .None }
+    let valid: Option<std.time.Date> = try std.time.date(year.to_i32(), std.time.Month(month.to_u8()), std.time.Day(day.to_u8()))
+    let midnight = std.time.days_from_civil(valid?) * 86_400
+    // The offset of the zone can change on this day. The first time that shows midnight counts.
+    let first: Option<i64> = .None
+    for near in [midnight - 86_400, midnight + 86_400] {
+        let offset = offset_at(near)?
+        let time = midnight - offset
+        if offset_at(time)? != offset { continue }
+        if first is .Some(t) { if t <= time { continue } }
+        first = .Some(time)
+    }
+    .Some(first? * 1000)
+}
+
+/// The seconds that local time is ahead of UTC at `time`, in Unix seconds.
+priv fn offset_at(time: i64) -> Option<i64> needs { std.sys.Clock } {
+    // A time outside the range of the clock has no offset.
+    if time < -9_000_000_000 || time > 9_000_000_000 { return .None }
+    let offset: Option<i64> = try std.sys.Clock.zone_offset(std.time.Timestamp { ns: time * 1_000_000_000 })
+    offset
+}
+
+/// The label id of a place of `in:`.
+priv fn place_label(place: str) -> Option<str> {
+    if place == "inbox" { return .Some(fax.gmail.INBOX) }
+    if place == "sent" { return .Some("SENT") }
+    if place == "starred" { return .Some(fax.gmail.STARRED) }
+    if place == "draft" || place == "drafts" { return .Some(fax.gmail.DRAFT) }
+    if place == "spam" { return .Some(fax.gmail.SPAM) }
+    if place == "trash" { return .Some(fax.gmail.TRASH) }
+    .None
+}
+
+/// A thread of the index. Each list of words is sorted and has no duplicates.
+priv struct Entry {
+    id: str
+    date: i64
+    /// The dates of the messages.
+    dates: Vec<i64>
+    unread: bool
+    starred: bool
+    attachment: bool
+    label_ids: Vec<str>
+    label_names: Vec<str>
+    sender: Vec<str>
+    to: Vec<str>
+    subject: Vec<str>
+    /// The snippets and the bodies that are loaded.
+    text: Vec<str>
+}
+
+priv fn sort_words(mut list: Vec<str>) {
+    list.sort_unstable()
+    list.dedup()
+}
+
+/// A word of `list` starts with `prefix`. The sorted order puts such words together, right at or
+/// after the place of `prefix`.
+priv fn has_prefix(list: Vec<str>, prefix: str) -> bool {
+    let low: u64 = 0
+    let high = list.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if list[middle].cmp(prefix) is .Less { low = middle + 1 } else { high = middle }
+    }
+    low < list.len() && list[low].starts_with(prefix)
+}
+
+priv fn each_has_prefix(list: Vec<str>, prefixes: Vec<str>) -> bool {
+    for p in prefixes { if !has_prefix(list, p) { return false } }
+    true
+}
+
+priv fn entry_of(t: fax.gmail.Thread, label_names: Map<str, str>) -> Entry {
+    let e = Entry {
+        id: t.id.clone(), date: t.last().date, dates: [], unread: t.unread(), starred: t.starred(), attachment: t.has_attachment()
+        label_ids: [], label_names: [], sender: [], to: [], subject: [], text: []
+    }
+    for m in t.messages {
+        e.dates.push(m.date)
+        add_words(mut e.sender, m.from_name)
+        add_words(mut e.sender, m.from_email)
+        add_words(mut e.to, m.to)
+        add_words(mut e.to, m.cc)
+        add_words(mut e.subject, m.subject)
+        add_words(mut e.text, m.snippet)
+        add_words(mut e.text, m.body)
+        for label in m.label_ids { e.label_ids.push(label.clone()) }
+    }
+    sort_words(mut e.label_ids)
+    for id in e.label_ids {
+        match label_names.get_view(id) {
+            .Some(name) => e.label_names.push(slug(name))
+            .None => e.label_names.push(slug(id))
+        }
+    }
+    sort_words(mut e.sender)
+    sort_words(mut e.to)
+    sort_words(mut e.subject)
+    sort_words(mut e.text)
+    e
+}
+
+/// The tier of the thread for `q`, or `.None` when it does not match. The tier is the worst field
+/// that a free word matches: 0 for the sender, 1 for the subject, 2 for the text.
+priv fn Entry.tier(e: Entry, q: Query) -> Option<u8> {
+    if !q.spam_trash && (fax.gmail.contains(e.label_ids, fax.gmail.SPAM) || fax.gmail.contains(e.label_ids, fax.gmail.TRASH)) { return .None }
+    if (q.unread && !e.unread) || (q.starred && !e.starred) || (q.attachment && !e.attachment) { return .None }
+    for place in q.places { if !fax.gmail.contains(e.label_ids, place) { return .None } }
+    for name in q.labels { if !fax.gmail.contains(e.label_names, name) { return .None } }
+    if !each_has_prefix(e.sender, q.from) || !each_has_prefix(e.to, q.to) || !each_has_prefix(e.subject, q.subject) { return .None }
+    if !e.in_time(q) { return .None }
+    let tier: u8 = 0
+    for word in q.words {
+        let field: u8 = if has_prefix(e.sender, word) { 0 } else if has_prefix(e.subject, word) { 1 } else if has_prefix(e.text, word) { 2 } else { return .None }
+        if field > tier { tier = field }
+    }
+    .Some(tier)
+}
+
+/// One message is in the time of the query.
+priv fn Entry.in_time(e: Entry, q: Query) -> bool {
+    for date in e.dates {
+        let late = match q.after { .Some(after) => date >= after, .None => true }
+        let early = match q.before { .Some(before) => date < before, .None => true }
+        if late && early { return true }
+    }
+    false
+}
+
+/// A result row: a thread and its rank.
+@derive(Eq, Show)
+pub struct Hit {
+    pub id: str
+    pub tier: u8
+    pub date: i64
+}
+
+priv struct Person {
+    name: str
+    email: str
+    /// The sorted words of the name and of the address.
+    words: Vec<str>
+}
+
+/// The words of the threads in memory. The palette makes it when it opens, so a key press reads
+/// only the index.
+pub struct Index {
+    entries: Vec<Entry> = []
+    /// The senders, once for each address, for the values of `from:` and `to:`.
+    people: Vec<Person> = []
+    /// The user labels, as `label:` writes them.
+    labels: Vec<str> = []
+}
+
+/// The index of `threads`. `label_names` gives the name of a label id. A label without a name has
+/// its id as the name, as `INBOX`.
+pub fn Index.new(threads: Vec<fax.gmail.Thread>, label_names: Map<str, str>) -> Index {
+    let index = Index {}
+    for name in label_names.values_view() { index.labels.push(slug(name)) }
+    sort_words(mut index.labels)
+    let seen: Map<str, bool> = Map.new()
+    for t in threads {
+        for m in t.messages {
+            if m.from_email.is_empty() { continue }
+            let key = fax.text.lower_all(m.from_email)
+            if seen.get_view(key) is .Some(_) { continue }
+            seen.put(key, true)
+            let person = Person { name: m.from_name.clone(), email: m.from_email.clone(), words: [] }
+            add_words(mut person.words, m.from_name)
+            add_words(mut person.words, m.from_email)
+            sort_words(mut person.words)
+            index.people.push(person)
+        }
+        index.entries.push(entry_of(t, label_names))
+    }
+    index
+}
+
+/// The threads that match, the best tier first, then the newest. At most `LIMIT`.
+pub fn Index.search(index: Index, q: Query) -> Vec<Hit> {
+    let hits: Vec<Hit> = []
+    if q.is_empty() || q.gmail_only { return hits }
+    for e in index.entries {
+        if e.tier(q) is .Some(tier) { hits.push(Hit { id: e.id.clone(), tier, date: e.date }) }
+    }
+    hits.sort_by { a, b => if a.tier != b.tier { a.tier.cmp(b.tier) } else { b.date.cmp(a.date) } }
+    hits.truncate(LIMIT)
+    hits
+}
+
+/// A row that completes the last word of the query.
+@derive(Eq, Show)
+pub struct Completion {
+    /// The text that replaces the last word.
+    pub insert: str
+    /// What the operator does, or the name of a sender.
+    pub detail: str = ""
+    pub example: str = ""
+}
+
+priv fn completion(o: Operator) -> Completion { Completion { insert: o.insert.clone(), detail: o.detail.clone(), example: o.example.clone() } }
+
+/// The completions of the last word of `value`, the text of the field. An empty field gives each
+/// operator. A word that starts the name of an operator gives the operator, and an operator gives
+/// the values that start with its value: the senders for `from:` and `to:`, the user labels for
+/// `label:`.
+pub fn complete(value: str, index: Index) -> Vec<Completion> {
+    let out: Vec<Completion> = []
+    if value.trim().is_empty() {
+        for o in OPERATORS { out.push(completion(o)) }
+        return out
+    }
+    let last = fax.text.lower_all(value[last_word(value)..])
+    if last.is_empty() { return out }
+    let .Some(pair) = fax.text.split_once(last, ":") else {
+        if fax.text.char_count(last) < 2 { return out }
+        for o in OPERATORS { if o.insert.starts_with(last) && o.insert != last { out.push(completion(o)) } }
+        return out
+    }
+    let (key, part) = pair
+    if key == "from" || key == "to" {
+        let wanted = words(part)
+        for p in index.people {
+            if each_has_prefix(p.words, wanted) { out.push(Completion { insert: "$key:${p.email} ", detail: p.name.clone() }) }
+        }
+    } else if key == "label" {
+        add_values(mut out, key, slug(part), index.labels)
+    } else if key == "in" {
+        add_values(mut out, key, part, PLACES)
+    } else if key == "is" {
+        add_values(mut out, key, part, ["unread", "starred"])
+    } else if key == "has" {
+        add_values(mut out, key, part, ["attachment"])
+    }
+    out.retain { c => fax.text.trim_end_wide(c.insert) != last }
+    out.truncate(SUGGESTIONS)
+    out
+}
+
+/// Adds the values of the operator `key` that start with `part`.
+priv fn add_values(mut out: Vec<Completion>, key: str, part: str, values: [str]) {
+    for v in values {
+        if v.starts_with(part) { out.push(Completion { insert: "$key:$v " }) }
+    }
+}
+
+/// The offset of the last word: after the last space.
+priv fn last_word(value: str) -> u64 {
+    let at = value.len()
+    while at > 0 {
+        let before = std.text.char_start_before(value, at)
+        if std.text.is_whitespace(std.text.Char(std.text.scalar_at(value, before))) { break }
+        at = before
+    }
+    at
+}
+
+/// `value` with its last word replaced by `insert`.
+pub fn apply(value: str, insert: str) -> str { "${value[0..last_word(value)]}$insert" }
+
+/// A range of bytes of a text.
+@derive(Copy, Eq, Show)
+pub struct Mark { pub start: u64, pub end: u64 }
+
+/// The ranges of the words of `text` that a word of `query` starts.
+pub fn marks(text: str, query: Vec<str>) -> Vec<Mark> {
+    let out: Vec<Mark> = []
+    if query.is_empty() { return out }
+    let start: u64 = 0
+    let at: u64 = 0
+    while at <= text.len() {
+        let inside = at < text.len() && (is_word(text, at) || is_mark(std.text.scalar_at(text, at)))
+        let next = if at < text.len() { at + std.text.scalar_len(text.byte(at)) } else { at + 1 }
+        if !inside {
+            if start < at { if starts_with_one(fold(text[start..at]), query) { out.push(Mark { start, end: at }) } }
+            start = next
+        }
+        at = next
+    }
+    out
+}
+
+priv fn starts_with_one(word: str, query: Vec<str>) -> bool {
+    for q in query { if word.starts_with(q) { return true } }
+    false
+}
+
+priv fn has_hit(rows: Vec<Hit>, id: str) -> bool {
+    for row in rows { if row.id == id { return true } }
+    false
+}
+
+/// Adds the results of Gmail to the rows. A thread that a row has already shows once. The new rows
+/// go after the local rows, newest first, so no row moves: the row at each index stays where it
+/// is, and the selected row stays under the cursor.
+pub fn merge(mut rows: Vec<Hit>, gmail: Vec<Hit>) {
+    let new: Vec<Hit> = []
+    for hit in gmail { if !has_hit(rows, hit.id) { new.push(hit.clone()) } }
+    new.sort_by { a, b => b.date.cmp(a.date) }
+    new.dedup_by { a, b => a.id == b.id }
+    for hit in new { rows.push(hit.clone()) }
+}
+
+/// The line of the thread that shows the first free word, from the newest message: a snippet
+/// first, then a line of a body. Without a match, the snippet of the newest message.
+pub fn excerpt(t: fax.gmail.Thread, q: Query) -> str {
+    let i = t.messages.len()
+    while i > 0 {
+        i -= 1
+        if shows(t.messages[i].snippet, q) { return t.messages[i].snippet.trim() }
+        for line in std.text.lines(t.messages[i].body) {
+            if shows(line, q) { return line.trim() }
+        }
+    }
+    t.last().snippet.clone()
+}
+
+/// A word of the line starts with a free word.
+priv fn shows(line: str, q: Query) -> bool {
+    for word in words(line) { if starts_with_one(word, q.words) { return true } }
+    false
+}

@@ -1,0 +1,89 @@
+namespace fax.templates
+
+fn names(t: Templates) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in t.items { out.push(item.name.clone()) }
+    out
+}
+
+fn template(name: str, body: str) -> Template { Template { name: name.clone(), body: body.clone() } }
+
+fn refused(text: str) -> Problem { Problem { text: text.clone() } }
+
+bundle Memory = { std.sys.MemFs, std.sys.Stdio.Null }
+
+test "saves with mode 0600 and loads in the order of the names" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null } {
+        let dir = std.r#test.TempDir.with_prefix("fax-templates")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = std.path.join(dir.path(), "data/templates.json")
+        let store = load(file)
+        assert store.items.is_empty()
+        store.add("Thanks", "", "Thanks, **Ann**.")?
+        store.add("  away  ", "", "I am away until Monday.")?
+        assert names(store) == ["away", "Thanks"]
+        assert (std.sys.Fs.stat(file)?).mode & 0o777 == 0o600
+        assert !std.sys.Fs.exists("$file.new")?
+
+        let loaded = load(file)
+        assert loaded.get(1) == .Some(template("Thanks", "Thanks, **Ann**."))
+        loaded.rename(1, "Zebra")?
+        loaded.remove(0)?
+        assert names(load(file)) == ["Zebra"]
+    }
+}
+
+test "loads a file without subjects and keeps its format" {
+    provide { Memory } {
+        let file = "/data/templates.json"
+        std.sys.Fs.make_dir_all("/data")?
+        std.sys.Fs.write(file, std.bytes.of_str("[{ \"name\": \"Thanks\", \"body\": \"Thanks.\" }]"))?
+        let store = load(file)
+        assert store.get(0) == .Some(template("Thanks", "Thanks."))
+        store.add("Invoice", "  Invoice 2318 is due  ", "Due on Friday.")?
+        store.add("Away", " ", "I am away.")?
+        // A template without a subject has no "subject" key, as in the old format.
+        let json = std.json.Value.parse(std.sys.Fs.read_text(file)?)?
+        assert json.at_view(0) is .Some(first) && first.encode() == "{\"name\":\"Away\",\"body\":\"I am away.\"}"
+        assert json.at_view(2) is .Some(last) && last.encode() == "{\"name\":\"Thanks\",\"body\":\"Thanks.\"}"
+        let loaded = load(file)
+        assert loaded.get(1) is .Some(invoice) && invoice.subject == "Invoice 2318 is due"
+        assert loaded.get(2) is .Some(thanks) && thanks.subject == ""
+    }
+}
+
+test "refuses empty and taken names and an empty body" {
+    provide { Memory } {
+        let store = with([template("Thanks", "Thanks.")])
+        assert (try store.add(" ", "", "x")) == .Err(refused("Type a name"))
+        assert (try store.add("thanks", "", "x")) == .Err(refused("A template has this name"))
+        assert (try store.add(std.text.repeat("n", 101), "", "x")) == .Err(refused("The name is longer than 100 characters"))
+        assert (try store.add("Empty", "Subject", " \n ")) == .Err(refused("The message has no text to save"))
+        // A template can keep its own name in another case.
+        store.rename(0, "THANKS")?
+        assert names(store) == ["THANKS"]
+    }
+}
+
+test "a broken file stays as it is" {
+    provide { Memory } {
+        let file = "/data/templates.json"
+        std.sys.Fs.make_dir_all("/data")?
+        std.sys.Fs.write(file, std.bytes.of_str("{ not json"))?
+        let store = load(file)
+        assert store.items.is_empty()
+        assert (try store.add("Thanks", "", "Thanks.")) is .Err(_)
+        assert std.sys.Fs.read_text(file)? == "{ not json"
+        // The change stays in memory.
+        assert names(store) == ["Thanks"]
+    }
+}
+
+test "the filter matches names in any case" {
+    let store = with([template("Out of office", "x"), template("Invoice reminder", "x"), template("Thanks", "x")])
+    assert names(store) == ["Invoice reminder", "Out of office", "Thanks"]
+    assert store.matching("") == [0, 1, 2]
+    assert store.matching(" OF") == [1]
+    assert store.matching("in") == [0]
+    assert store.matching("zz").is_empty()
+}

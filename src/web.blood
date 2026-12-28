@@ -1,0 +1,69 @@
+/// The page of the open thread and the native web view that shows it (`web_mac.m`).
+namespace fax.web
+
+/// The web view, the icons and the appearance of macOS.
+pub extern service Web {
+    /// Call it before the first window opens. In a capture, the app then never takes the focus.
+    fn guard() = "fax_web_guard"
+    fn install_icons() = "fax_icons_install"
+    fn attach(host: u64) -> u64 = "fax_web_attach"
+    fn place(x: f32, y: f32, w: f32, h: f32) = "fax_web_place"
+    fn hide() = "fax_web_hide"
+    /// 1 when the page is on the screen.
+    fn drawn() -> u32 = "fax_web_drawn"
+    /// Take an image of the page. `still_width` is 0 when there is none.
+    fn take_still() = "fax_web_take_still"
+    fn still_width() -> u32 = "fax_web_still_width"
+    fn still_height() -> u32 = "fax_web_still_height"
+    /// Copy the pixels, 4 bytes each, and forget the image.
+    fn still_copy(mut out: [u8]) = "fax_web_still_copy"
+    /// `keep` is 1 when the page shows the same thread as before, so it keeps its scroll place.
+    fn load(html: [u8], keep: u32) = "fax_web_load"
+    /// The next page shows the element with this id at the top.
+    fn anchor(id: [u8]) = "fax_web_anchor"
+    fn force_look(dark: u32) = "fax_web_force_look"
+    fn dark() -> u32 = "fax_web_dark"
+    /// The size of the oldest link that the user clicked, or 0.
+    fn link_size() -> u64 = "fax_web_link_size"
+    fn link_take(mut out: [u8]) = "fax_web_link_take"
+}
+
+/// The link of the page that the user clicked.
+pub fn next_link() -> Option<str> needs { Web } {
+    let size = Web.link_size()
+    if size == 0 { return .None }
+    let bytes: Vec<u8> = Vec.filled(size, 0)
+    Web.link_take(mut bytes.items.slice_mut(0, size))
+    try std.text.from_utf8_slice(bytes)
+}
+
+fn colors(p: fax.theme.Palette) -> fax.mail_html.Colors {
+    fax.mail_html.Colors {
+        panel: fax.theme.css(p.panel), text: fax.theme.css(p.text), text_secondary: fax.theme.css(p.text_secondary),
+        text_tertiary: fax.theme.css(p.text_tertiary), border: fax.theme.css(p.border), selected: fax.theme.css(p.selected),
+        scrollbar: fax.theme.css(p.scrollbar), hover: fax.theme.css(p.hover), destructive_text: fax.theme.css(p.destructive_text),
+    }
+}
+
+pub fn theme(scheme: fax.theme.Scheme) -> fax.mail_html.Theme {
+    let dark = fax.theme.palette(scheme, true)
+    fax.mail_html.Theme {
+        light: colors(fax.theme.palette(scheme, false)), dark: colors(dark), invert: "${scheme.invert()}",
+        mail_bg: fax.theme.css(scheme.dark_source(dark.panel)), mail_text: fax.theme.css(scheme.dark_source(dark.text_secondary)),
+    }
+}
+
+/// The page of the open thread, without remote images in demo mode and for spam, or `.None` when no thread is open.
+pub fn page(s: fax.app.State) -> Option<str> needs { std.sys.Clock } {
+    let t = fax.draft_ui.without_open_draft(s, s.thread()?)
+    let dates: std.Map<i64, str> = []
+    for m in t.messages { dates.insert(m.date, fax.dates.short(m.date, s.now)) }
+    let (quotes, recipients) = fax.fold.shown(s, t.id)
+    let look = fax.mail_html.Page {
+        token: s.token.clone(), me: if s.name.is_empty() { s.me.clone() } else { s.name.clone() }, address: s.me.clone(),
+        expanded: fax.fold.expanded(s, t), quotes, recipients,
+        theme: theme(s.palette().scheme()), end_row: !s.reply.open, inline: s.files.inline.clone(),
+        original_colors: fax.images_ui.original(s, t),
+    }
+    .Some(fax.mail_html.document(t, fax.images_ui.remote(s, t), { m => dates.get_cloned(m) ?? "" }, look))
+}

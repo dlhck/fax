@@ -1,0 +1,352 @@
+namespace fax.imap_idle
+
+/// One step of a scripted server.
+@derive(Eq, Show)
+enum Step {
+    /// Bytes from the server.
+    Data(Vec<u8>),
+    /// A read timeout. The clock goes on by this time.
+    Timeout(i64),
+    /// Bytes from the server after this time.
+    Late(i64, Vec<u8>),
+}
+
+struct World {
+    /// One script for each connect. At the end of a script, the connection closes. After the last
+    /// script, the connect fails and the test ends.
+    scripts: Vec<Vec<Step>> = []
+    steps: Vec<Step> = []
+    /// The tokens that `token` and `renew` give, in order.
+    tokens: Vec<str> = []
+    permitted: bool = true
+    /// The stop comes after this number of changes.
+    stop_after: Option<u32> = .None
+    /// The Mac sleeps for this time during the next wait of the client.
+    nap: i64 = 0
+    now: i64 = 1_800_000_000_000_000_000
+    changes: u32 = 0
+    stop: bool = false
+    events: Vec<Event> = []
+    sent: Vec<u8> = []
+    slept: i64 = 0
+    renewed: u64 = 0
+    connects: u64 = 0
+    /// Open connections. Each one must close.
+    open: i64 = 0
+}
+
+fn World.take(mut w: World) -> Read {
+    if w.steps.is_empty() { return .Closed }
+    let first = w.steps[0].clone()
+    w.steps = w.steps[1..w.steps.len()].to_vec()
+    match first {
+        .Timeout(time) => {
+            w.now += time
+            .Timeout
+        },
+        .Late(time, bytes) => {
+            w.now += time
+            .Data(bytes.clone())
+        },
+        .Data(bytes) => .Data(bytes.clone()),
+    }
+}
+
+/// What the tests see of the world.
+priv service Seen {
+    fn begin(start: World)
+    fn world() -> World
+}
+
+/// A fake server, the account, the app and the clock.
+priv layer Fake: Stream, Account, App, std.sys.Clock, Seen {
+    let state: std.sync.Shared<std.sync.Mutex<World>> = std.sync.Shared.new_mutex<World>(World {})
+    fn connect() fails { Broken } {
+        std.sync.Shared.with_mutex(state) { mut w =>
+            w.connects += 1
+            if w.scripts.is_empty() {
+                w.stop = true
+                fail Broken {}
+            }
+            w.steps = w.scripts[0].clone()
+            w.scripts = w.scripts[1..w.scripts.len()].to_vec()
+            w.open += 1
+        }
+    }
+    fn read() -> Read fails { Broken } { std.sync.Shared.with_mutex(state) { mut w => w.take() } }
+    fn write(bytes: [u8]) fails { Broken } { std.sync.Shared.with_mutex(state) { mut w => for b in bytes { w.sent.push(b) } } }
+    fn close() { std.sync.Shared.with_mutex(state) { mut w => w.open -= 1 } }
+
+    fn user() -> str { "ada@example.com" }
+    fn permitted() -> bool fails { fax.net.Error } { std.sync.Shared.with_mutex(state) { mut w => w.permitted } }
+    fn token() -> str fails { fax.net.Error } { std.sync.Shared.with_mutex(state) { mut w => w.tokens[0].clone() } }
+    fn renew(_refused: str) -> str fails { fax.net.Error } {
+        std.sync.Shared.with_mutex(state) { mut w =>
+            w.renewed += 1
+            w.tokens = w.tokens[1..w.tokens.len()].to_vec()
+            w.tokens[0].clone()
+        }
+    }
+
+    fn stopped() -> bool { std.sync.Shared.with_mutex(state) { mut w => w.stop } }
+    fn event(e: Event) {
+        std.sync.Shared.with_mutex(state) { mut w =>
+            w.events.push(e)
+            if e == .Change { w.changes += 1 }
+            if w.stop_after is .Some(limit) && w.changes >= limit { w.stop = true }
+        }
+    }
+
+    fn now() -> u64 { std.sync.Shared.with_mutex(state) { mut w => w.now.to_u64() } }
+    fn wall() -> std.time.Timestamp { std.sync.Shared.with_mutex(state) { mut w => std.time.Timestamp { ns: w.now } } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(d: std.time.Duration) {
+        std.sync.Shared.with_mutex(state) { mut w =>
+            w.slept += d.ns
+            w.now += d.ns + w.nap
+            w.nap = 0
+        }
+    }
+
+    fn begin(start: World) { std.sync.Shared.with_mutex(state) { mut w => w = start.clone() } }
+    fn world() -> World { std.sync.Shared.with_mutex(state) { mut w => w.clone() } }
+}
+
+fn data(text: str) -> Step { .Data(std.bytes.of_str(text)) }
+
+fn play(start: World) -> World {
+    provide { Fake, std.sys.Stdio.Null } {
+        Seen.begin(start)
+        run()
+        Seen.world()
+    }
+}
+
+/// The lines that the client sent.
+fn World.lines(w: World) -> Vec<str> {
+    let out: Vec<str> = []
+    let text = std.text.from_utf8_lossy(w.sent)
+    for line in (fax.text.strip_suffix(text, "\r\n") ?? text).split("\r\n") { out.push(line.clone()) }
+    out
+}
+
+fn auth_line(tag: str, token: str) -> str { "$tag AUTHENTICATE XOAUTH2 ${xoauth2("ada@example.com", token)}" }
+
+const GREETING: str = "* OK Gimap ready for requests from 192.0.2.1 x1mb\r\n"
+/// The challenge of Gmail after a refused token: base64 of
+/// `{"status":"401","schemes":"bearer","scope":"https://mail.google.com/"}`.
+const CHALLENGE: str = "+ eyJzdGF0dXMiOiI0MDEiLCJzY2hlbWVzIjoiYmVhcmVyIiwic2NvcGUiOiJodHRwczovL21haWwuZ29vZ2xlLmNvbS8ifQ==\r\n"
+const ON: Event = .State(.On)
+const CONNECTING: Event = .State(.Connecting)
+
+/// The steps to the first IDLE.
+fn idling() -> Vec<Step> { [data(GREETING), data("f1 OK\r\n"), data("f2 OK\r\n"), data("+ idling\r\n")] }
+
+test "the happy path signals a new message and logs out at the stop" {
+    let w = play(World {
+        tokens: ["token-1"], stop_after: .Some(1),
+        scripts: [[
+            data(GREETING),
+            data("* CAPABILITY IMAP4rev1 IDLE\r\nf1 OK ada@example.com authenticated (Success)\r\n"),
+            data("* FLAGS (\\Seen)\r\n* 12 EXISTS\r\n* 0 RECENT\r\n* OK [UIDVALIDITY 3] UIDs valid.\r\nf2 OK [READ-ONLY] INBOX selected. (Success)\r\n"),
+            data("+ idling\r\n"), .Timeout(STEP), data("* 13 EXISTS\r\n"), data("f3 OK IDLE terminated (Success)\r\n"),
+            data("* BYE LOGOUT Requested\r\nf4 OK 73 good day (Success)\r\n"),
+        ]],
+    })
+    assert w.events == [ON, .Change]
+    assert w.lines() == [auth_line("f1", "token-1"), "f2 EXAMINE INBOX", "f3 IDLE", "DONE", "f4 LOGOUT"]
+    assert w.slept == 0
+    assert w.connects == 1 && w.open == 0
+}
+
+test "the sign-in has the format of XOAUTH2" {
+    assert xoauth2("a@example.com", "t") == "dXNlcj1hQGV4YW1wbGUuY29tAWF1dGg9QmVhcmVyIHQBAQ=="
+}
+
+test "a refused token gets one new token, then the connection stays off" {
+    let w = play(World {
+        tokens: ["old", "new"],
+        scripts: [[
+            data(GREETING), data(CHALLENGE), data("f1 NO [AUTHENTICATIONFAILED] Invalid credentials (Failure)\r\n"),
+            data(CHALLENGE), data("f2 NO [AUTHENTICATIONFAILED] Invalid credentials (Failure)\r\n"),
+        ]],
+    })
+    assert w.events == [Event.State(.Refused)]
+    assert w.renewed == 1
+    // After each challenge, the client sends an empty line.
+    assert std.text.from_utf8_lossy(w.sent) == "${auth_line("f1", "old")}\r\n\r\n${auth_line("f2", "new")}\r\n\r\n"
+    // No new connection after a refusal.
+    assert w.connects == 1 && w.open == 0
+}
+
+test "an expired token works after one renewal" {
+    let w = play(World {
+        tokens: ["expired", "fresh"], stop_after: .Some(1),
+        scripts: [[
+            data(GREETING), data(CHALLENGE), data("f1 NO [AUTHENTICATIONFAILED] Invalid credentials (Failure)\r\n"),
+            data("f2 OK authenticated\r\n"), data("f3 OK [READ-ONLY] INBOX selected.\r\n"), data("+ idling\r\n"),
+            data("* 4 EXPUNGE\r\n"), data("f4 OK IDLE terminated\r\n"), data("f5 OK\r\n"),
+        ]],
+    })
+    assert w.events == [ON, .Change]
+    assert w.lines()[2] == auth_line("f2", "fresh")
+}
+
+test "IMAP off for the account stays off without a dialog state" {
+    // An administrator turned IMAP off: Gmail refuses the sign-in without a challenge.
+    let w = play(World {
+        tokens: ["token", "token-2"],
+        scripts: [[
+            data(GREETING), data("f1 NO [ALERT] IMAP access is disabled for your domain. (Failure)\r\n"),
+            data("f2 NO [ALERT] IMAP access is disabled for your domain. (Failure)\r\n"),
+        ]],
+    })
+    assert w.events == [Event.State(.Refused)]
+    assert w.connects == 1
+}
+
+test "a sign-in without the scope does not connect" {
+    let w = play(World { tokens: ["token"], permitted: false, scripts: [[data(GREETING)]] })
+    assert w.events == [Event.State(.SignInAgain)]
+    assert w.connects == 0
+}
+
+test "a split line is one change" {
+    let w = play(World {
+        tokens: ["token"], stop_after: .Some(1),
+        scripts: [[
+            data(GREETING), data("f1 OK\r\n"), data("f2 OK\r\n"), data("+ idl"), data("ing\r"), data("\n* 7 EXI"), .Timeout(STEP),
+            data("STS\r\n"), data("f3 OK\r\nf4 OK\r\n"),
+        ]],
+    })
+    assert w.events == [ON, .Change]
+    let lines = w.lines()
+    assert lines[lines.len() - 1] == "f4 LOGOUT"
+}
+
+test "an oversized line ends the connection and connects again after a backoff" {
+    let long = "a".repeat(MAX_LINE + 10)
+    let first = idling()
+    // The stream gives at most 4096 bytes in one read.
+    first.push(data("a".repeat(4096)))
+    first.push(data("a".repeat(4096)))
+    first.push(data("a".repeat(10)))
+    let w = play(World { tokens: ["token"], scripts: [first, [data(long), data("\r\n")]] })
+    assert w.events == [ON, CONNECTING, CONNECTING, CONNECTING]
+    // 2 s after the first failure, 4 s after the second. The third connect ends the test, so its
+    // wait does not run.
+    assert w.slept == 6 * SECOND
+    assert w.connects == 3 && w.open == 0
+}
+
+test "IDLE starts again before the limit" {
+    let steps = idling()
+    // 10 minutes of silence in steps of 30 s.
+    for _i in 0..RENEW / STEP { steps.push(.Timeout(STEP)) }
+    for text in ["f3 OK IDLE terminated\r\n", "+ idling\r\n", "* 2 FETCH (FLAGS (\\Seen))\r\n", "f4 OK\r\nf5 OK\r\n"] { steps.push(data(text)) }
+    let w = play(World { tokens: ["token"], stop_after: .Some(1), scripts: [steps] })
+    assert w.events == [ON, .Change]
+    assert w.lines() == [auth_line("f1", "token"), "f2 EXAMINE INBOX", "f3 IDLE", "DONE", "f4 IDLE", "DONE", "f5 LOGOUT"]
+}
+
+test "a wake from sleep connects again at once" {
+    let first = idling()
+    // The Mac slept for two hours: the wall clock jumps.
+    first.push(.Timeout(7_200 * SECOND))
+    let second = idling()
+    second.push(data("* 13 EXISTS\r\n"))
+    second.push(data("f3 OK\r\nf4 OK\r\n"))
+    let w = play(World { tokens: ["token"], stop_after: .Some(1), scripts: [first, second] })
+    assert w.events == [ON, CONNECTING, ON, .Change]
+    // No backoff after a wake.
+    assert w.slept == 0
+}
+
+test "a lost connection after a healthy hour connects again with a new token" {
+    // Gmail ends the session when its access token expires.
+    let first = idling()
+    for _i in 0..4 { first.push(.Timeout(STEP)) }
+    first.push(data("* BYE Session expired, please login again.\r\n"))
+    let w = play(World {
+        tokens: ["token-1", "token-2"], stop_after: .Some(1),
+        scripts: [first, [
+            data(GREETING), data(CHALLENGE), data("f1 NO\r\n"), data("f2 OK\r\n"), data("f3 OK\r\n"), data("+ idling\r\n"),
+            data("* 13 EXISTS\r\n"), data("f4 OK\r\nf5 OK\r\n"),
+        ]],
+    })
+    assert w.events == [ON, CONNECTING, ON, .Change]
+    // Two minutes with the state On reset the failures, so the wait is 2 s.
+    assert w.slept == 2 * SECOND
+    assert w.renewed == 1
+}
+
+test "a literal is skipped and bad input does not end the app" {
+    let w = play(World {
+        tokens: ["token"],
+        scripts: [[
+            data(GREETING), data("f1 OK\r\n"), data("* LIST () \"/\" {5}\r\nab\r\nc\r\nf2 OK\r\n"), data("+ idling\r\n"),
+            .Data(b"*\r\n* x EXISTS\r\n* 5\r\n\xff\xfe\r\n* 1 RECENT\r\n{999999999}\r\n"),
+        ]],
+    })
+    // The bad lines are no change. The huge literal ends the connection.
+    assert w.events == [ON, CONNECTING, CONNECTING]
+}
+
+test "a bad greeting and a silent server end the connection" {
+    let silent: Vec<Step> = [data(GREETING), data("f1 OK\r\n"), .Timeout(STEP), .Timeout(STEP)]
+    let w = play(World { tokens: ["token"], scripts: [[data("* BYE go away\r\n")], silent] })
+    assert w.events == [CONNECTING, CONNECTING, CONNECTING]
+}
+
+test "a slow line does not stop the renewal of IDLE" {
+    let steps = idling()
+    // One byte each 30 s, without the end of the line, for more than 10 minutes.
+    for _i in 0..25 { steps.push(.Late(STEP, b"x")) }
+    let w = play(World { tokens: ["token"], scripts: [steps] })
+    assert w.lines()[2] == "f3 IDLE" && w.lines()[3] == "DONE"
+    assert w.events[0] == ON && w.events[1] == CONNECTING
+}
+
+test "other lines do not extend the time for an answer" {
+    let steps: Vec<Step> = [data(GREETING), data("f1 OK\r\n")]
+    // Untagged lines for 35 s, then the answer to EXAMINE.
+    for _i in 0..7 { steps.push(.Late(5 * SECOND, b"* OK still here\r\n")) }
+    steps.push(data("f2 OK\r\n"))
+    steps.push(data("+ idling\r\n"))
+    let w = play(World { tokens: ["token"], scripts: [steps] })
+    assert w.events == [CONNECTING, CONNECTING]
+    assert w.lines().len() == 2
+}
+
+test "a wake during the wait connects again at once" {
+    let bad: Vec<Step> = [data("* BYE go away\r\n")]
+    let w = play(World { tokens: ["token"], nap: 7_200 * SECOND, scripts: [bad.clone(), bad.clone()] })
+    // The first wait (2 s) ends after the sleep of the Mac. The failures start again, so the next
+    // wait is 2 s, not 4 s.
+    assert w.slept == 3 * SECOND
+    assert w.connects == 3
+}
+
+test "the backoff doubles up to five minutes" {
+    let waits: Vec<i64> = []
+    for n in 1u32..11 { waits.push(backoff(n) / SECOND) }
+    assert waits == [2, 4, 8, 16, 32, 64, 128, 256, 300, 300]
+    assert backoff(std.u32.MAX) == MAX_BACKOFF
+}
+
+test "the parser reads only the answers of this flow" {
+    assert change(b"* 3 EXISTS")
+    assert change(b"* 3 expunge")
+    assert change(b"* 3 FETCH (FLAGS (\\Seen))")
+    assert !change(b"* 0 RECENT")
+    assert !change(b"* OK Still here")
+    assert !change(b"*  EXISTS")
+    assert status(b"f2 OK done", "f2") == .Some(Status.Ok)
+    assert status(b"f2 no", "f2") == .Some(Status.No)
+    assert status(b"f21 OK", "f2") is .None
+    assert literal(b"* LIST () \"/\" {12}") == .Some((14, 12))
+    assert literal(b"x {3+}") == .Some((2, 3))
+    assert literal(b"x {}") is .None
+    assert literal(b"x {99999999999}") is .None
+    assert bye(b"* BYE")
+}

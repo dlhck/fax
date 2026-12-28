@@ -1,0 +1,770 @@
+/// The state of the dialog for a new message, without its window. The dialog reports the
+/// finished message as an `Outgoing`.
+namespace fax.compose
+
+@derive(Eq, Show)
+pub struct Recipient { name: str = "", email: str = "" }
+
+@derive(Eq, Show)
+pub struct Prefill {
+    to: Vec<Recipient> = Vec.new<Recipient>()
+    cc: Vec<Recipient> = Vec.new<Recipient>()
+    bcc: Vec<Recipient> = Vec.new<Recipient>()
+    subject: str = ""
+    body: str = ""
+}
+
+/// The message to send. Each address is `email` or `Name <email>`.
+@derive(Eq)
+pub struct Outgoing {
+    /// The `From` header item of the send-as address. `.None` lets Gmail use the default one.
+    from: Option<str> = .None
+    /// The `Reply-To` address of the send-as address.
+    reply_address: Option<str> = .None
+    to: Vec<str> = Vec.new<str>()
+    cc: Vec<str> = Vec.new<str>()
+    bcc: Vec<str> = Vec.new<str>()
+    subject: str = ""
+    text: str = ""
+    html: str = ""
+    /// The images of the quote that the HTML shows with `cid:`.
+    inline: Vec<fax.mime.File> = Vec.new<fax.mime.File>()
+    /// The attached files. Local files are read at send.
+    files: Vec<fax.attach.Attached> = Vec.new<fax.attach.Attached>()
+    /// `.Some(open)` when the message has a quote. A draft keeps whether it is open.
+    quote: Option<bool> = .None
+}
+
+/// Split at commas, semicolons and line breaks outside quotes and `<…>`. The last part is the
+/// text after the last separator.
+pub fn split_addresses(text: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let from: u64 = 0
+    let quoted = false
+    let angled = false
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == '"' && !angled { quoted = !quoted }
+        else if b == '<' && !quoted { angled = true }
+        else if b == '>' && !quoted { angled = false }
+        else if (b == ',' || b == ';' || b == '\n') && !quoted && !angled {
+            parts.push(text[from..i].clone())
+            from = i + 1
+        }
+    }
+    parts.push(text[from..].clone())
+    parts
+}
+
+/// Read `email`, `Name <email>` or `"Name" <email>`.
+pub fn parse_address(text: str) -> Option<Recipient> {
+    let trimmed = text.trim()
+    let name: str = ""
+    let email = trimmed.clone()
+    if fax.text.strip_suffix(trimmed, ">") is .Some(open) {
+        if fax.text.rfind(open, "<") is .Some(at) {
+            name = open[0..at].trim()
+            email = open[at + 1..].trim()
+        }
+    }
+    if name.len() >= 2 && name.starts_with("\"") && name.ends_with("\"") {
+        name = name[1..name.len() - 1].clone().replace("\\\"", "\"")
+    }
+    if valid_email(email) { .Some(Recipient { name, email }) } else { .None }
+}
+
+fn plain(part: str) -> bool {
+    for c in part.chars() {
+        if std.text.is_whitespace(std.text.Char(c)) || (c < 128 && fax.text.has_byte("<>()[]\\,;:\"@", c.to_u8())) { return false }
+    }
+    !part.is_empty()
+}
+
+pub fn valid_email(email: str) -> bool {
+    let .Some((local, domain)) = fax.text.split_once(email, "@") else { return false }
+    plain(local) && plain(domain) && domain.contains(".") && !domain.starts_with(".") && !domain.ends_with(".")
+}
+
+/// The address as a header item. Names with special characters get quotes.
+pub fn address(recipient: Recipient) -> str {
+    let name = recipient.name
+    if name.is_empty() { return recipient.email.clone() }
+    for i in 0..name.len() {
+        if fax.text.has_byte(",;<>\"@()", name.byte(i)) {
+            return "\"${name.replace("\\", "\\\\").replace("\"", "\\\"")}\" <${recipient.email}>"
+        }
+    }
+    "$name <${recipient.email}>"
+}
+
+/// The suggestions that the popup shows at most.
+const SUGGESTIONS: u64 = 6
+
+/// What the dialog tells the app.
+@derive(Eq)
+pub enum ComposerEvent {
+    Send(Outgoing)
+    /// `⌘⇧↵`: the app opens the picker of "Send later" with `open_later`.
+    Later
+    /// Send the message at this time, in Unix seconds.
+    Schedule(Outgoing, i64)
+    /// The user closes the dialog. The app saves the draft first.
+    Close
+    /// The user changed the message.
+    Changed
+    /// Show file `index` in Quick Look.
+    Preview(u64)
+    /// The user discards the message and its draft.
+    Discard
+    /// The answer of the user to a prompt about the draft.
+    Resolve(Resolution)
+}
+
+/// What to do with a draft that changed or went away in another app.
+@derive(Copy, Eq, Show)
+pub enum Resolution {
+    /// Open the version of the other app. The changes of Fax go away.
+    Theirs
+    /// Save the version of Fax over the other one.
+    Mine
+    /// Save the text as a new draft.
+    New
+}
+
+/// The question in the footer of the dialog.
+@derive(Eq, Show)
+pub enum Ask {
+    /// Discard the message. `saved` when Gmail has a draft of it.
+    Discard { saved: bool }
+    /// A close could not save the draft.
+    NotSaved(str)
+    /// The draft changed in another app.
+    Changed
+    /// The draft was sent or discarded in another app.
+    Gone
+}
+
+@derive(Copy, Eq, Show)
+pub enum Field { To, Cc, Bcc }
+
+const FIELDS: [Field; 3] = [Field.To, Field.Cc, Field.Bcc]
+
+fn index(field: Field) -> u64 { match field { .To => 0, .Cc => 1, .Bcc => 2 } }
+
+/// The part of the dialog that gets the keys.
+@derive(Copy, Eq, Show)
+pub enum Focus {
+    Field(Field)
+    Subject
+    Body
+    /// The chip of a file.
+    File(u64)
+    /// The question in the footer.
+    Question
+}
+
+@derive(Eq, Show)
+pub struct AddressField {
+    text: str = ""
+    chips: Vec<Recipient> = Vec.new<Recipient>()
+    /// The text holds an address that is not valid.
+    invalid: bool = false
+    shown: bool = false
+}
+
+/// The suggestions for the typed text of a field.
+@derive(Eq, Show)
+pub struct Popup { field: Field, items: Vec<Recipient>, selected: u64 = 0 }
+
+@derive(Eq, Show)
+pub struct Confirm {
+    ask: Ask
+    /// Gets the focus back when the user keeps editing.
+    previous: Focus
+}
+
+pub struct Composer {
+    /// The events that the app did not take yet.
+    events: Vec<ComposerEvent> = Vec.new<ComposerEvent>()
+    /// To, Cc and Bcc.
+    fields: Vec<AddressField>
+    subject: str = ""
+    editor: fax.editor.Editor = fax.editor.Editor {}
+    focus: Focus = .Field(.To)
+    popup: Option<Popup> = .None
+    /// The URL in the open link prompt.
+    link: Option<str> = .None
+    /// Set while the dialog asks a question.
+    confirm: Option<Confirm> = .None
+    /// The dialog answers a message. Its recipients and subject are not content of the user, so
+    /// a close without text asks nothing.
+    answer: bool = false
+    /// The original of the answer has not loaded yet. Send waits for it.
+    waiting: bool = false
+    /// The attached files, and those of a forwarded original.
+    files: Vec<fax.attach.Attached> = Vec.new<fax.attach.Attached>()
+    /// Why the last files could not be attached.
+    note: Option<str> = .None
+    /// The save state of the draft, such as "Saved".
+    saved: Option<str> = .None
+    /// Gmail has a draft of this message.
+    has_draft: bool = false
+    /// What a save of an opened draft loses, such as its tables.
+    warning: Option<str> = .None
+    /// The send-as addresses of the account.
+    aliases: Vec<fax.gmail.Alias> = Vec.new<fax.gmail.Alias>()
+    /// The From address in `aliases`.
+    from: Option<u64> = .None
+    /// The open list of the From addresses.
+    from_picker: Option<fax.from.Picker> = .None
+    /// The picker of "Send later" is open.
+    later: bool = false
+    /// The template picker is open.
+    templates: bool = false
+    /// The Gmail signature of the account. It is the Gmail signature of each address while the
+    /// dialog has no send-as addresses.
+    account: Option<fax.signature.Signature> = .None
+    /// The open signature menu.
+    signature_menu: Option<fax.from.Picker> = .None
+    /// The time of the send that the editor gives the parts for. `.None` sends now.
+    later_at: Option<i64> = .None
+}
+
+/// A dialog for a new message with the New default of the account. The send-as addresses come
+/// later, in `set_aliases`.
+pub fn Composer.new(store: fax.signatures.Signatures, account: Option<fax.signature.Signature>) -> Composer {
+    let c = Composer { fields: [AddressField { shown: true }, AddressField {}, AddressField {}], account: account.clone() }
+    c.editor.set_below(store.below_quote())
+    c.editor.set_signature(c.default_signature(store))
+    c
+}
+
+/// Initialize a new composer from a validated link.
+pub fn Composer.prefill(mut c: Composer, fields: Prefill) {
+    c.fill([fields.to.clone(), fields.cc.clone(), fields.bcc.clone()])
+    c.subject = fields.subject.clone()
+    c.editor.empty = fields.body.trim().is_empty()
+    c.editor.set_plain_body(fields.body)
+}
+
+fn Composer.fill(mut c: Composer, lists: Vec<Vec<Recipient>>) {
+    for i in 0..3 {
+        if !lists[i].is_empty() { c.fields[i].shown = true }
+        c.fields[i].chips = lists[i].clone()
+    }
+}
+
+/// Fill the dialog for an answer to a message: a reply all, a reply to one message or a
+/// forward. The original has not loaded yet, and the dialog does not send before `set_quote`.
+pub fn Composer.respond(mut c: Composer, store: fax.signatures.Signatures, to: Vec<Recipient>, cc: Vec<Recipient>, subject: str) {
+    c.answer = true
+    c.fill([to.clone(), cc.clone(), []])
+    c.subject = subject.clone()
+    c.waiting = true
+    // An answer has the default signature of its address for answers.
+    c.editor.swap_signature(c.default_signature(store))
+    // A forward starts in To, an answer in the body.
+    c.focus = if to.is_empty() { .Field(.To) } else { .Body }
+}
+
+/// The original of the answer, and the attachments of a forward.
+pub fn Composer.set_quote(mut c: Composer, quote: fax.reply.Quote, files: Vec<fax.attach.Attached>) {
+    c.waiting = false
+    for file in files { c.files.push(file.clone()) }
+    c.editor.set_quote(quote)
+}
+
+/// Fill the dialog with a saved draft. `files` are the files of the draft, whose bytes can still
+/// load.
+pub fn Composer.open_draft(mut c: Composer, store: fax.signatures.Signatures, content: fax.drafts.Content
+    files: Vec<fax.attach.Attached>, answer: bool) {
+    c.answer = answer
+    c.waiting = false
+    c.fill([content.to.clone(), content.cc.clone(), content.bcc.clone()])
+    c.subject = content.subject.clone()
+    // A draft keeps its From address when it is a send-as address.
+    c.set_from(store, content.from, false)
+    let signature: Option<fax.signature.Signature> = .None
+    if content.signature is .Some(html) { signature = .Some(fax.signature.Signature.new(html)) }
+    c.editor.open_draft(content.body, signature, content.quote, content.below)
+    c.editor.default_signature = c.default_signature(store)
+    for file in files { c.files.push(file.clone()) }
+    c.has_draft = true
+    let warnings: Vec<str> = []
+    if !content.lossy.is_empty() { warnings.push("A save loses the ${join(content.lossy)} of this draft.") }
+    if content.images_lost { warnings.push("A save loses the images in the text of this draft.") }
+    c.warning = if warnings.is_empty() { .None } else { .Some(std.text.join(warnings, " ")) }
+    c.focus = .Body
+}
+
+/// `a`, `a and b`, `a, b and c`.
+fn join(items: Vec<str>) -> str {
+    if items.len() < 2 { return std.text.join(items, "") }
+    let last = items.len() - 1
+    let rest = items.clone()
+    rest.truncate(last)
+    "${std.text.join(rest, ", ")} and ${items[last]}"
+}
+
+/// The save state that the footer shows, and whether Gmail has a draft.
+pub fn Composer.set_saved(mut c: Composer, text: Option<str>, has_draft: bool) {
+    c.saved = text.clone()
+    c.has_draft = has_draft
+}
+
+/// Ask the user in the footer. The question gets the focus.
+pub fn Composer.ask_soon(mut c: Composer, ask: Ask) {
+    let previous = c.focus
+    if c.confirm is .Some(open) { previous = open.previous }
+    c.confirm = .Some(Confirm { ask: ask.clone(), previous })
+    c.focus = .Question
+}
+
+/// Files from the open panel, or dropped on the dialog.
+pub fn Composer.attach_paths(mut c: Composer, paths: Vec<str>, demo: bool) needs { std.sys.Fs } {
+    let (files, error) = fax.attach.from_paths(paths, demo)
+    c.add_files(files)
+    c.note = error
+}
+
+pub fn Composer.add_files(mut c: Composer, files: Vec<fax.attach.Attached>) {
+    c.note = .None
+    for file in files { c.files.push(file.clone()) }
+    c.events.push(.Changed)
+}
+
+/// `⌘Y`: show the file of the chip with the focus, or else the first file.
+pub fn Composer.preview_files(mut c: Composer) {
+    if c.files.is_empty() { return }
+    let at: u64 = 0
+    if c.focus is .File(i) { at = i }
+    c.focus = .File(at)
+    c.events.push(.Preview(at))
+}
+
+pub fn Composer.remove_file(mut c: Composer, at: u64) {
+    let kept: Vec<fax.attach.Attached> = []
+    for i in 0..c.files.len() { if i != at { kept.push(c.files[i].clone()) } }
+    c.files = kept
+    c.note = .None
+    c.events.push(.Changed)
+    c.focus = if c.files.is_empty() { .Body } else { .File(std.num.min(at, c.files.len() - 1)) }
+}
+
+fn Composer.alias(c: Composer) -> Option<fax.gmail.Alias> {
+    let at = c.from?
+    if at < c.aliases.len() { .Some(c.aliases[at].clone()) } else { .None }
+}
+
+fn position(aliases: Vec<fax.gmail.Alias>, email: str) -> Option<u64> {
+    for i in 0..aliases.len() { if aliases[i].email.eq_ignore_ascii_case(email) { return .Some(i) } }
+    .None
+}
+
+/// The send-as addresses. The From address stays when it is in the list. When there was none, it
+/// is the default address.
+pub fn Composer.set_aliases(mut c: Composer, store: fax.signatures.Signatures, aliases: Vec<fax.gmail.Alias>) {
+    let known = c.from is .Some(_)
+    let current = c.alias()
+    if current is .None { current = fax.gmail.default_alias(aliases) }
+    c.aliases = aliases.clone()
+    c.from = if current is .Some(alias) { position(aliases, alias.email) } else { .None }
+    // The From address is known now. Its default replaces the default of the account, but not a
+    // signature that the user edited, chose or removed.
+    if !known && c.from is .Some(_) && !c.has_draft { c.editor.swap_signature(c.default_signature(store)) }
+}
+
+/// Make `email` the From address, if it is a send-as address. With `signature`, its signature
+/// replaces the one in the body, as after a choice of the user.
+pub fn Composer.set_from(mut c: Composer, store: fax.signatures.Signatures, email: str, signature: bool) {
+    let at = position(c.aliases, email)
+    if at is .None || c.from == at { return }
+    c.from = at
+    if signature { c.editor.swap_signature(c.default_signature(store)) }
+}
+
+/// The default signature of the From address for this kind of message.
+fn Composer.default_signature(c: Composer, store: fax.signatures.Signatures) -> Option<fax.signature.Signature> {
+    let email: Option<str> = .None
+    if c.alias() is .Some(alias) { email = .Some(alias.email.clone()) }
+    fax.signatures.default_for(store, c.aliases, c.account, email, if c.answer { .Reply } else { .New })
+}
+
+/// The Gmail signature of the account arrived after the dialog opened. The default signature of
+/// the message goes in, unless the user removed it.
+pub fn Composer.set_signature(mut c: Composer, store: fax.signatures.Signatures, signature: Option<fax.signature.Signature>) {
+    c.account = signature.clone()
+    c.editor.set_signature(c.default_signature(store))
+}
+
+/// `⌘⇧L` or the button: open or close the signature menu.
+pub fn Composer.toggle_signatures(mut c: Composer, store: fax.signatures.Signatures) {
+    if c.signature_menu is .Some(_) {
+        c.signature_menu = .None
+        c.focus = .Body
+        return
+    }
+    if c.later || c.confirm is .Some(_) { return }
+    c.from_picker = .None
+    c.templates = false
+    let items = fax.signatures.items(store, c.aliases, c.account)
+    let key = (c.editor.key ?? "none").clone()
+    // Without a row for the signature, no row has the check.
+    let selected = items.len()
+    for i in 0..items.len() { if items[i].key == key { selected = i; break } }
+    let picker = fax.from.Picker.open(selected)
+    picker.highlighted = std.num.min(selected, items.len() - 1)
+    c.signature_menu = .Some(picker)
+}
+
+pub fn Composer.pick_signature(mut c: Composer, store: fax.signatures.Signatures, at: u64) {
+    c.signature_menu = .None
+    let items = fax.signatures.items(store, c.aliases, c.account)
+    if at >= items.len() { return }
+    c.editor.choose_signature(items[at].signature)
+    c.focus = .Body
+    c.events.push(.Changed)
+}
+
+pub fn Composer.key_in_signature_menu(mut c: Composer, store: fax.signatures.Signatures, key: str) {
+    let .Some(picker) = c.signature_menu.clone() else { return }
+    let pressed = picker.key(key, fax.signatures.items(store, c.aliases, c.account).len())
+    c.signature_menu = .Some(picker)
+    if pressed is .Some(.Pick(at)) { c.pick_signature(store, at) }
+    if pressed == .Some(.Close) {
+        c.signature_menu = .None
+        c.focus = .Body
+    }
+}
+
+/// `⌘⇧F` or a click: open or close the list of the From addresses.
+pub fn Composer.toggle_from(mut c: Composer) {
+    if c.aliases.len() < 2 { return }
+    c.from_picker = if c.from_picker is .Some(_) { .None } else { .Some(fax.from.Picker.open(c.from ?? 0)) }
+}
+
+pub fn Composer.pick_from(mut c: Composer, store: fax.signatures.Signatures, at: u64) {
+    c.from_picker = .None
+    if at >= c.aliases.len() { return }
+    c.set_from(store, c.aliases[at].email.clone(), true)
+    c.events.push(.Changed)
+}
+
+pub fn Composer.key_in_from_list(mut c: Composer, store: fax.signatures.Signatures, key: str) {
+    let .Some(picker) = c.from_picker.clone() else { return }
+    let pressed = picker.key(key, c.aliases.len())
+    c.from_picker = .Some(picker)
+    if pressed is .Some(.Pick(at)) { c.pick_from(store, at) }
+    if pressed == .Some(.Close) { c.from_picker = .None }
+}
+
+/// The user changed the text of `field`. `suggest` gives the contacts that match the typed
+/// text, best match first.
+pub fn Composer.edit_address(mut c: Composer, field: Field, text: str, suggest: str -> Vec<Recipient>) {
+    c.fields[index(field)].text = text.clone()
+    c.take_addresses(field, false)
+    let query = last_part(c.fields[index(field)].text)
+    let items: Vec<Recipient> = []
+    if !query.is_empty() {
+        for item in suggest(query) { if items.len() < SUGGESTIONS { items.push(item.clone()) } }
+    }
+    c.popup = if items.is_empty() { .None } else { .Some(Popup { field, items }) }
+    c.events.push(.Changed)
+}
+
+fn last_part(text: str) -> str {
+    let parts = split_addresses(text)
+    parts[parts.len() - 1].trim()
+}
+
+/// Enter in an address field.
+pub fn Composer.enter_address(mut c: Composer, field: Field) {
+    if !c.accept(field) { c.take_addresses(field, true) }
+}
+
+/// The address field lost the focus.
+pub fn Composer.blur_address(mut c: Composer, field: Field) {
+    c.take_addresses(field, true)
+    if c.popup is .Some(popup) && popup.field == field { c.popup = .None }
+}
+
+/// Turn each complete address in the text of `field` into a chip. Without `all`, the text after
+/// the last separator is still being typed and stays.
+fn Composer.take_addresses(mut c: Composer, field: Field, all: bool) {
+    let at = index(field)
+    let parts = split_addresses(c.fields[at].text)
+    let ended = if all { parts.len() } else { parts.len() - 1 }
+    let kept: Vec<str> = []
+    let taken = false
+    for part in parts[0..ended] {
+        if part.trim_view().is_empty() { continue }
+        if parse_address(part) is .Some(recipient) {
+            c.fields[at].chips.push(recipient.clone())
+            taken = true
+        } else {
+            kept.push(part.trim())
+        }
+    }
+    c.fields[at].invalid = !kept.is_empty()
+    // Rewrite the text only when it lost an address, so the caret stays where it is while the
+    // user fixes a typo.
+    if !taken { return }
+    if !all {
+        let rest = parts[ended].trim_start()
+        if !rest.is_empty() { kept.push(rest) }
+    }
+    c.fields[at].text = std.text.join(kept, ", ")
+}
+
+/// Add the selected suggestion of `field`. False if no popup is open. Tab does this too.
+pub fn Composer.accept(mut c: Composer, field: Field) -> bool {
+    let .Some(popup) = c.popup.clone() else { return false }
+    if popup.field != field { return false }
+    c.popup = .None
+    let at = index(field)
+    c.fields[at].chips.push(popup.items[popup.selected].clone())
+    // Keep the text before the query, which holds invalid addresses only.
+    let parts = split_addresses(c.fields[at].text)
+    let kept: Vec<str> = []
+    for part in parts[0..parts.len() - 1] { if !part.trim_view().is_empty() { kept.push(part.trim()) } }
+    c.fields[at].invalid = !kept.is_empty()
+    c.fields[at].text = std.text.join(kept, ", ")
+    true
+}
+
+/// An arrow key in `field`. False if the field has no popup, and the key goes to the text.
+pub fn Composer.move_selection(mut c: Composer, field: Field, down: bool) -> bool {
+    let .Some(popup) = c.popup.clone() else { return false }
+    if popup.field != field { return false }
+    let count = popup.items.len()
+    popup.selected = (popup.selected + if down { 1 } else { count - 1 }) % count
+    c.popup = .Some(popup)
+    true
+}
+
+/// Backspace in `field`. False if the key goes to the text.
+pub fn Composer.remove_last_chip(mut c: Composer, field: Field) -> bool {
+    let at = index(field)
+    if !c.fields[at].text.is_empty() || c.fields[at].chips.is_empty() { return false }
+    c.fields[at].chips.truncate(c.fields[at].chips.len() - 1)
+    c.events.push(.Changed)
+    true
+}
+
+/// Show the row of `field`, and type in it.
+pub fn Composer.show(mut c: Composer, field: Field) {
+    c.fields[index(field)].shown = true
+    c.focus = .Field(field)
+}
+
+pub fn Composer.edit_subject(mut c: Composer, text: str) {
+    c.subject = text.clone()
+    c.events.push(.Changed)
+}
+
+/// Move the focus along To, Cc, Bcc, Subject, the body and the chips of the files.
+pub fn Composer.tab(mut c: Composer, back: bool) {
+    let stops: Vec<Focus> = []
+    for field in FIELDS { if c.fields[index(field)].shown { stops.push(.Field(field)) } }
+    stops.push(.Subject)
+    let current = stops.len()
+    stops.push(.Body)
+    for i in 0..c.files.len() { stops.push(.File(i)) }
+    for i in 0..stops.len() { if stops[i] == c.focus { current = i } }
+    c.focus = stops[(current + if back { stops.len() - 1 } else { 1 }) % stops.len()]
+}
+
+/// The message has content that a draft keeps.
+pub fn Composer.has_content(c: Composer) -> bool {
+    if c.answer { return !c.editor.empty }
+    for field in c.fields { if !field.chips.is_empty() || !field.text.trim_view().is_empty() { return true } }
+    !c.subject.trim_view().is_empty() || !c.editor.empty || !c.files.is_empty()
+}
+
+fn typed(field: AddressField) -> Vec<Recipient> {
+    let out = field.chips.clone()
+    for part in split_addresses(field.text) { if parse_address(part) is .Some(recipient) { out.push(recipient.clone()) } }
+    out
+}
+
+fn Composer.has_recipient(c: Composer) -> bool {
+    for field in c.fields { if !typed(field).is_empty() { return true } }
+    false
+}
+
+/// `⌘⇧D`: the question that the footer asks before a discard.
+pub fn Composer.discard(mut c: Composer) {
+    if !c.has_draft && !c.has_content() { c.events.push(.Discard) } else { c.ask_soon(.Discard { saved: c.has_draft }) }
+}
+
+/// The right button of a question, or Enter.
+pub fn Composer.confirm(mut c: Composer) {
+    let .Some(confirm) = c.confirm.clone() else { return }
+    c.confirm = .None
+    c.events.push(match confirm.ask {
+        .Discard { .. } | .NotSaved(_) => .Discard
+        .Changed => .Resolve(.Mine)
+        .Gone => .Resolve(.New)
+    })
+}
+
+/// The left button of a question. For a conflict, it is the other choice.
+pub fn Composer.decline(mut c: Composer) {
+    let .Some(confirm) = c.confirm.clone() else { return }
+    c.confirm = .None
+    match confirm.ask {
+        .Changed => c.events.push(.Resolve(.Theirs))
+        .Gone => c.events.push(.Discard)
+        _ => c.focus = confirm.previous
+    }
+}
+
+/// Open the picker of "Send later". False if it cannot open now.
+pub fn Composer.open_later(mut c: Composer) -> bool {
+    if c.later || c.confirm is .Some(_) { return false }
+    c.from_picker = .None
+    c.later = true
+    true
+}
+
+/// `⌘⇧T` or the button: open or close the template picker.
+pub fn Composer.toggle_templates(mut c: Composer) {
+    if c.templates {
+        c.templates = false
+        c.focus = .Body
+    } else if !c.later && c.confirm is .None {
+        c.from_picker = .None
+        c.templates = true
+    }
+}
+
+/// The user chose a template with this subject. The app gives its body to the editor.
+pub fn Composer.insert_template(mut c: Composer, subject: str) {
+    c.templates = false
+    // The subject of the template goes only into an empty subject. A subject that the user typed,
+    // and the subject of an answer, stay.
+    if !subject.is_empty() && c.subject.trim_view().is_empty() { c.edit_subject(subject) }
+    c.focus = .Body
+}
+
+/// The subject for a new template. The subject of an answer comes from the thread, so a save
+/// does not keep it.
+pub fn Composer.template_subject(c: Composer) -> str { if c.answer { "" } else { c.subject.trim() } }
+
+/// A click on the body closes the popups.
+pub fn Composer.close_popups(mut c: Composer) {
+    c.popup = .None
+    c.from_picker = .None
+    c.templates = false
+    c.signature_menu = .None
+    c.later = false
+    c.focus = .Body
+}
+
+/// Escape closes the innermost open thing, then the dialog. The template picker gets the key
+/// first: it can close a part of itself.
+pub fn Composer.escape(mut c: Composer) {
+    if c.signature_menu is .Some(_) {
+        c.signature_menu = .None
+        c.focus = .Body
+    } else if c.templates {
+        c.templates = false
+        c.focus = .Body
+    } else if c.later {
+        c.later = false
+    } else if c.from_picker is .Some(_) {
+        c.from_picker = .None
+    } else if c.popup is .Some(_) {
+        c.popup = .None
+    } else if c.link is .Some(_) {
+        c.link = .None
+        c.focus = .Body
+    } else if c.confirm is .Some(confirm) {
+        // A conflict waits for a choice.
+        if confirm.ask is .Discard { .. } || confirm.ask is .NotSaved(_) { c.decline() }
+    } else {
+        // The app saves the draft and then closes the dialog. When it cannot save, it asks
+        // before it discards.
+        c.events.push(.Close)
+    }
+}
+
+/// Send now, or at the time `at`. True when the message can go: then the app asks the editor for
+/// the parts and gives them to `output`.
+pub fn Composer.send_at(mut c: Composer, at: Option<i64>) -> bool {
+    if at is .Some(_) { c.later = false }
+    c.later_at = at
+    for field in FIELDS { c.take_addresses(field, true) }
+    for field in c.fields { if field.invalid { return false } }
+    c.blocked() is .None
+}
+
+/// The parts of the editor after `send_at`.
+pub fn Composer.output(mut c: Composer, parts: fax.editor.Parts) {
+    let message = c.outgoing(parts)
+    c.events.push(if c.later_at is .Some(at) { .Schedule(message, at) } else { .Send(message) })
+    c.later_at = .None
+}
+
+/// The message of the dialog with the parts of the editor. Typed text that is a valid address
+/// counts as a recipient, so that a draft keeps it.
+pub fn Composer.outgoing(c: Composer, parts: fax.editor.Parts) -> Outgoing {
+    let lists: Vec<Vec<str>> = []
+    for field in c.fields {
+        let items: Vec<str> = []
+        for recipient in typed(field) { items.push(address(recipient)) }
+        lists.push(items)
+    }
+    let (text, html) = parts.mail()
+    let inline: Vec<fax.mime.File> = []
+    if c.editor.quote is .Some(quote) {
+        let embedded = quote.embed(html)
+        html = embedded.0.clone()
+        inline = embedded.1.clone()
+    }
+    let (from, reply_address) = fax.from.headers(c.alias())
+    Outgoing {
+        from, reply_address, to: lists[0].clone(), cc: lists[1].clone(), bcc: lists[2].clone(), subject: c.subject.trim()
+        text, html, inline, files: c.files.clone(), quote: if parts.quote is .Some(_) { .Some(parts.open) } else { .None }
+    }
+}
+
+/// The text of a question, its left and its right button, and whether the right one deletes.
+pub fn question(ask: Ask) -> (str, str, str, bool) {
+    match ask {
+        .Discard { saved } => (if saved { "Discard this draft? Gmail deletes it permanently." } else { "Discard this message?" }, "Keep editing", "Discard", true)
+        .NotSaved(error) => ("Fax could not save the draft: $error. Discard the message?", "Keep editing", "Discard", true)
+        .Changed => ("This draft changed in Gmail.", "Open the Gmail version", "Keep mine", false)
+        .Gone => ("This draft was sent or discarded in another app.", "Discard", "Save as new draft", false)
+    }
+}
+
+/// Why Send is off, for its tooltip, or `.None`.
+pub fn Composer.blocked(c: Composer) -> Option<str> {
+    if fax.attach.problem(c.files) is .Some(problem) { return .Some(problem.clone()) }
+    if c.waiting { return .Some("Fax loads the original message") }
+    if c.has_recipient() { .None } else { .Some("Add a recipient to send") }
+}
+
+/// The color of the note in the footer.
+@derive(Copy, Eq, Show)
+pub enum Tone { Error, Secondary, Tertiary }
+
+/// The text in the footer: the first thing that keeps the message from going out, or else the
+/// save state.
+pub fn Composer.footer_note(c: Composer) -> Option<(str, Tone)> {
+    if c.note is .Some(note) { return .Some((note.clone(), .Error)) }
+    if fax.attach.problem(c.files) is .Some(problem) {
+        // Grey while files load. A file that did not load is an error.
+        let loading = false
+        let failed = false
+        for file in c.files {
+            if file.source is .Loading { .. } { loading = true }
+            if file.source is .Failed(_) { failed = true }
+        }
+        return .Some((problem.clone(), if loading && !failed { .Tertiary } else { .Error }))
+    }
+    if c.waiting { return .Some(("Loading the original…", .Tertiary)) }
+    if c.warning is .Some(warning) { return .Some((warning.clone(), .Secondary)) }
+    if c.saved is .Some(saved) { .Some((saved.clone(), .Tertiary)) } else { .None }
+}

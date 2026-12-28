@@ -1,0 +1,84 @@
+/// What the smart filters did: each change in Gmail, newest first, with Undo.
+namespace fax.log_ui
+
+pub struct Part {
+    /// The date of each entry.
+    dates: Vec<str> = []
+}
+
+/// Make the dates of the entries again. The log opened, or it has a new entry.
+pub fn date(mut s: fax.app.State) needs { std.sys.Clock } {
+    s.smart_log.dates = s.smart.smart.log.entries.map({ e => fax.dates.short(e.time * 1000, s.now) })
+}
+
+pub enum Msg { Open, Close, Key(str), Undo(u64) }
+
+pub fn update(mut s: fax.app.State, m: Msg, mut cmds: ui.Cmds<fax.app.Msg>) needs { fax.app.World } {
+    let _ = cmds
+    let change = match m {
+        .Open => { date(mut s); s.smart.smart.log_view = .Some(0); return }
+        .Close => { let _ = close(mut s); return }
+        .Key(key) => s.smart.smart.log_key(key)
+        .Undo(at) => s.smart.smart.undo_logged(at)
+    }
+    // A thread that comes back to the inbox shows there after the next sync.
+    if change is .Some(c) { fax.smart_ui.make(mut s, [c]); s.refresh(.None) }
+}
+
+/// Escape. The result is true when something closed.
+pub fn close(mut s: fax.app.State) -> bool {
+    let was = covers(s)
+    s.smart.smart.log_view = .None
+    was
+}
+
+/// The keys while no dialog is open and a list shows.
+pub fn keys(s: fax.app.State, mut v: ui.View<fax.app.Msg>) {
+    if !(s.view is .Scheduled) { v.key(.Char { ch: 'h' }, ui.Mods { shift: true }, .SmartLog(.Open)) }
+}
+
+pub fn covers(s: fax.app.State) -> bool { s.smart.smart.log_view is .Some(_) }
+
+/// The subject of a thread of this session.
+fn subject(s: fax.app.State, id: str) -> str {
+    if s.mail.data.get_view(id) is .Some(x) { return x.thread.last().subject.clone() }
+    if s.mail.store.get_view(id) is .Some(x) { return x.thread.last().subject.clone() }
+    "A thread that is not loaded"
+}
+
+pub fn draw(s: fax.app.State, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    let .Some(marked) = s.smart.smart.log_view else { return }
+    fax.smart_ui.list_keys(mut v, { key => .SmartLog(.Key(key.clone())) })
+    fax.control.dialog(mut v, p, "smart-log", "What smart filters did", fax.control.Frame { w: 560.0, top: 96.0, radius: fax.theme.RADIUS_16, subtle: true }, .SmartLog(.Close), { mut v, p =>
+        fax.control.head(mut v, p, "list", "What smart filters did", "↵ undoes the change")
+        let entries: view Vec<fax.smart_log.Entry> = s.smart.smart.log.entries
+        v.scroll("rows", ui.Box { w: .Fill, h: .Hug, max_h: 476.0, pad: ui.Insets.all(4.0) }) { mut v =>
+            if entries.is_empty() {
+                v.row("empty", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(12.0, 16.0) }) { mut v => fax.control.paragraph(mut v, "text", "No smart filter changed a thread yet.", p.text_tertiary) }
+            }
+            for i in 0..entries.len() { row(s, i, entries[i], i == marked, p, mut v) }
+        }
+    })
+}
+
+fn row(s: fax.app.State, i: u64, e: fax.smart_log.Entry, on: bool, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    let bg: Option<ui.Color> = if on { .Some(p.selected) } else { .None }
+    let style = v.style(ui.Style { bg, radius: fax.theme.RADIUS_6 })
+    v.row("entry $i", ui.Box { w: .Fill, h: .Fixed(52.0), gap: 10.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style }) { mut v =>
+        fax.draw.icon(mut v, "icon", if e.acts.any({ a => a.hides() }) { "eye-off" } else { "sparkles" }, fax.draw.ICON, p.text_tertiary)
+        let small = fax.draw.Ink { color: p.text_tertiary, pt: 12.0 }
+        let date: str = if i < s.smart_log.dates.len() { s.smart_log.dates[i].clone() } else { "" }
+        let room = 560.0 - 32.0 - 23.0 - v.measure_text(date, fax.draw.font(small)) - 10.0 - 90.0
+        v.col("texts", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+            let ink = fax.draw.Ink { color: p.text }
+            fax.control.paragraph(mut v, "subject", fax.draw.fit(mut v, subject(s, e.thread), ink, room), ink.color)
+            let name = if s.smart.smart.store.get(e.filter) is .Some(f) { f.name.clone() } else { "A deleted filter" }
+            let acts = fax.ui_smart.log_text(e.acts, { id => fax.smart_ui.label_name(s, id) })
+            let ink = fax.draw.Ink { color: p.text_secondary, pt: 12.0 }
+            fax.control.paragraph(mut v, "acts", fax.draw.fit(mut v, "$name · $acts", ink, room), ink.color, 12.0)
+        }
+        fax.draw.text(mut v, "date", date, small)
+        if e.undone { fax.draw.text(mut v, "undone", "Undone", fax.draw.Ink { color: p.text_tertiary }) }
+        else { fax.control.button(mut v, p, "undo", fax.control.Button { label: "Undo", look: .Ghost, small: true, icon: "undo-2" }, .SmartLog(.Undo(i))) }
+    }
+}

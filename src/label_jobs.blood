@@ -1,0 +1,33 @@
+/// The requests that create, rename and delete a label.
+namespace fax.label_job
+
+@derive(Eq, Show)
+pub enum What {
+    Create { name: str, color: Option<(str, str)> },
+    /// Labels with their new names. The color is for the first one.
+    Rename { names: Vec<(str, str)>, color: Option<(str, str)> },
+    Delete(str),
+}
+
+pub struct Ask { pub number: u64, pub what: What }
+
+/// `labels` has what Gmail made before the error.
+pub struct Answer { pub number: u64, pub labels: Vec<fax.gmail.Label> = [], pub error: Option<fax.net.Error> = .None }
+
+pub fn perform(g: fax.gmail.Gmail, ask: Ask) -> Answer needs { fax.gmail.Web } {
+    let out = Answer { number: ask.number }
+    match ask.what {
+        .Create { name, color } => match try g.create_label(name, color) { .Ok(l) => out.labels.push(l), .Err(e) => out.error = .Some(e) }
+        .Rename { names, color } => {
+            let first = color.clone()
+            for i in 0..names.len() {
+                match try g.rename_label(names[i].0, names[i].1, first.take()) {
+                    .Ok(l) => out.labels.push(l)
+                    .Err(e) => { out.error = .Some(e); return out }
+                }
+            }
+        }
+        .Delete(id) => match try g.delete_label(id) { .Ok(_) => (), .Err(e) => out.error = .Some(e) }
+    }
+    out
+}

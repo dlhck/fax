@@ -1,0 +1,468 @@
+/// The reply box below the open thread. It opens on demand: `r` or a click on Reply opens it, and
+/// Escape and a send close it. `⌘`-click on Reply, and `⌘⇧P` in the box, open the reply in the
+/// composer. `reply_box.blood` draws it.
+///
+/// For another feature:
+/// - `s.reply.open`, `s.reply.editor` and `s.reply.files` are the box, and `s.reply.answer` is the
+///   message that it answers.
+/// - `snapshot` asks for the message as it is now. It comes to `fax.compose_hooks.snapshot` with the
+///   thread, the files and the From address of the time of the call, also after the box closed.
+/// - `fax.compose_hooks` has the finished message, an edit and a close. The call for a close comes
+///   before the box forgets its text.
+/// - `s.reply.saved` is the save state in the footer.
+namespace fax.reply_ui
+
+pub struct Part {
+    pub open: bool = false
+    pub editor: fax.editor.Editor = fax.editor.Editor { kind: .Reply }
+    pub files: Vec<fax.attach.Attached> = []
+    /// The newest message of the open thread, or the one that the text in the box answers.
+    pub answer: Option<fax.send.Answer> = .None
+    /// The save state of the draft, such as "Saved".
+    pub saved: Option<str> = .None
+    /// The From address that the user chose for the open thread.
+    from: Option<str> = .None
+    /// The open list of the From addresses, and the open signature menu.
+    picker: Option<fax.from.Picker> = .None
+    menu: Option<fax.from.Picker> = .None
+    /// The chip that has the keys.
+    chip: Option<u64> = .None
+    /// The next parts go into the composer, not out.
+    moves: bool = false
+    /// The time of the send that the editor gives the parts for.
+    at: Option<i64> = .None
+    /// The box opened, and its page did not get its place yet.
+    opens: bool = false
+    /// The messages of the snapshots that the page did not answer yet, without their text.
+    asked: Vec<Base> = []
+    /// The thread and the page that `follow` saw last.
+    seen: Option<(str, u64)> = .None
+}
+
+/// A reply without its text.
+struct Base {
+    answer: fax.send.Answer
+    alias: Option<fax.gmail.Alias>
+    files: Vec<fax.attach.Attached>
+    quote: Option<fax.reply.Quote>
+}
+
+pub enum Msg {
+    /// `r`: the box opens, or gets the keys.
+    Open,
+    /// Escape in the box.
+    Close,
+    /// A click on Reply. With the Command key, it opens the composer.
+    Click,
+    /// An answer to the newest message.
+    Answer(fax.reply.Respond),
+    Send,
+    Later,
+    /// Move the reply into the composer.
+    Move,
+    /// `⌘⇧A`: open the box and attach files.
+    AttachHere,
+    Attach,
+    RemoveFile(u64),
+    PreviewFile(u64),
+    /// `⌘Y`.
+    PreviewFiles,
+    /// `⌘⇧F`: open the box and the list of the From addresses.
+    FromHere,
+    From,
+    PickFrom(u64),
+    Signatures,
+    PickSignature(u64),
+    ToggleSignature,
+    ToggleQuote,
+    /// An arrow key, Enter or Escape for the open list.
+    ListKey(str),
+    /// A click beside a popup, or on the text.
+    ToText,
+    /// Tab on a chip.
+    Tab { back: bool },
+}
+
+pub fn with(mut s: fax.app.State, change: (mut fax.editor.Editor) -> ()) { change(mut s.reply.editor) }
+
+pub fn focus(mut s: fax.app.State, mut cmds: ui.Cmds<fax.app.Msg>) {
+    s.reply.chip = .None
+    fax.editor_view.focus(mut s, .Reply)
+    cmds.focus(ui.NO_KEY)
+}
+
+/// A list is over the text. Then an image takes the place of the text and of the mail.
+pub fn popup_open(s: fax.app.State) -> bool { s.reply.picker is .Some(_) || s.reply.menu is .Some(_) }
+
+/// Ask for the message as it is now. It comes to `fax.compose_hooks.snapshot`. False when the box
+/// answers no message.
+pub fn snapshot(mut s: fax.app.State) -> bool {
+    let .Some(b) = base(s) else { return false }
+    s.reply.asked.push(b)
+    s.reply.editor.ask(.Save)
+    true
+}
+
+/// Open the box with a saved message. Its old content goes away.
+pub fn open_saved(mut s: fax.app.State, content: fax.drafts.Content, files: Vec<fax.attach.Attached>, answer: fax.send.Answer, mut cmds: ui.Cmds<fax.app.Msg>)
+    needs { fax.app.World } {
+    reset(mut s)
+    s.reply.answer = .Some(answer.clone())
+    s.reply.files = files.clone()
+    if fax.from.find(s.composer.aliases, content.from) is .Some(_) { s.reply.from = .Some(content.from.clone()) }
+    let own: Option<fax.signature.Signature> = if content.signature is .Some(html) { .Some(fax.signature.Signature.new(html)) } else { .None }
+    let default = signature(s)
+    s.reply.editor.open_draft(content.body, own, content.quote, content.below)
+    s.reply.editor.default_signature = default
+    s.reply.editor.empty = false
+    open(mut s, mut cmds)
+}
+
+/// Send at the time `at`. The finished message comes to `fax.compose_hooks.finished`.
+pub fn schedule(mut s: fax.app.State, at: i64) { send(mut s, .Some(at)) }
+
+fn send(mut s: fax.app.State, at: Option<i64>) {
+    if !s.reply.open { return }
+    if fax.attach.problem(s.reply.files) is .Some(text) { s.mail.status = text; return }
+    s.reply.at = at
+    s.reply.editor.ask(.Send)
+}
+
+/// The box can show: a thread is open, and no selection takes its place.
+fn ready(s: fax.app.State) -> bool { s.thread() is .Some(_) && s.select.is_empty() }
+
+pub fn update(mut s: fax.app.State, m: Msg, mut cmds: ui.Cmds<fax.app.Msg>) needs { fax.app.World } {
+    let store = s.signatures.store.clone()
+    match m {
+        .Open => open(mut s, mut cmds)
+        .Close => close_box(mut s, mut cmds)
+        .Click => fax.respond.answer(mut s, .Reply, .None, fax.native.Native.command_down(), mut cmds)
+        .Answer(kind) => fax.respond.answer(mut s, kind, .None, false, mut cmds)
+        .Send => send(mut s, .None)
+        .Later => fax.compose_hooks.later(mut s, .Reply)
+        .Move => {
+            if !s.reply.open { return }
+            if s.composer.composer is .Some(_) { s.mail.status = "Close the open message first"; return }
+            s.reply.moves = true
+            s.reply.editor.ask(.Send)
+        }
+        .AttachHere => { open(mut s, mut cmds); attach(mut s) }
+        .Attach => attach(mut s)
+        .RemoveFile(at) => {
+            if at < s.reply.files.len() { let _ = s.reply.files.try_remove(at) }
+            fax.compose_hooks.edited(mut s, .Reply)
+            if s.reply.files.is_empty() { focus(mut s, mut cmds) } else { to_chip(mut s, std.num.min(at, s.reply.files.len() - 1), mut cmds) }
+        }
+        .PreviewFile(at) => { to_chip(mut s, at, mut cmds); fax.attach_preview.show(mut s, .Reply, at) }
+        .PreviewFiles => {
+            if !ready(s) || s.reply.files.is_empty() { return }
+            let at = s.reply.chip ?? 0
+            to_chip(mut s, at, mut cmds)
+            fax.attach_preview.show(mut s, .Reply, at)
+        }
+        .FromHere => {
+            if s.composer.aliases.len() < 2 { return }
+            open(mut s, mut cmds)
+            toggle_from(mut s, mut cmds)
+        }
+        .From => toggle_from(mut s, mut cmds)
+        .PickFrom(at) => pick_from(mut s, at, mut cmds)
+        .Signatures => {
+            if s.reply.menu is .Some(_) { s.reply.menu = .None; focus(mut s, mut cmds); return }
+            if !s.reply.open { return }
+            s.reply.picker = .None
+            let items = fax.signatures.items(store, s.composer.aliases, s.signatures.account)
+            let key = (s.reply.editor.key ?? "none").clone()
+            // Without a row for the signature, no row has the check.
+            let selected = items.len()
+            for i in 0..items.len() { if items[i].key == key { selected = i; break } }
+            let picker = fax.from.Picker.open(selected)
+            picker.highlighted = std.num.min(selected, items.len() - 1)
+            s.reply.menu = .Some(picker)
+            list_keys(mut s, mut cmds)
+        }
+        .PickSignature(at) => {
+            s.reply.menu = .None
+            let items = fax.signatures.items(store, s.composer.aliases, s.signatures.account)
+            if at < items.len() {
+                s.reply.editor.choose_signature(items[at].signature)
+                fax.compose_hooks.edited(mut s, .Reply)
+            }
+            focus(mut s, mut cmds)
+        }
+        .ToggleSignature => s.reply.editor.toggle_signature()
+        .ToggleQuote => s.reply.editor.toggle_quote()
+        .ListKey(key) => list_key(mut s, key, mut cmds)
+        .ToText => { s.reply.picker = .None; s.reply.menu = .None; focus(mut s, mut cmds) }
+        .Tab { back } => {
+            let at = s.reply.chip ?? 0
+            if back && at > 0 { to_chip(mut s, at - 1, mut cmds) }
+            else if !back && at + 1 < s.reply.files.len() { to_chip(mut s, at + 1, mut cmds) }
+            else { focus(mut s, mut cmds) }
+        }
+    }
+}
+
+/// A list of the box has the keys, not the page.
+fn list_keys(mut s: fax.app.State, mut cmds: ui.Cmds<fax.app.Msg>) {
+    fax.editor_view.to_app(mut s)
+    cmds.focus(ui.NO_KEY)
+}
+
+fn to_chip(mut s: fax.app.State, at: u64, mut cmds: ui.Cmds<fax.app.Msg>) {
+    s.reply.chip = .Some(at)
+    list_keys(mut s, mut cmds)
+}
+
+fn list_key(mut s: fax.app.State, key: str, mut cmds: ui.Cmds<fax.app.Msg>) needs { fax.app.World } {
+    if s.reply.menu.clone() is .Some(p) {
+        let picker = p
+        let pressed = picker.key(key, fax.signatures.items(s.signatures.store, s.composer.aliases, s.signatures.account).len())
+        s.reply.menu = .Some(picker)
+        if pressed is .Some(.Pick(at)) { update(mut s, .PickSignature(at), mut cmds) }
+        if pressed == .Some(.Close) { update(mut s, .ToText, mut cmds) }
+    } else if s.reply.picker.clone() is .Some(p) {
+        let picker = p
+        let pressed = picker.key(key, s.composer.aliases.len())
+        s.reply.picker = .Some(picker)
+        if pressed is .Some(.Pick(at)) { pick_from(mut s, at, mut cmds) }
+        if pressed == .Some(.Close) { update(mut s, .ToText, mut cmds) }
+    }
+}
+
+// ---- open and close ----
+
+/// Show the box below the thread, with the caret in it. The mail stays above it.
+fn open(mut s: fax.app.State, mut cmds: ui.Cmds<fax.app.Msg>) {
+    if !ready(s) { return }
+    let opens = !s.reply.open
+    s.reply.open = true
+    focus(mut s, mut cmds)
+    if !opens { return }
+    s.reply.opens = true
+    show_newest(mut s)
+}
+
+/// Escape in the box: a save of its text can start, then the box closes and the list has the keys.
+fn close_box(mut s: fax.app.State, mut cmds: ui.Cmds<fax.app.Msg>) needs { fax.app.World } {
+    if !s.reply.open { return }
+    fax.compose_hooks.closes(mut s, .Reply)
+    reset(mut s)
+    list_keys(mut s, mut cmds)
+}
+
+/// Close the box and start it again empty, for the open thread.
+pub fn reset(mut s: fax.app.State) needs { fax.app.World } {
+    let shows = s.reply.open
+    fax.attach_preview.end_of(mut s, .Reply)
+    let signature = signature(s)
+    s.reply = Part { editor: std.mem.replace(mut s.reply.editor, fax.editor.Editor {}), asked: std.mem.take(mut s.reply.asked), from: s.reply.from.clone(), seen: s.reply.seen.clone() }
+    s.reply.editor.reset(signature, s.signatures.store.below_quote())
+    if shows { show_newest(mut s) }
+}
+
+/// Load the page of the mail again, with the newest message at the top. The row with the answers
+/// shows only while the box is closed.
+fn show_newest(mut s: fax.app.State) {
+    let .Some(t) = s.thread() else { return }
+    let shown = fax.draft_ui.without_open_draft(s, t)
+    s.fold.anchor = "m-${shown.messages[shown.messages.len() - 1].id}"
+    s.page += 1
+}
+
+/// After each message: another thread closes the box, and the quote waits for the bodies.
+pub fn follow(mut s: fax.app.State) needs { fax.app.World } {
+    let now: Option<(str, u64)> = if s.mail.selected is .Some(id) { .Some((id.clone(), s.page)) } else { .None }
+    if s.reply.seen == now { return }
+    let old: Option<str> = if s.reply.seen is .Some(x) { .Some(x.0.clone()) } else { .None }
+    if old != s.mail.selected {
+        if s.reply.open { fax.compose_hooks.closes(mut s, .Reply); s.reply.open = false; fax.editor_view.app_has_keys(mut s) }
+        s.reply.from = .None
+        s.reply.answer = .None
+        take_newest(mut s)
+        s.reply.editor.style(s.palette())
+        let answer = s.reply.answer.clone()
+        reset(mut s)
+        s.reply.answer = answer
+    }
+    // A text in the box answers the message that it was written for.
+    if !s.reply.open || s.reply.editor.empty { take_newest(mut s) }
+    s.reply.seen = now
+    if s.reply.editor.quoted { return }
+    let .Some(a) = s.reply.answer.clone() else { return }
+    if fax.respond.quote_of(s, a.thread_id, a.message, .Reply) is .Some(q) { s.reply.editor.set_quote(q.0) }
+}
+
+fn take_newest(mut s: fax.app.State) {
+    let .Some(t) = s.thread() else { return }
+    s.reply.answer = .Some(fax.send.Answer { thread_id: t.id.clone(), message: t.last().to_owned(), kind: .Reply })
+}
+
+// ---- the From address and the signature ----
+
+/// The send-as address of the reply: the choice of the user, or else the address that got the message.
+pub fn alias(s: fax.app.State) -> Option<fax.gmail.Alias> {
+    if s.reply.from is .Some(email) { if fax.from.find(s.composer.aliases, email) is .Some(a) { return .Some(a) } }
+    let .Some(a) = s.reply.answer else { return .None }
+    fax.from.alias_for(s.composer.aliases, a.message)
+}
+
+/// The reply default of the send-as address.
+fn signature(s: fax.app.State) -> Option<fax.signature.Signature> {
+    let email: Option<str> = if alias(s) is .Some(a) { .Some(a.email.clone()) } else { .None }
+    fax.signatures.default_for(s.signatures.store, s.composer.aliases, s.signatures.account, email, .Reply)
+}
+
+/// The signature of the account arrived. It goes into a box that has none yet.
+pub fn signature_arrived(mut s: fax.app.State) { let x = signature(s); s.reply.editor.set_signature(x) }
+
+fn toggle_from(mut s: fax.app.State, mut cmds: ui.Cmds<fax.app.Msg>) {
+    if !s.reply.open || s.composer.aliases.len() < 2 { return }
+    if s.reply.picker is .Some(_) { s.reply.picker = .None; focus(mut s, mut cmds); return }
+    s.reply.menu = .None
+    let at: u64 = 0
+    if alias(s) is .Some(own) { for i in 0..s.composer.aliases.len() { if s.composer.aliases[i].email == own.email { at = i } } }
+    s.reply.picker = .Some(fax.from.Picker.open(at))
+    list_keys(mut s, mut cmds)
+}
+
+fn pick_from(mut s: fax.app.State, at: u64, mut cmds: ui.Cmds<fax.app.Msg>) needs { fax.app.World } {
+    s.reply.picker = .None
+    focus(mut s, mut cmds)
+    if at >= s.composer.aliases.len() { return }
+    let email = s.composer.aliases[at].email.clone()
+    if alias(s) is .Some(own) { if own.email == email { return } }
+    s.reply.from = .Some(email)
+    let x = signature(s)
+    s.reply.editor.swap_signature(x)
+    fax.compose_hooks.edited(mut s, .Reply)
+}
+
+// ---- the files ----
+
+fn attach(mut s: fax.app.State) needs { fax.app.World } {
+    if !ready(s) { return }
+    if !s.is_demo() { s.editors.attach = .Some(.Reply); return }
+    for f in fax.demo.attachable() { s.reply.files.push(f.clone()) }
+    fax.compose_hooks.edited(mut s, .Reply)
+}
+
+/// Files from the open panel, or dropped on the box.
+fn take_paths(mut s: fax.app.State, paths: Vec<str>) needs { fax.app.World } {
+    if s.thread() is .None { return }
+    let (files, error) = fax.attach.from_paths(paths, s.is_demo())
+    for f in files { s.reply.files.push(f.clone()) }
+    if !files.is_empty() { fax.compose_hooks.edited(mut s, .Reply) }
+    if error is .Some(text) { s.mail.status = text.clone() }
+}
+
+// ---- the parts of the page ----
+
+/// The page of the box told something.
+pub fn told(mut s: fax.app.State, t: fax.editor.Told, mut cmds: ui.Cmds<fax.app.Msg>) needs { fax.app.World } {
+    match t {
+        .Edited => fax.compose_hooks.edited(mut s, .Reply)
+        .Focused => { s.reply.chip = .None; cmds.focus(ui.NO_KEY) }
+        .Escape => close_box(mut s, mut cmds)
+        .Output(parts) => if std.mem.replace(mut s.reply.moves, false) { move_out(mut s, parts, mut cmds) } else { finish(mut s, parts, mut cmds) }
+        .Snapshot(parts) => {
+            let .Some(b) = s.reply.asked.try_remove(0) else { return }
+            fax.compose_hooks.snapshot(mut s, letter(s, b, parts), parts.empty)
+        }
+        .Body(text) => fax.template_ui.take_body(mut s, text)
+        .Files(paths) => take_paths(mut s, paths)
+        .Command { key, shift } => {
+            if key == "t" && shift { fax.app.update(mut s, .Templates(.Open), mut cmds) }
+            else if command(key, shift) is .Some(m) { update(mut s, m, mut cmds) }
+        }
+        // The box has no field for a link, and no other field.
+        .Tab(_) | .Link(_) => ()
+    }
+}
+
+/// What `⌘` and this key do in the page.
+fn command(key: str, shift: bool) -> Option<Msg> {
+    match (key, shift) {
+        ("enter", false) => .Some(.Send)
+        ("enter", true) => .Some(.Later)
+        ("a", true) => .Some(.Attach)
+        ("f", true) => .Some(.From)
+        ("l", true) => .Some(.Signatures)
+        ("o", true) => .Some(.ToggleQuote)
+        ("p", true) => .Some(.Move)
+        ("s", true) => .Some(.ToggleSignature)
+        ("y", false) => .Some(.PreviewFiles)
+        _ => .None
+    }
+}
+
+fn base(s: fax.app.State) -> Option<Base> {
+    let .Some(a) = s.reply.answer else { return .None }
+    .Some(Base { answer: a.clone(), alias: alias(s), files: s.reply.files.clone(), quote: s.reply.editor.quote.clone() })
+}
+
+fn letter(s: fax.app.State, b: Base, parts: fax.editor.Parts) -> fax.send.Letter {
+    let original = b.answer.message
+    let (to, _) = fax.reply.recipients(original, fax.respond.my_addresses(s), .Reply)
+    let (text, html) = parts.mail()
+    let inline: Vec<fax.mime.File> = []
+    if b.quote is .Some(q) { let done = q.embed(html); html = done.0.clone(); inline = done.1.clone() }
+    let (from, reply_address) = fax.from.headers(b.alias)
+    let message = fax.compose.Outgoing {
+        from, reply_address, to: fax.reply.header_items(to), subject: fax.reply.subject(.Reply, original.subject)
+        text, html, inline, files: b.files.clone(), quote: if parts.quote is .Some(_) { .Some(parts.open) } else { .None }
+    }
+    fax.send.Letter { owner: .Reply, message, answer: .Some(b.answer.clone()) }
+}
+
+/// The box closes at a send. A reply without text does not go out, also with the signature.
+fn finish(mut s: fax.app.State, parts: fax.editor.Parts, mut cmds: ui.Cmds<fax.app.Msg>) needs { fax.app.World } {
+    let at = s.reply.at.take()
+    if parts.empty || !s.signed_in() { return }
+    let .Some(b) = base(s) else { return }
+    let l = letter(s, b, parts)
+    reset(mut s)
+    list_keys(mut s, mut cmds)
+    fax.compose_hooks.finished(mut s, l, at)
+}
+
+/// The composer opens with the reply: the recipients, the text, the signature, the quote and the files.
+fn move_out(mut s: fax.app.State, parts: fax.editor.Parts, mut cmds: ui.Cmds<fax.app.Msg>) needs { fax.app.World } {
+    let .Some(b) = base(s) else { return }
+    let l = letter(s, b, parts)
+    let made: Option<fax.drafts.Marker> = try fax.drafts.Marker.new(.Some(.Reply))
+    let .Some(marker) = made else { return }
+    let draft = fax.composer_ui.Draft { content: fax.drafts.of_outgoing(l.message, marker), files: l.message.files.clone(), answer: l.answer.clone() }
+    if !fax.composer_ui.open_draft(mut s, draft) { return }
+    // The draft of the box goes with the message.
+    fax.draft_ui.move_reply_job(mut s)
+    reset(mut s)
+    fax.composer_ui.show(mut s, mut cmds)
+}
+
+/// Escape in the window. The result is true when something closed.
+pub fn close(mut s: fax.app.State) -> bool {
+    let was = popup_open(s) || s.reply.chip is .Some(_)
+    s.reply.picker = .None
+    s.reply.menu = .None
+    s.reply.chip = .None
+    was
+}
+
+/// The keys while no dialog is open and a list shows.
+pub fn keys(s: fax.app.State, mut v: ui.View<fax.app.Msg>) {
+    let (none, shift, cmd) = (ui.Mods {}, ui.Mods { shift: true, cmd: true }, ui.Mods { cmd: true })
+    if !ready(s) { return }
+    v.key(.Char { ch: 'r' }, none, .Reply(.Open))
+    v.key(.Char { ch: 'a' }, none, .Reply(.Answer(.ReplyAll)))
+    v.key(.Char { ch: 'f' }, none, .Reply(.Answer(.Forward)))
+    v.key(.Char { ch: 'a' }, shift, .Reply(.AttachHere))
+    v.key(.Char { ch: 'f' }, shift, .Reply(.FromHere))
+    v.key(.Char { ch: 'y' }, cmd, .Reply(.PreviewFiles))
+    if s.reply.open { v.key(.Char { ch: 'p' }, shift, .Reply(.Move)) }
+    let .Some(at) = s.reply.chip else { return }
+    for key in [ui.KeyIn.Enter, ui.KeyIn.Space] { v.key(key, none, .Reply(.PreviewFile(at))) }
+    for key in [ui.KeyIn.Backspace, ui.KeyIn.Delete] { v.key(key, none, .Reply(.RemoveFile(at))) }
+    v.key(.Tab, none, .Reply(.Tab { back: false }))
+    v.key(.Tab, ui.Mods { shift: true }, .Reply(.Tab { back: true }))
+}

@@ -1,0 +1,34 @@
+/// The signature of a release: Ed25519 over a message that holds the version and the SHA-256 of
+/// `Fax.tar.gz`.
+namespace fax.update
+
+/// The data that the release key signs. The version is in it, so that an old signed archive cannot
+/// come back under a new version number.
+pub fn message(version: str, archive: [u8]) -> str {
+    "fax-update-v1\nversion=$version\nsha256=${hex(std.crypto.sha256(archive))}\n"
+}
+
+fn hex(bytes: [u8]) -> str {
+    let out: str = ""
+    for b in bytes {
+        for n in [b / 16, b % 16] { out.push_char(std.text.Char(std.enc.hex_digit_in(n.to_u64(), .Lower).to_u32())) }
+    }
+    out
+}
+
+/// True when `signature` (the text of `Fax.tar.gz.sig`: base64 of 64 bytes) is a signature of `key`
+/// over the message of `version` and `archive`.
+pub fn verify(key: [u8; 32], version: str, archive: [u8], signature: str) -> bool {
+    let bytes: Option<Vec<u8>> = try std.enc.base64_decode_vec(signature.trim(), .Standard)
+    let .Some(raw) = bytes else { return false }
+    raw.len() == 64 && std.crypto.ed25519_verify_bytes(key, std.bytes.of_str(message(version, archive)), raw) == .Valid
+}
+
+/// 64 hex characters to 32 bytes.
+pub fn parse_key(digits: str) -> Option<[u8; 32]> {
+    let text = std.bytes.of_str(digits.trim())
+    if text.len() != 64 { return .None }
+    let key: [u8; 32] = [0; 32]
+    for i in 0..32 { key[i] = fax.text.hex_value(text[2 * i])? * 16 + fax.text.hex_value(text[2 * i + 1])? }
+    .Some(key)
+}

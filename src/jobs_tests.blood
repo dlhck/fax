@@ -1,0 +1,121 @@
+namespace fax.jobs
+
+layer NoRandom: std.sys.Random { fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } { Vec.filled(n, 0) } }
+bundle FakeWeb = { fax.os.Http.Script, std.sys.Clock.Test, NoRandom, std.sys.Stdio.Null, std.tasks.Tasks.Deterministic }
+
+fn answer(status: u16, body: str) needs { fax.os.HttpTape } { fax.os.HttpTape.push(.Some(fax.os.Reply { status, body: std.bytes.of_str(body) })) }
+fn session() -> fax.gmail.Gmail needs { fax.os.HttpTape } {
+    answer(200, "{\"access_token\": \"one\", \"expires_in\": 3600}")
+    let config = fax.config.Config { google_client_id: "client", google_client_secret: "secret", client_from: .Keychain, own: false, typesafe_api_key: .None, jev_key_from: .None }
+    fax.gmail.connect(fax.oauth.auth(config, "refresh"))
+}
+fn thread_json(id: str, history: str) -> str {
+    "{\"id\": \"$id\", \"historyId\": \"$history\", \"messages\": [{\"id\": \"$id-1\", \"threadId\": \"$id\", \"labelIds\": [\"INBOX\"], \"internalDate\": \"1700000000000\", \"payload\": {\"mimeType\": \"text/plain\", \"headers\": [{\"name\": \"Subject\", \"value\": \"Subject $id\"}]}}]}"
+}
+/// Does each job of the list until none is left. Returns the number of jobs.
+fn work(g: fax.gmail.Gmail, mut b: fax.mailbox.Mailbox) -> u64 needs { fax.gmail.Web, std.tasks.Tasks } {
+    let now = std.sync.Shared.new_mutex<Now>(Now {})
+    let count = 0
+    while b.jobs.try_remove(0) is .Some(job) {
+        let current = if b.run is .Some(r) { r.id } else { 0 }
+        std.sync.Shared.with_mutex(now) { mut n => n.run = current }
+        let _ = take(mut b, run(g, job, now), 0.0)
+        count += 1
+    }
+    std.sync.Shared.release_mutex(move now)
+    count
+}
+
+test "a sync goes from the list to the threads through Gmail" {
+    provide { FakeWeb } {
+        let g = session()
+        let b = fax.mailbox.Mailbox {}
+        b.sync()
+        answer(200, "{\"threads\": [{\"id\": \"a\", \"historyId\": \"1\"}, {\"id\": \"b\", \"historyId\": \"1\"}, {\"id\": \"gone\", \"historyId\": \"1\"}]}")
+        answer(200, thread_json("a", "1"))
+        answer(200, thread_json("b", "1"))
+        answer(404, "")
+        assert work(g, mut b) == 2
+        assert std.text.join(b.ids(), " ") == "a b" && b.listed.len() == 2 && b.run is .None
+        // The next sync finds one change, and a rate limit makes it wait and go on.
+        b.sync()
+        answer(200, "{\"threads\": [{\"id\": \"a\", \"historyId\": \"2\"}, {\"id\": \"b\", \"historyId\": \"1\"}]}")
+        fax.os.HttpTape.push(.Some(fax.os.Reply { status: 429, retry_after: .Some("2") }))
+        answer(200, thread_json("a", "2"))
+        // The list, the piece, the wait, and the piece again.
+        assert work(g, mut b) == 4
+        assert b.data.get_view("a") is .Some(a) && a.history_id == "2" && b.run is .None
+        // The open thread loads its bodies.
+        assert b.load_thread("a")
+        answer(200, thread_json("a", "2"))
+        assert work(g, mut b) == 1 && !b.partial("a")
+        // Without a network, the list stays and the status says why.
+        b.sync()
+        let _ = work(g, mut b)
+        assert b.run is .None && b.ids().len() == 2 && b.status != "Syncing…"
+        g.release()
+    }
+}
+
+test "the job of an older sync stops before its next request" {
+    provide { FakeWeb } {
+        let g = session()
+        let now = std.sync.Shared.new_mutex<Now>(Now {})
+        let wanted: Vec<fax.mailbox.Wanted> = [fax.mailbox.Wanted { id: "a" }]
+        let e = run(g, .Threads { run: 1, wanted }, now)
+        assert e is .Piece { fetched, error, .. } && fetched.is_empty() && error is .Some(_)
+        assert fax.os.HttpTape.sent().is_empty()
+        std.sync.Shared.release_mutex(move now)
+        g.release()
+    }
+}
+
+layer NoWake: Wake { fn fd() -> i32 { -1 } fn wake() {} fn drain() {} }
+test "the workers answer each job and stop" {
+    provide { fax.os.Http.Offline, std.sys.Clock.Live, NoRandom, std.sys.Stdio.Null, std.tasks.PoolTasks, std.sys.SystemFs, NoWake, std.sys.Threads.Live, std.sys.Net.Live, fax.os.LimitedHttp.Offline, fax.os.Desktop.None, std.sys.Process.Test, fax.update.Access.None, fax.native.Native.None } {
+        let p = Pool.start()
+        let line = Line.open(7, fax.oauth.offline())
+        let b = fax.mailbox.Mailbox {}
+        b.sync()
+        line.tell({ mut n => n.run = 1 })
+        let _ = b.load_thread("a")
+        let work: Vec<Work> = []
+        for job in move std.mem.take(mut b.jobs) { work.push(.Mail(job)) }
+        p.send(line, move work)
+        let got: Vec<Answer> = []
+        while got.len() < 2 { for a in p.answers() { got.push(a.clone()) } }
+        for a in got {
+            assert a.session == 7
+            let _ = take(mut b, a.event, 0.0)
+        }
+        assert b.run is .None && b.loading.is_empty()
+        p.close()
+        line.close()
+    }
+}
+
+test "the thread of the imap signal tells its state and ends with the session" {
+    provide { fax.os.Http.Offline, std.sys.Clock.Live, NoRandom, std.sys.Stdio.Null, std.tasks.PoolTasks, std.sys.SystemFs, NoWake, std.sys.Threads.Live, std.sys.Net.Live, fax.os.LimitedHttp.Offline, fax.os.Desktop.None, Tls, std.sys.Process.Test, fax.update.Access.None, fax.native.Native.None } {
+        let p = Pool.start()
+        // Without a token, it does not connect.
+        let line = Line.open(7, fax.oauth.offline())
+        p.listen(line, "ada@example.com")
+        let got: Vec<Answer> = []
+        while got.is_empty() { for a in p.answers() { got.push(a.clone()) } }
+        assert got[0].session == 7 && got[0].event is .Instant(.State(.Connecting))
+        line.close()
+        p.close()
+    }
+}
+
+test "a check asks for the history id" {
+    provide { FakeWeb, std.sys.SystemFs, std.sys.Threads.Live, std.sys.Net.Live, fax.os.LimitedHttp.Offline, fax.os.Desktop.None, std.sys.Process.Test, fax.update.Access.None, fax.native.Native.None } {
+        let g = session()
+        let now = std.sync.Shared.new_mutex<Now>(Now {})
+        answer(200, "{\"emailAddress\": \"ada@example.com\", \"historyId\": \"12\"}")
+        assert perform(g, .Check, now) is .Checked { id: .Some(id), error: .None } && id == "12"
+        assert perform(g, .Check, now) is .Checked { id: .None, error: .Some(_) }
+        std.sync.Shared.release_mutex(move now)
+        g.release()
+    }
+}

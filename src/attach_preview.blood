@@ -1,0 +1,95 @@
+/// Quick Look for the files of an outgoing message: the chips of the composer and of the reply box.
+///
+/// A file that the user attached from disk shows from its own path, and Fax never changes it. The
+/// bytes of a forwarded file go to a private file in the folder of the previews, and that file goes
+/// away with the panel. A file that loads or did not load shows no panel: its chip says why. Demo mode
+/// shows no copy and writes no file.
+namespace fax.attach_preview
+
+/// The file of a chip that the panel shows.
+@derive(Eq, Show)
+pub struct Chip {
+    pub owner: fax.send.Owner
+    pub index: u64
+    pub name: str
+    pub path: str
+    /// Fax wrote the file, so Fax removes it.
+    pub temp: bool = false
+}
+
+/// What the panel gets for a file.
+@derive(Eq, Show)
+enum Plan {
+    Path(str)
+    /// The panel gets a private copy.
+    Bytes(Vec<u8>)
+    Wait
+}
+
+fn plan(f: fax.attach.Attached) -> Result<Plan, str> needs { std.sys.Fs } {
+    match f.source {
+        .Path { path, .. } => match try std.sys.Fs.lstat(path) {
+            .Ok(m) => if m.kind == .File { .Ok(.Path(path.clone())) } else { .Err("${f.name} is not a file now") }
+            .Err(e) => .Err(if e.kind == .NotFound { "${f.name} is gone. Remove it or attach it again" } else { "${f.name} cannot be read" })
+        }
+        .Bytes(bytes) => .Ok(.Bytes(bytes.clone()))
+        _ => .Ok(.Wait)
+    }
+}
+
+fn file(s: fax.app.State, owner: fax.send.Owner, at: u64) -> Option<fax.attach.Attached> {
+    let files: Vec<fax.attach.Attached> = []
+    if owner == .Reply { files = s.reply.files.clone() } else if s.composer.composer is .Some(c) { files = c.files.clone() }
+    if at < files.len() { .Some(files[at].clone()) } else { .None }
+}
+
+/// Show file `at` in the panel, or close the panel when it shows this file.
+pub fn show(mut s: fax.app.State, owner: fax.send.Owner, at: u64) needs { fax.app.World } {
+    let .Some(f) = file(s, owner, at) else { return }
+    if s.files.chip is .Some(c) { if c.owner == owner && c.index == at && c.name == f.name { end(mut s); return } }
+    let chip = Chip { owner, index: at, name: f.name.clone(), path: "" }
+    match plan(f) {
+        .Ok(.Wait) => return
+        .Err(error) => { say(mut s, owner, error); return }
+        .Ok(.Path(path)) => chip.path = path.clone()
+        .Ok(.Bytes(bytes)) => match copy(s, f.name, bytes) {
+            .Ok(path) => { chip.path = path.clone(); chip.temp = true }
+            .Err(error) => { end(mut s); say(mut s, owner, error); return }
+        }
+    }
+    // The panel stays open, and shows the new file in place of the old one.
+    if s.files.chip.take() is .Some(old) { remove(old) }
+    if s.files.preview is .Some(_) { fax.files_ui.end_preview(mut s) }
+    fax.native.Native.preview(chip.path)
+    s.files.chip = .Some(chip)
+}
+
+fn copy(s: fax.app.State, name: str, bytes: Vec<u8>) -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, fax.native.Native } {
+    if s.is_demo() { return .Err("Demo mode shows no previews") }
+    let dir = fax.attachments.preview_dir()
+    let made = try std.sys.Fs.create_dir_mode(dir, 0o700)
+    if made is .Err(e) { if e.kind != .Exists { return .Err(e.kind.message()) } }
+    let path = fax.attachments.write_new(dir, name, bytes) catch {
+        std.sys.IoError { kind, .. } => return .Err(kind.message())
+        fax.attachments.TooMany {} => return .Err("too many files with this name")
+    }
+    .Ok(path)
+}
+
+/// Say why the panel does not open. The composer covers the status line, so its footer says it.
+fn say(mut s: fax.app.State, owner: fax.send.Owner, error: str) {
+    let text = "Not shown: $error"
+    if owner == .Composer { fax.composer_ui.with(mut s) { mut c => c.note = .Some(text.clone()) } } else { s.mail.status = text }
+}
+
+fn remove(c: Chip) needs { std.sys.Fs } { if c.temp { let _ = try std.sys.Fs.remove(c.path) } }
+
+/// Close the panel of a chip and remove its copy.
+pub fn end(mut s: fax.app.State) needs { fax.app.World } {
+    let .Some(c) = s.files.chip.take() else { return }
+    fax.native.Native.end_preview()
+    remove(c)
+}
+
+/// Close the panel when it shows a chip of `owner`.
+pub fn end_of(mut s: fax.app.State, owner: fax.send.Owner) needs { fax.app.World } { if s.files.chip is .Some(c) { if c.owner == owner { end(mut s) } } }

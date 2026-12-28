@@ -4,11 +4,11 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Fax, a native Gmail client for macOS</title>
-<meta name="description" content="Fax is a keyboard-first Gmail client for macOS, written in Rust. Free and open source, with no server between you and Gmail.">
+<meta name="description" content="Fax is a keyboard-first Gmail client for macOS, written in Blood. Free and open source, with no server between you and Gmail.">
 <meta name="theme-color" content="#00aaff">
 <meta property="og:type" content="website">
 <meta property="og:title" content="Fax, a native Gmail client for macOS">
-<meta property="og:description" content="Keyboard first, written in Rust, open source. No server between you and Gmail.">
+<meta property="og:description" content="Keyboard first, written in Blood, open source. No server between you and Gmail.">
 <!-- Absolute, because link previews need it. -->
 <meta property="og:image" content="https://fax.dlhck.com/img/social.png">
 <meta property="og:image:alt" content="The word Fax above the Fax inbox, which comes out of a black paper slot">
@@ -54,7 +54,7 @@ if (!location.hash && performance.getEntriesByType("navigation")[0]?.type === "n
       </dl>
       <ul class="ticks">
         <li class="on"><span class="vh">Yes: </span>Keyboard first</li>
-        <li class="on"><span class="vh">Yes: </span>Written in Rust</li>
+        <li class="on"><span class="vh">Yes: </span>Written in Blood</li>
         <li class="on"><span class="vh">Yes: </span>Open source</li>
         <li><span class="vh">No: </span>Electron</li>
         <li><span class="vh">No: </span>Analytics</li>
@@ -63,7 +63,7 @@ if (!location.hash && performance.getEntriesByType("navigation")[0]?.type === "n
     </div>
     <div class="actions">
       <a class="button" href="https://github.com/dlhck/fax/releases/latest">Download for macOS</a>
-      <p>Free. Needs macOS 13 or later, a Mac with Apple silicon and <a href="#setup">your own Google client</a>.</p>
+      <p>Free. Needs macOS 15 or later, a Mac with Apple silicon and <a href="#setup">your own Google client</a>.</p>
     </div>
   </section>
 
@@ -78,7 +78,7 @@ if (!location.hash && performance.getEntriesByType("navigation")[0]?.type === "n
       <span class="beam" aria-hidden="true"></span>
     </figure>
     <div class="caption">
-      <p>Fax draws its interface on the GPU with <a href="https://www.gpui.rs/">GPUI</a>, the framework of the Zed editor. HTML mail opens in the WebKit view that macOS already has. The mail here is invented.</p>
+      <p>Fax draws its interface on the GPU. It is written in <a href="https://blood-lang.org/">Blood</a>. HTML mail opens in the WebKit view that macOS already has. The mail here is invented.</p>
       <button type="button" class="quiet" id="rescan">Scan it again</button>
     </div>
   </section>
@@ -242,7 +242,8 @@ if (!location.hash && performance.getEntriesByType("navigation")[0]?.type === "n
         <p>Or try it with invented mail and no account:</p>
         <pre tabindex="0"><code>git clone https://github.com/dlhck/fax.git
 cd fax
-cargo run --release -- --demo inbox</code></pre>
+blood pkg fetch
+FAX_DEMO=1 blood run --release</code></pre>
       </div>
       <a class="stamp" href="https://github.com/dlhck/fax">Open source<br><b>Apache 2.0</b><br>Read the code</a>
     </div>

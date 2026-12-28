@@ -1,0 +1,312 @@
+/// Markdown from the composer, converted to the HTML and plain-text parts of a mail. The HTML uses
+/// plain tags with inline styles, because mail clients drop style sheets and classes.
+namespace fax.markdown
+
+const CODE_FONT: str = "font-family:Menlo,Consolas,monospace;font-size:90%"
+
+/// A mail has no base URL, so a link without a scheme, such as `example.com`, goes nowhere. Give it
+/// `https:`, or `mailto:` for an address.
+fn href(url: str) -> str {
+    if url.is_empty() || url.starts_with("#") || url.starts_with("/") || has_scheme(url) { return url.clone() }
+    if fax.text.has_byte(url, '@') { "mailto:$url" } else { "https://$url" }
+}
+
+fn has_scheme(url: str) -> bool {
+    let .Some((scheme, _)) = fax.text.split_once(url, ":") else { return false }
+    for i in 0..scheme.len() {
+        let b = scheme.byte(i)
+        if !fax.text.is_alnum(b) && !fax.text.has_byte("+-.", b) { return false }
+    }
+    !scheme.is_empty()
+}
+
+fn escape(text: str) -> str {
+    text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+}
+
+/// The text of the parser, which gives slices of its UTF-8 input.
+fn str_of(bytes: [u8]) -> str { std.text.from_utf8_lossy(bytes) }
+
+/// The text of a code or HTML block without its last line end.
+fn block_text(bytes: [u8]) -> str {
+    let text = str_of(bytes)
+    fax.text.strip_suffix(text, "\n") ?? text
+}
+
+/// The inline content of one block, as HTML or as text.
+struct Line {
+    html: bool
+    out: str = ""
+    /// The URL of the open link, and where its text starts in `out`.
+    link: str = ""
+    link_from: u64 = 0
+    /// The URL of the open image. Its content goes to `alt` as text.
+    image: Option<str> = .None
+    images: u64 = 0
+    alt: str = ""
+}
+
+fn Line.text(mut l: Line, text: str) {
+    if l.image is .Some(_) { l.alt.push(text) } else if l.html { l.out.push(escape(text)) } else { l.out.push(text) }
+}
+
+/// A tag. The plain text and the text of an image have none.
+fn Line.tag(mut l: Line, tag: str) { if l.html && l.image is .None { l.out.push(tag) } }
+
+fn Line.open_link(mut l: Line, url: str) {
+    if l.image is .Some(_) { return }
+    l.link = url.clone()
+    l.link_from = l.out.len()
+    l.tag("<a href=\"${escape(href(url))}\">")
+}
+
+fn Line.end_link(mut l: Line) {
+    if l.image is .Some(_) { return }
+    l.tag("</a>")
+    if l.html { return }
+    let url = href(l.link)
+    let shown: str = l.out[l.link_from..l.out.len()].clone()
+    if shown != (fax.text.strip_prefix(url, "mailto:") ?? url) && shown != l.link { l.out.push(" ($url)") }
+}
+
+fn Line.add(mut l: Line, event: md.Inline) {
+    match event {
+        .Text { text } => l.text(str_of(text)),
+        .Code { text } => {
+            l.tag("<code style=\"$CODE_FONT;background:#f4f4f5;padding:1px 4px;border-radius:3px\">")
+            l.text(str_of(text))
+            l.tag("</code>")
+        }
+        // Raw HTML shows as the text the user typed.
+        .Html { text } => l.text(str_of(text)),
+        .Autolink { kind, text, .. } => {
+            let shown = str_of(text)
+            l.open_link(match kind { .Email => "mailto:$shown", .Www => "http://$shown", .Uri | .Address => shown })
+            l.text(shown)
+            l.end_link()
+        }
+        .Open { tag } => l.tag(match tag { .Em => "<em>", .Strong => "<strong>", .Del => "<del>" }),
+        .Close { tag } => l.tag(match tag { .Em => "</em>", .Strong => "</strong>", .Del => "</del>" }),
+        .Link { dest, .. } => l.open_link(str_of(dest)),
+        .EndLink => l.end_link(),
+        .Image { dest, .. } => {
+            if l.image is .None { l.image = .Some(str_of(dest)) }
+            l.images += 1
+        }
+        .EndImage => {
+            l.images -= 1
+            if l.images > 0 { return }
+            let url = (l.image ?? "").clone()
+            l.image = .None
+            if l.html { l.out.push("<img src=\"${escape(url)}\" alt=\"${escape(l.alt)}\" style=\"max-width:100%\">") } else { l.out.push(l.alt) }
+            l.alt = ""
+        }
+        .Break { kind } => if kind is .Hard && l.html { l.tag("<br>") } else { l.text("\n") },
+    }
+}
+
+fn line(mut inlines: md.Inlines, content: [u8], html: bool) -> str {
+    let l = Line { html }
+    inlines.parse(content) { event => l.add(event) }
+    l.out.clone()
+}
+
+/// The cells of the rows of a table.
+fn rows(batch: md.Batch, mut inlines: md.Inlines, table: [u8], layout: md.TableLayout, html: bool) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    let head: Vec<str> = []
+    for i in layout.start..layout.end { head.push(cell(mut inlines, batch.columns[i].cell.slice(table), html)) }
+    out.push(head)
+    let spans: Vec<md.Span> = []
+    let at = layout.body
+    while at < table.len {
+        let end = std.bytes.find_byte(table, at, table.len, '\n')
+        let row = table[at..end]
+        md.split_table_row(row, mut spans)
+        let cells: Vec<str> = []
+        for s in spans { cells.push(cell(mut inlines, s.slice(row), html)) }
+        out.push(cells)
+        at = end + 1
+    }
+    out
+}
+
+fn cell(mut inlines: md.Inlines, content: [u8], html: bool) -> str {
+    let l = Line { html }
+    inlines.parse_cell(content) { event => l.add(event) }
+    l.out.clone()
+}
+
+/// Whether a blank line is between two items of the list that starts at `first`. A blank line in an
+/// item does not count.
+fn is_spread(batch: md.Batch, source: str, first: u64) -> bool {
+    let depth: u64 = 0
+    for i in first..batch.events.len {
+        match batch.events[i] {
+            .Item { position: .First { .. }, .. } => depth += 1,
+            .Item { position: .Next, .. } => if depth == 1 && blank_before(source, batch.sources[i].start) { return true },
+            .EndList { count, .. } => {
+                if count >= depth { return false }
+                depth -= count
+            }
+            _ => (),
+        }
+    }
+    false
+}
+
+/// Whether the line above the one at `at` is empty. The marks of a quote do not count.
+fn blank_before(source: str, at: u64) -> bool {
+    let i = at
+    while i > 0 && source.byte(i - 1) != '\n' { i -= 1 }
+    if i == 0 { return false }
+    i -= 1
+    while i > 0 && source.byte(i - 1) != '\n' {
+        i -= 1
+        if !fax.text.has_byte(" \t\r>", source.byte(i)) { return false }
+    }
+    true
+}
+
+fn mark(task: md.TaskState, checked: str, open: str) -> str {
+    match task { .Checked => checked.clone(), .Unchecked => open.clone(), .None => "" }
+}
+
+pub fn to_html(markdown: str) -> str {
+    let out: str = ""
+    // For each open list, whether it is spread. Without that, its paragraphs have no `<p>`.
+    let lists: Vec<bool> = []
+    md.parse_events(markdown, .Gfm) { batch, mut inlines =>
+        for i in 0..batch.events.len {
+            match batch.events[i] {
+                .Quote { count } => for _ in 0..count { out.push("<blockquote style=\"margin:0 0 12px;padding-left:12px;border-left:3px solid #d0d0d0;color:#555555\">") },
+                .EndQuote { count } => for _ in 0..count { out.push("</blockquote>") },
+                .Item { kind, position, task } => {
+                    if position is .First { .. } {
+                        lists.push(is_spread(batch, markdown, i))
+                        out.push(match kind { .Bullet => "<ul", .Ordered { start } => if start == 1 { "<ol" } else { "<ol start=\"$start\"" } })
+                        out.push(" style=\"margin:0 0 12px;padding-left:24px\">")
+                    }
+                    out.push("<li>")
+                    out.push(mark(task, "☑ ", "☐ "))
+                }
+                .EndItem => out.push("</li>"),
+                .EndList { kind, count } => for _ in 0..count {
+                    try { let _ = lists.pop()? } catch { NotFound {} => {} }
+                    out.push(if kind is .Bullet { "</li></ul>" } else { "</li></ol>" })
+                },
+                .Heading { level, text } => {
+                    let size: u32 = match level { 1 => 22, 2 => 18, _ => 16 }
+                    out.push("<h$level style=\"margin:16px 0 8px;font-size:${size}px\">${line(mut inlines, text.slice(batch.text), true)}</h$level>")
+                }
+                .Para { text, parent } => {
+                    let content = line(mut inlines, text.slice(batch.text), true)
+                    let tight = parent is .Some(_) && !lists.is_empty() && !lists[lists.len() - 1]
+                    out.push(if tight { content } else { "<p style=\"margin:0 0 12px\">$content</p>" })
+                }
+                .Rule => out.push("<hr style=\"border:none;border-top:1px solid #dddddd;margin:16px 0\">"),
+                .Code { text, .. } => {
+                    out.push("<pre style=\"margin:0 0 12px;padding:8px 12px;background:#f4f4f5;border-radius:4px;white-space:pre-wrap\"><code style=\"$CODE_FONT\">")
+                    out.push(escape(block_text(text.slice(batch.text))))
+                    out.push("</code></pre>")
+                }
+                .Raw { text } => out.push(escape(block_text(text.slice(batch.text)))),
+                .Table { text, layout } => {
+                    out.push("<table style=\"border-collapse:collapse;margin:0 0 12px\">")
+                    for row in rows(batch, mut inlines, text.slice(batch.text), layout, true) {
+                        out.push("<tr>")
+                        for c in row { out.push("<td style=\"border:1px solid #dddddd;padding:4px 8px\">$c</td>") }
+                        out.push("</tr>")
+                    }
+                    out.push("</table>")
+                }
+            }
+        }
+    }
+    out
+}
+
+/// A quote or a list that is open, with its blocks as text. The first level is the message.
+struct Level {
+    blocks: Vec<str> = []
+    /// The finished items of a list.
+    items: Vec<str> = []
+    spread: bool = false
+    ordered: bool = false
+    number: u64 = 0
+    /// What is before the text of the open item, such as `3. ` or `- [x] `.
+    marker: str = ""
+}
+
+fn Level.start_item(mut l: Level, task: md.TaskState) {
+    l.marker = if l.ordered { "${l.number}. " } else { "- " }
+    l.marker.push(mark(task, "[x] ", "[ ] "))
+}
+
+fn Level.end_item(mut l: Level) {
+    let indent = std.text.repeat(" ", l.marker.len())
+    let out: str = l.marker.clone()
+    let next = false
+    for part in std.text.lines(std.text.join(l.blocks, if l.spread { "\n\n" } else { "\n" })) {
+        if next {
+            out.push("\n")
+            if !part.is_empty() { out.push(indent) }
+        }
+        out.push(part)
+        next = true
+    }
+    l.items.push(out)
+    l.blocks = []
+    l.number += 1
+}
+
+fn quoted(blocks: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for part in std.text.lines(std.text.join(blocks, "\n\n")) { out.push(if part.is_empty() { ">" } else { "> $part" }) }
+    std.text.join(out, "\n")
+}
+
+pub fn to_text(markdown: str) -> str {
+    let levels: Vec<Level> = [Level {}]
+    md.parse_events(markdown, .Gfm) { batch, mut inlines =>
+        for i in 0..batch.events.len {
+            let top = levels.len() - 1
+            match batch.events[i] {
+                .Quote { count } => for _ in 0..count { levels.push(Level {}) },
+                .EndQuote { count } => for n in 0..count {
+                    let text = quoted(levels[top - n].blocks)
+                    try { let _ = levels.pop()? } catch { NotFound {} => {} }
+                    levels[top - n - 1].blocks.push(text)
+                },
+                .Item { kind, position, task } => {
+                    if position is .First { .. } {
+                        let level = Level { spread: is_spread(batch, markdown, i) }
+                        if kind is .Ordered { start } {
+                            level.ordered = true
+                            level.number = start
+                        }
+                        levels.push(level)
+                    }
+                    let open = levels.len() - 1
+                    levels[open].start_item(task)
+                }
+                .EndItem => levels[top].end_item(),
+                .EndList { count, .. } => for n in 0..count {
+                    levels[top - n].end_item()
+                    let text = std.text.join(levels[top - n].items, if levels[top - n].spread { "\n\n" } else { "\n" })
+                    try { let _ = levels.pop()? } catch { NotFound {} => {} }
+                    levels[top - n - 1].blocks.push(text)
+                },
+                .Heading { text, .. } | .Para { text, .. } => levels[top].blocks.push(line(mut inlines, text.slice(batch.text), false)),
+                .Rule => levels[top].blocks.push("---"),
+                .Code { text, .. } | .Raw { text } => levels[top].blocks.push(block_text(text.slice(batch.text))),
+                .Table { text, layout } => {
+                    let out: Vec<str> = []
+                    for row in rows(batch, mut inlines, text.slice(batch.text), layout, false) { out.push(std.text.join(row, " | ")) }
+                    levels[top].blocks.push(std.text.join(out, "\n"))
+                }
+            }
+        }
+    }
+    std.text.join(levels[0].blocks, "\n\n")
+}

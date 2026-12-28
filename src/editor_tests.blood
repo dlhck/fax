@@ -1,0 +1,56 @@
+namespace fax.editor
+
+test "a string for the page cannot end a script element" {
+    let text = "</script><script>alert(1)</script>\u{2028}"
+    let s = js_string(text)
+    assert s == r#""\u003c/script>\u003cscript>alert(1)\u003c/script>\u2028""#
+    assert std.json.Value.parse(s)?.as_str() == .Some(text)
+}
+
+test "the signature gets the source colors of the dark filter" {
+    let p = fax.theme.palette(.Graphite, true)
+    let css = properties(.Compose, p)
+    assert css.contains(" --invert: 0.965;")
+    for c in [("bg", p.elevated), ("text", p.text_secondary), ("link", p.brand_text)] {
+        assert css.contains(" --signature-${c.0}: ${fax.theme.css(p.scheme().dark_source(c.1))};")
+    }
+}
+
+test "reads messages and ignores others" {
+    let e = Editor {}
+    assert e.take(r#"{"t":"tab","delta":-1}"#) == .Some(.Tab(-1)) && e.take(r#"{"t":"tab","delta":1}"#) == .Some(.Tab(1))
+    for other in [r#"{"t":"navigate","url":"https://example.com"}"#, r#"{"t":"send"}"#, r#"{"t":"tab"}"#, "not json", "[]"] { assert e.take(other) is .None }
+}
+
+const OUTPUT: str = r#"{"t":"output","html":"<p>x</p>","text":"x","empty":false,"signature":null,"markdown":"**x**"}"#
+
+test "takes the parts only after it asked for them" {
+    let e = Editor {}
+    assert e.take(OUTPUT) is .None
+    e.ask(.Body)
+    e.ask(.Send)
+    // A message without all the parts does not use up the request.
+    assert e.take(r#"{"t":"output","html":"x"}"#) is .None && e.asked.len() == 2
+    assert e.take(OUTPUT) == .Some(.Body("**x**"))
+    assert e.take(OUTPUT) == .Some(.Output(Parts { text: "x", html: "<p>x</p>" }))
+    assert e.take(OUTPUT) is .None
+}
+
+test "the parts have the signature as the page has it" {
+    let e = Editor {}
+    e.reset(.Some(fax.signature.Signature.new("<p>Ann Lee</p>")), false)
+    for case in [(r#""original""#, "Ann Lee", "<p>Ann Lee</p>"), (r#"{"edited":"<b>A</b>"}"#, "A", "<b>A</b>")] {
+        e.ask(.Send)
+        let told = e.take("{\"t\":\"output\",\"html\":\"\",\"text\":\"\",\"empty\":true,\"signature\":${case.0}}")
+        let .Some(.Output(parts)) = told else { assert false; return }
+        assert parts.empty && parts.signature == .Some((case.1.clone(), case.2.clone()))
+    }
+}
+
+test "a new message does not send the old content, and a save of it still comes" {
+    let e = Editor {}
+    e.ask(.Send)
+    e.ask(.Save)
+    e.reset(.None, false)
+    assert e.take(OUTPUT) is .Some(.Body(_)) && e.take(OUTPUT) is .Some(.Snapshot(_))
+}

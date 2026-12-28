@@ -1,0 +1,320 @@
+/// The session of the account: the sign-in, the answers of the background, and Jev.
+namespace fax.session
+
+pub bundle World = { std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Env, std.sys.Stdio, fax.os.Keychain, fax.os.Desktop, fax.disk.Disk, fax.native.Native }
+
+/// Threads that Jev reads at the same time.
+const READERS: u64 = 4
+
+pub struct Session {
+    pub account: fax.accounts.Account = fax.accounts.FIRST
+    /// The Google client and the Jev key. `.None` when there is no client.
+    pub config: Option<fax.config.Config> = .None
+    /// Why there is no Google client.
+    pub problem: str = ""
+    pub on: bool = false
+    /// Counts the sessions. An answer for another session is dropped.
+    pub number: u64 = 0
+    /// The access of a new session. The window loop takes it.
+    pub connect: Option<fax.oauth.Auth> = .None
+    /// Counts the sign-ins. A newer one stops the one that waits for the browser.
+    pub attempt: u64 = 0
+    /// The ids of the `Fax/*` labels by name.
+    pub fax_labels: std.Map<str, str> = []
+    pub cache: fax.store.TriageStore = fax.store.empty()
+    /// The threads that Jev reads, or that wait for it.
+    pub reading: std.Set<str> = []
+    pub waiting: Vec<fax.jev_job.Job> = []
+    pub running: u64 = 0
+    /// The threads that the user took out of the inbox. Jev must not label them again.
+    pub removed: std.Set<str> = []
+    /// The picture with the photo of the account.
+    pub photo: Option<str> = .None
+}
+
+/// How a session ends. `SignInAgain` keeps the files of the account.
+@derive(Copy, Eq)
+pub enum End { SignOut, SignInAgain }
+
+/// Load the settings, and connect when the keychain has a token.
+pub fn start(mut s: fax.app.State) needs { World } {
+    let path = fax.config.path()
+    let moved = try fax.config.migrate(path)
+    if moved is .Err(e) { std.sys.Stdio.eprintln("fax: ${e.text()}") }
+    s.config = fax.config.settings(path)
+    fax.template_ui.load(mut s)
+    load_config(mut s)
+    let .Some(config) = s.session.config.clone() else { return }
+    if fax.oauth.stored_refresh_token(s.session.account) is .Some(token) { connect(mut s, config, token) }
+}
+
+/// Read the Google client and the Jev key again.
+pub fn load_config(mut s: fax.app.State) needs { World } {
+    let account = s.session.account
+    match try fax.config.load(fax.config.path(), fax.config.own_path(account), account) {
+        .Ok(config) => { s.session.config = .Some(config.clone()); s.session.problem = "" }
+        .Err(e) => { s.session.config = .None; s.session.problem = e.text.clone() }
+    }
+}
+
+pub fn sign_in(mut s: fax.app.State) needs { World } {
+    if s.is_demo() { return }
+    let .Some(config) = s.session.config.clone() else { return }
+    s.session.attempt += 1
+    s.work.push(.SignIn { attempt: s.session.attempt, config })
+    s.mail.status = "Waiting for Google in your browser…"
+}
+
+fn connect(mut s: fax.app.State, config: fax.config.Config, token: str) needs { World } {
+    s.session.number += 1
+    s.session.on = true
+    s.session.config = .Some(config.clone())
+    s.session.connect = .Some(fax.oauth.auth(config, token))
+    s.session.cache = fax.store.load(s.session.account)
+    s.setup = fax.setup.Setup {}
+    fax.smart_ui.start(mut s)
+    fax.sync_ui.start(mut s)
+    s.notify = fax.notify_ui.Part {}
+    s.view = .Inbox
+    s.composer.contacts = fax.contacts.Contacts.load(s.session.account)
+    s.signatures.store = fax.signatures.load(fax.signatures.path(s.session.account))
+    s.work.push(.Aliases)
+    fax.storage.start(mut s)
+    fax.draft_ui.start(mut s)
+    fax.later_ui.start(mut s)
+    s.work.push(.Photo)
+    s.sync()
+    if !s.me.is_empty() { fax.storage.account_known(mut s) }
+}
+
+/// End the session. All that the app knows of the account goes.
+pub fn end(mut s: fax.app.State, how: End) needs { World } {
+    let account = s.session.account
+    fax.storage.end(mut s, how == .SignOut)
+    if !s.is_demo() { fax.oauth.sign_out(account) }
+    let forget = how == .SignOut && !s.is_demo()
+    if forget {
+        s.session.cache.delete()
+        fax.contacts.Contacts.delete(account)
+        fax.logos.delete(account)
+    }
+    fax.smart_ui.end(mut s, forget)
+    fax.sync_ui.end(mut s, forget)
+    fax.draft_ui.end(mut s)
+    fax.later_ui.end(mut s)
+    fax.composer_ui.forget(mut s)
+    fax.reply_ui.reset(mut s)
+    s.signatures = fax.signature_ui.Part {}
+    fax.logo_ui.end(mut s)
+    let old = std.mem.replace(mut s.session, Session {})
+    s.session.account = account
+    s.session.config = old.config.clone()
+    s.session.problem = old.problem.clone()
+    s.session.number = old.number + 1
+    s.session.attempt = old.attempt + 1
+    s.fixture = .None
+    s.invite = fax.invite_ui.Part {}
+    s.mail.sign_out()
+    s.view = .Inbox
+    s.me = ""
+    s.name = ""
+    s.labels = []
+    s.triage = []
+    s.work = []
+    s.actions = []
+    s.select = fax.select_ui.Part {}
+    s.search = fax.search_ui.Part {}
+    s.labels_of = fax.label_ui.Part {}
+    s.label_edit = fax.label_edit_ui.Part {}
+    s.fold = fax.fold.Part {}
+    s.inbox_zero = false
+    s.context = fax.context_ui.Part {}
+    s.command = fax.command_ui.Part {}
+    s.notice = .None
+    s.closed = .None
+    s.settings = .None
+    s.notify = fax.notify_ui.Part {}
+    s.refresh(.None)
+}
+
+/// Take an answer of the background. The caller drops the answers of another session.
+pub fn take(mut s: fax.app.State, e: fax.jobs.Event) needs { World } {
+    // The sync can end with this answer.
+    let ticket = if s.mail.run is .Some(run) { run.ticket } else { 0 }
+    fax.storage.take(mut s, e)
+    match e {
+        .Listed { run, listed, next } => {
+            let first = if s.mail.run is .Some(r) { r.page is .None } else { false }
+            let top = first && s.mail.current(run)
+            s.mail.take_list(run, s.hold_out(if first { fax.command_ui.keep_pin(s, s.mail.loaded, listed) } else { listed.clone() }), next)
+            if top && s.mail.loaded == .Label(fax.gmail.INBOX.clone()) { s.session.cache.prune(kept(s)) }
+        }
+        .Changes { run, changes } => {
+            // The check for new mail does not sync again for this id.
+            if s.mail.current(run) && changes is .Some(c) { s.notify.poll.history_id = c.history_id.clone() }
+            fax.storage.take_changes(mut s, run, changes)
+        }
+        .Cached { run, ticket, result } => fax.storage.take_cached(mut s, run, ticket, result)
+        .Replayed { queued, error } => fax.storage.replayed(mut s, queued, error)
+        .Changed { why, id, ops, error } => {
+            s.changed(why, id, ops, error)
+            if error is .None && why is .Action(_) { fax.storage.accepted(mut s, id, ops) }
+            if error is .Some(x) { ended(mut s, x) }
+        }
+        .Bulk(a) => fax.bulk.take(mut s, a)
+        .Label(a) => fax.label_edit_ui.take(mut s, a)
+        .Found(a) => fax.command_ui.take(mut s, a)
+        .Labels { me, labels } => take_labels(mut s, me, labels)
+        .LabelsFailed(x) => ended(mut s, x)
+        .Aliases(aliases) => fax.composer_ui.take_aliases(mut s, aliases)
+        .AliasesFailed(e) => s.mail.status = "No signature: ${e.text()}"
+        .Draft(answer) => s.drafts.answers.push(answer.clone())
+        .Contacts { newer, until } => fax.composer_ui.take_contacts(mut s, newer, until)
+        .ContactsFailed(e) => { s.composer.refreshing = false; s.mail.status = "No contacts: ${e.text()}" }
+        .Attachment { composer, message, part, result } => fax.respond.loaded(mut s, composer, message, part, result)
+        .Photo(photo) => {
+            let .Some(x) = photo else { return }
+            let key = "photo ${s.session.account.number}"
+            s.accounts.hub.pictures.want(fax.picture.Wanted { key: key.clone(), file: x.bytes.clone(), w: 56, h: 56 })
+            s.session.photo = .Some(key)
+        }
+        // The error can contain the URL of the photo.
+        .PhotoFailed => std.sys.Stdio.eprintln("fax: the photo of the account did not load")
+        .SignedIn { config, token } => {
+            if fax.account_ui.refuses(s, token.address) is .Some(text) { s.mail.status = text; return }
+            if !fax.oauth.store_refresh_token(s.session.account, token.token) {
+                s.mail.status = "macOS did not save the sign-in in the keychain"
+                return
+            }
+            s.me = token.address.clone()
+            connect(mut s, config, token.token)
+        }
+        .NotSignedIn { attempt, error } => if attempt == s.session.attempt { s.mail.status = error.text() }
+        .Read { id, last, asked } => { read(mut s, id, last, asked) }
+        .Smart(x) => fax.smart_ui.take(mut s, x)
+        .Filters(x) => fax.filter_ui.take(mut s, x)
+        .Sync(x) => fax.sync_ui.take(mut s, x)
+        .Invite(x) => fax.invite_ui.take(mut s, x)
+        .NotRead { id, last, error } => {
+            done(mut s)
+            s.mail.status = "Jev: ${error.text()}"
+            fax.notify_ui.jev_answered(mut s, id, last, .None)
+        }
+        .Checked { id, error } => if fax.poll.checked(mut s, id, error) is .Some(x) { ended(mut s, x) }
+        .Instant(x) => fax.poll.event(mut s, x)
+        _ => {
+            let before = s.thread()
+            if fax.jobs.take(mut s.mail, e, jitter()) { s.page += 1 } else { new_mail(mut s, move before) }
+        }
+    }
+    fax.notify_ui.elsewhere(mut s, std.mem.take(mut s.mail.new_inbox))
+    fax.storage.taken(mut s)
+    for note in std.mem.take(mut s.mail.notes) {
+        match note {
+            .Synced { first } => { fax.notify_ui.inbox_synced(mut s, first)
+                s.mail.status = "Synced ${fax.dates.short(fax.dates.now() * 1000, fax.dates.now())}"; s.setup.gmail_off = false
+                fax.composer_ui.load_contacts(mut s)
+                if s.session.running == 0 { s.session.reading = [] }
+                fax.storage.synced(mut s, ticket)
+                s.smart.smart.tried = []
+                fax.search_ui.synced(mut s, "")
+                s.sync_ended(true)
+            }
+            .Failed(x) => { s.sync_ended(false); fax.search_ui.synced(mut s, x.text()); ended(mut s, x) }
+        }
+    }
+    s.sort()
+    ask_jev(mut s)
+    s.refresh(.None)
+}
+
+/// The threads of the inbox, and those of the actions, because undo can put them back.
+fn kept(s: fax.app.State) -> Vec<str> {
+    let out = s.mail.listed.map({ r => r.id.clone() })
+    for d in s.actions { out.push(d.thread.clone()) }
+    for b in s.select.bulks { for x in b.items { out.push(x.done.thread.clone()) } }
+    out
+}
+
+fn jitter() -> f64 needs { World } {
+    let bytes: Option<Vec<u8>> = try std.sys.Random.bytes(1)
+    (bytes ?? [])[0].to_f64() / 256.0
+}
+
+/// A sync can give the open thread a new message. It shows open, and the page draws again.
+fn new_mail(mut s: fax.app.State, move before: Option<fax.gmail.Thread>) {
+    let (.Some(old), .Some(new)) = (move before, s.thread()) else { return }
+    if old.id != new.id || old.messages == new.messages { return }
+    s.page += 1
+}
+
+/// An error of Gmail can end the session, or show that the Gmail API is off.
+pub fn ended(mut s: fax.app.State, e: fax.net.Error) needs { World } {
+    let text = e.text()
+    if text == fax.net.GMAIL_OFF { s.setup.gmail_off = true }
+    if !fax.offline.session_ended(e) { return }
+    end(mut s, if text.contains(fax.net.NEW_PERMISSION) { .SignInAgain } else { .SignOut })
+    s.mail.status = text
+}
+
+/// The labels of the user in the order of their names, with a nested label after its parent.
+fn take_labels(mut s: fax.app.State, me: Option<str>, labels: Vec<fax.gmail.Label>) needs { World } {
+    if me is .Some(address) { s.me = address.clone(); fax.storage.account_known(mut s) }
+    s.labels = []
+    s.session.fax_labels = []
+    for l in labels {
+        if !l.user { continue }
+        if l.name.starts_with("Fax/") { s.session.fax_labels.insert(l.name.clone(), l.id.clone()) } else { s.labels.push(l.clone()) }
+    }
+    s.labels.sort_by_key({ l => fax.views.sort_key(l.name) })
+    fax.sync_ui.begin(mut s)
+    fax.invite_ui.start(mut s)
+    fax.label_edit_ui.synced(mut s)
+    if s.view is .Label(id) {
+        let system = fax.views.SYSTEM.any({ x => x.0 == id })
+        if !system && !s.labels.any({ l => l.id == id }) { s.show(.Inbox) }
+    }
+}
+
+// Jev
+
+/// Give Jev the threads without a triage, and those that a smart filter has not read. Only the first page of the inbox: a scroll through old
+/// mail starts no request.
+pub fn ask_jev(mut s: fax.app.State) {
+    let .Some(config) = s.session.config else { return }
+    let .Some(key) = config.typesafe_api_key.clone() else { return }
+    if !s.session.on || s.me.is_empty() || s.mail.loaded != .Label("INBOX") { return }
+    if fax.smart_ui.load_examples(mut s) { return }
+    let ready = s.smart.smart.ready()
+    for i in 0..std.num.min(s.mail.listed.len(), fax.gmail.PAGE_SIZE) {
+        let id = s.mail.listed[i].id.clone()
+        if s.session.reading.contains(id) || s.session.removed.contains(id) { continue }
+        let .Some(x) = s.mail.data.get_view(id) else { continue }
+        let .Some(job) = fax.ui_smart.job(s.session.cache, ready, x.thread, !x.bodies) else { continue }
+        s.session.waiting.push(job)
+        s.session.reading.insert(id)
+    }
+    while s.session.running < READERS {
+        let .Some(job) = s.session.waiting.try_remove(0) else { return }
+        s.session.running += 1
+        s.work.push(.Triage(fax.jobs.Reading { key: key.clone(), me: s.me.clone(), labels: s.session.fax_labels.clone(), job, texts: s.smart.smart.texts.clone() }))
+    }
+}
+
+/// A thread that failed stays in `reading` until the next sync, so that Fax does not ask at once
+/// again.
+fn done(mut s: fax.app.State) {
+    s.session.running -= 1
+}
+
+fn read(mut s: fax.app.State, id: str, last: str, asked: fax.jev_job.Asked) needs { World } {
+    done(mut s)
+    s.session.reading.remove(id)
+    if !s.session.removed.contains(id) && (!asked.add.is_empty() || !asked.remove.is_empty()) {
+        s.mail.changed(id, .Labels { add: asked.add.clone(), remove: asked.remove.clone() })
+    }
+    s.session.cache.insert(id, last, asked.triage)
+    fax.smart_ui.answered(mut s, id, last, asked)
+    s.session.cache.save()
+    fax.notify_ui.jev_answered(mut s, id, last, .Some(asked.triage))
+}

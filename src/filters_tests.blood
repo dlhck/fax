@@ -1,0 +1,40 @@
+namespace fax.filters
+
+fn label_name(id: str) -> Option<str> { if id == "Label_1" { .Some("Clients") } else { .None } }
+
+fn of_text(text: str) -> Filter { of_value(std.json.Value.parse(text) ?? .Null) ?? Filter { id: "does not parse" } }
+
+test "parses a filter of Gmail and says it in plain words" {
+    let filter = of_text(r#"{
+        "id": "ANe1",
+        "criteria": {"from": "billing@example.com", "subject": "Invoice", "query": "pdf", "negatedQuery": "draft",
+            "hasAttachment": true, "size": 5000000, "sizeComparison": "larger"},
+        "action": {"addLabelIds": ["Label_1", "STARRED", "IMPORTANT", "CATEGORY_UPDATES"],
+            "removeLabelIds": ["INBOX", "UNREAD", "SPAM"], "forward": "books@example.com"}
+    }"#)
+    assert filter.criteria_text() == "From billing@example.com, subject \"Invoice\", has the words \"pdf\", does not have \"draft\", has an attachment, larger than 5 MB"
+    assert filter.action_text(label_name) == "Apply the label Clients, star it, always mark it as important, categorize it as Updates, skip the inbox, mark it as read, never send it to spam, forward it to books@example.com"
+}
+
+test "says what it cannot resolve" {
+    let filter = of_text(r#"{
+        "id": "ANe2",
+        "criteria": {"to": "team@example.com", "size": 1000, "sizeComparison": "smaller", "excludeChats": true},
+        "action": {"addLabelIds": ["Label_9", "TRASH"], "removeLabelIds": ["IMPORTANT", "Label_1"]}
+    }"#)
+    assert filter.criteria_text() == "To team@example.com, smaller than 1 KB, not in chats"
+    assert filter.action_text(label_name) == "Apply a label that does not exist now, delete it, never mark it as important, remove the label Clients"
+    let empty = of_text(r#"{"id": "ANe3"}"#)
+    assert empty.criteria_text() == "All mail"
+    assert empty.action_text(label_name) == "No action"
+}
+
+test "a new filter has the JSON of filters.create" {
+    let filter = from_sender(" news@example.com ", Plan { label: .Some("Label_1"), skip_inbox: true, mark_read: true })
+    assert filter.value().encode() == r#"{"criteria":{"from":"news@example.com"},"action":{"addLabelIds":["Label_1"],"removeLabelIds":["INBOX","UNREAD"]}}"#
+    assert filter.existing_query() == "from:(news@example.com)"
+    let subject = with_subject("Weekly report", Plan { star: true })
+    assert subject.value().encode() == r#"{"criteria":{"subject":"Weekly report"},"action":{"addLabelIds":["STARRED"]}}"#
+    assert subject.existing_query() == "subject:(Weekly report)"
+    assert subject.action_text(label_name) == "Star it"
+}

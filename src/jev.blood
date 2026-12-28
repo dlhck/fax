@@ -1,0 +1,161 @@
+/// Email triage with Jev, the TypeSafe System One model. One request per email asks two
+/// questions: a `noul` for "needs my action" and a `choice` for the category.
+namespace fax.jev
+
+const URL: str = "https://api.typesafe.ai/v1/systemone"
+const MODEL: str = "jev-latest"
+/// At this probability or higher, the email goes to "Action required".
+const ACTION_THRESHOLD: f64 = 0.5
+/// Long bodies add cost and no signal.
+const BODY_CHARS: u64 = 6000
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Category { Newsletter, Promotion, Receipt, Notification, Social, Calendar, Update }
+
+pub const ALL: [Category; 7] = [.Newsletter, .Promotion, .Receipt, .Notification, .Social, .Calendar, .Update]
+
+pub fn Category.name(c: Category) -> str {
+    match c {
+        .Newsletter => "Newsletter",
+        .Promotion => "Promotion",
+        .Receipt => "Receipt",
+        .Notification => "Notification",
+        .Social => "Social",
+        .Calendar => "Calendar",
+        .Update => "Update",
+    }
+}
+
+/// The Gmail label. The `Fax/` parent keeps these apart from the labels of the user.
+pub fn Category.label(c: Category) -> str { "Fax/${c.name()}" }
+
+fn Category.key(c: Category) -> str { fax.text.lower(c.name()) }
+
+fn Category.description(c: Category) -> str {
+    match c {
+        .Newsletter => "A recurring editorial mailing: newsletter, digest, blog or community roundup.",
+        .Promotion => "Marketing: an offer, sale, product launch or upsell.",
+        .Receipt => "A record of a transaction: receipt, invoice, order, shipping or payment confirmation.",
+        .Notification => "An automated message from a tool or service: alert, status change, security notice, reminder.",
+        .Social => "Activity on a social network or community: follow, mention, comment.",
+        .Calendar => "A calendar invitation, update or cancellation.",
+        .Update => "A message written by a person that is for information only.",
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Triage {
+    /// The probability that the user must act.
+    pub action: f64
+    pub category: Category
+}
+
+pub fn Triage.needs_action(t: Triage) -> bool { t.action >= ACTION_THRESHOLD }
+
+/// The first `limit` characters.
+pub fn first_chars(s: str, limit: u64) -> str {
+    let out: str = ""
+    let n: u64 = 0
+    for c in s.chars() {
+        if n == limit { break }
+        out.push_scalar(c)
+        n += 1
+    }
+    out
+}
+
+/// A JSON string.
+pub fn string(s: str) -> std.json.Value { .Str { value: s.clone() } }
+
+/// The value below the names of `path`.
+pub fn at(v: std.json.Value, path: [str]) -> Option<std.json.Value> {
+    let found = v.clone()
+    for name in path {
+        let next: Option<std.json.Value> = try found.get(name)
+        found = next?
+    }
+    .Some(found)
+}
+
+/// The mail as Jev reads it: the newest message of a thread. Smart filters add their examples to
+/// this state.
+pub fn state(me: str, message: fax.gmail.Message) -> std.json.ObjectBuilder {
+    let o = std.json.object()
+    o.push("mailbox_owner", string(me))
+    o.push("from", string("${message.from_name} <${message.from_email}>"))
+    o.push("to", string(message.to))
+    o.push("subject", string(message.subject))
+    o.push("body", string(first_chars(message.body, BODY_CHARS)))
+    o
+}
+
+/// A question with its criteria.
+pub fn question(kind: str, instructions: str, criteria: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    o.push("type", string(kind))
+    o.push("instructions", string(instructions))
+    o.push("criteria", criteria)
+    o.finish()
+}
+
+/// The criteria of a `noul` question.
+pub fn yes_no(yes: str, no: str) -> std.json.Value {
+    let o = std.json.object()
+    o.push("true", string(yes))
+    o.push("false", string(no))
+    o.finish()
+}
+
+/// The two triage questions.
+pub fn questions() -> std.json.ObjectBuilder {
+    let categories = std.json.object()
+    for c in ALL { categories.push(c.key(), string(c.description())) }
+    let o = std.json.object()
+    o.push("action", question("noul", "Does this email need an action from the mailbox owner?", yes_no(
+        "A person or a process waits for the mailbox owner to reply, decide, approve, sign, pay, schedule, review or complete a task.",
+        "The email is for information only, is automated or bulk mail, or any requested action is optional, such as a marketing call to action.")))
+    o.push("category", question("choice", "Which category describes this email best?", categories.finish()))
+    o
+}
+
+/// A request with the model, the state and the questions.
+pub fn request(move state: std.json.ObjectBuilder, move questions: std.json.ObjectBuilder) -> std.json.Value {
+    let o = std.json.object()
+    o.push("model", string(MODEL))
+    o.push("state", state.finish())
+    o.push("questions", questions.finish())
+    o.finish()
+}
+
+pub fn parse_response(response: std.json.Value) -> Triage fails { fax.net.Error } {
+    let noul = at(response, ["answers", "action", "noul"]) ?? .Null
+    let .Some(action) = noul.as_f64() else { fail .Other("Jev response has no `action` answer") }
+    let choice = at(response, ["answers", "category", "choice"]) ?? .Null
+    let .Some(chosen) = choice.as_str() else { fail .Other("Jev response has no `category` answer") }
+    for category in ALL { if category.key() == chosen { return Triage { action, category } } }
+    fail .Other("Jev chose an unknown category: $chosen")
+}
+
+/// Sends a request and gives the response. Blocks. Retries when the API is rate limited (429) or
+/// overloaded (529).
+pub fn ask(api_key: str, body: std.json.Value) -> std.json.Value needs { fax.os.Http, std.sys.Clock } fails { fax.net.Error } {
+    let r = fax.os.Request {
+        method: "POST", url: URL,
+        headers: [("Authorization", "Bearer $api_key"), ("Content-Type", "application/json")],
+        body: std.bytes.of_str(body.encode()),
+    }
+    let attempt: i64 = 0
+    loop {
+        let reply = fax.net.send(r)?
+        if (reply.status == 429 || reply.status == 529) && attempt < 4 {
+            attempt += 1
+            std.sys.Clock.sleep(std.time.Duration { ns: 500_000_000 << attempt })
+            continue
+        }
+        if reply.status < 200 || reply.status > 299 { fail .Other("HTTP ${reply.status}: ${reply.body.trim()}") }
+        let answer: Option<std.json.Value> = try std.json.Value.parse(reply.body)
+        let .Some(found) = answer else { fail .Parse }
+        return found
+    }
+}

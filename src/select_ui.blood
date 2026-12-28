@@ -1,0 +1,279 @@
+/// The selection of several threads in the list, and the panel that takes the place of the thread.
+/// The selection is a set of thread ids of the open view. A sync and a page keep it, an id that
+/// leaves the view leaves it, and a view change clears it.
+namespace fax.select_ui
+
+pub struct Part {
+    pub ids: std.Set<str> = []
+    /// The row where a range starts.
+    anchor: Option<str> = .None
+    /// The ids that were selected before the range started.
+    base: std.Set<str> = []
+    /// The other end of the range: the row that Shift with `j` or `k` moves.
+    pub head: Option<str> = .None
+    /// The whole view is selected. A change of the rows ends it.
+    pub whole: Option<fax.sweep.Whole> = .None
+    pub bulks: Vec<fax.bulk.Bulk> = []
+    pub sweeps: Vec<fax.sweep.Sweep> = []
+}
+
+pub enum Msg {
+    /// `⌘A`: each row with data, and then the whole view.
+    Open,
+    Close,
+    /// `x`, or a click on the checkbox or with ⌘.
+    Toggle(Option<str>),
+    /// A click with Shift.
+    Range(str),
+    /// Shift with `j` or `k`.
+    Extend(i64),
+    /// A click on a row.
+    Click(str),
+    /// The whole view.
+    Whole,
+    Act(fax.actions.Kind),
+}
+
+pub fn Part.is_empty(x: Part) -> bool { x.ids.is_empty() && x.whole is .None }
+
+/// The row of `id` shows as selected.
+pub fn Part.checked(x: Part, id: str) -> bool {
+    if x.whole is .Some(.Found(f)) { f.threads.contains(id) } else { x.ids.contains(id) }
+}
+
+pub fn Part.clear(mut x: Part) {
+    x.ids = []
+    x.anchor = .None
+    x.base = []
+    x.head = .None
+    x.whole = .None
+}
+
+/// Select or deselect one row. A range starts there.
+fn Part.toggle(mut x: Part, id: str) {
+    x.whole = .None
+    if !x.ids.remove(id) { x.ids.insert(id.clone()) }
+    x.base = x.ids.clone()
+    x.base.remove(id)
+    x.anchor = .Some(id.clone())
+    x.head = .Some(id.clone())
+}
+
+fn at(order: Vec<str>, id: Option<str>) -> Option<u64> {
+    let .Some(wanted) = id else { return .None }
+    order.find_index({ o => o == wanted })
+}
+
+/// Select the range from the anchor to `id` in `order`, the rows top to bottom. The rows that were
+/// selected before the range stay selected. Without an anchor, the range starts at `from`, or else
+/// at `id`.
+fn Part.range_to(mut x: Part, order: Vec<str>, from: Option<str>, id: str) {
+    let .Some(end) = at(order, .Some(id.clone())) else { return }
+    let start = end
+    if at(order, x.anchor) is .Some(anchor) { start = anchor } else {
+        x.base = x.ids.clone()
+        start = at(order, from) ?? end
+        x.anchor = .Some(order[start].clone())
+    }
+    x.whole = .None
+    x.head = .Some(id.clone())
+    x.ids = x.base.clone()
+    for i in std.num.min(start, end)..std.num.max(start, end) + 1 { x.ids.insert(order[i].clone()) }
+}
+
+/// Move the head of the range by `delta` rows. The first move starts at `from`, the open row. The
+/// result is the new head.
+fn Part.extend(mut x: Part, order: Vec<str>, from: Option<str>, delta: i64) -> Option<str> {
+    if order.is_empty() { return .None }
+    let head = at(order, x.head)
+    let .Some(old) = if head is .Some(_) { head } else { at(order, from) } else {
+        x.range_to(order, .None, order[0])
+        return .Some(order[0].clone())
+    }
+    let next = std.num.clamp(old.to_i64() + delta, 0, order.len().to_i64() - 1).to_u64()
+    x.range_to(order, .Some(order[old].clone()), order[next])
+    .Some(order[next].clone())
+}
+
+/// Keep the ids for which `keep` is true.
+fn Part.retain(mut x: Part, keep: (str) -> bool) {
+    x.ids.retain({ id => keep(id) })
+    x.base.retain({ id => keep(id) })
+    if x.anchor is .Some(id) { if !keep(id) { x.anchor = .None } }
+    if x.head is .Some(id) { if !keep(id) { x.head = .None } }
+}
+
+/// The ids of the thread rows that have data, top to bottom, as the list shows them.
+pub fn order(s: fax.app.State) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in s.rows { if r is .Thread { id, line: .Some(_), .. } { out.push(id.clone()) } }
+    out
+}
+
+/// The selected threads, in the order of the list of Gmail.
+pub fn threads(s: fax.app.State) -> Vec<fax.gmail.Thread> {
+    let out: Vec<fax.gmail.Thread> = []
+    if s.select.ids.is_empty() { return out }
+    for r in s.mail.listed {
+        if s.select.ids.contains(r.id) && s.mail.data.get_view(r.id) is .Some(x) { out.push(x.thread.clone()) }
+    }
+    out
+}
+
+/// Drop the ids that are no longer listed in the open view.
+pub fn keep(mut s: fax.app.State) {
+    if !s.select.ids.is_empty() {
+        let listed: std.Set<str> = []
+        for r in s.mail.listed { listed.insert(r.id.clone()) }
+        s.select.retain({ id => listed.contains(id) })
+    }
+    s.mail.kept = s.select.ids.clone()
+}
+
+pub fn update(mut s: fax.app.State, m: Msg, mut cmds: ui.Cmds<fax.app.Msg>) needs { fax.app.World } {
+    let _ = cmds
+    // A selection acts on one account, so the unified list has none.
+    let one = !(s.view is .Unified || s.view is .Scheduled)
+    let open = s.mail.selected.clone()
+    match m {
+        .Click(id) => {
+            s.select.clear()
+            if open == .Some(id.clone()) { s.refresh(.None) } else { s.open(id) }
+        }
+        .Act(kind) => fax.bulk.act(mut s, kind)
+        .Close => { let _ = close(mut s) }
+        _ => {
+            if !one { return }
+            let rows = order(s)
+            let place = s.place(match m {
+                .Toggle(id) => id ?? (open.clone() ?? "")
+                .Range(id) => id.clone()
+                _ => s.select.head ?? (open.clone() ?? "")
+            })
+            match m {
+                .Open => {
+                    if s.select.whole is .Some(_) { return }
+                    let all = rows.all({ id => s.select.ids.contains(id) })
+                    if all && fax.sweep.source(s) is .Some(_) { fax.sweep.find(mut s) } else {
+                        s.select.clear()
+                        for id in rows { s.select.ids.insert(id.clone()) }
+                    }
+                }
+                .Whole => fax.sweep.find(mut s)
+                .Toggle(id) => {
+                    let row = id ?? (open.clone() ?? "")
+                    if row.is_empty() { return }
+                    s.select.toggle(row)
+                }
+                .Range(id) => s.select.range_to(rows, open, id)
+                // It does not open the threads, so that it loads no bodies and marks nothing as read.
+                .Extend(delta) => {
+                    let .Some(head) = s.select.extend(rows, open, delta) else { return }
+                    s.refresh(place)
+                    if s.row_of(head) is .Some(row) { s.reveal(row) }
+                    return
+                }
+                _ => ()
+            }
+            s.refresh(place)
+        }
+    }
+}
+
+/// Escape. The result is true when something closed.
+pub fn close(mut s: fax.app.State) -> bool needs { std.sys.Clock } {
+    if s.select.is_empty() { return false }
+    let place = s.place(s.select.head.clone() ?? (s.mail.selected.clone() ?? ""))
+    s.select.clear()
+    s.refresh(place)
+    true
+}
+
+/// The keys while no dialog is open and a list shows. Keys that answer the open thread do nothing
+/// while a selection exists, because the panel of the selection covers the thread.
+pub fn keys(s: fax.app.State, mut v: ui.View<fax.app.Msg>) {
+    let shift = ui.Mods { shift: true }
+    v.key(.Char { ch: 'a' }, ui.Mods { cmd: true }, .Select(.Open))
+    v.key(.Char { ch: 'J' }, shift, .Select(.Extend(1)))
+    v.key(.Down, shift, .Select(.Extend(1)))
+    v.key(.Char { ch: 'K' }, shift, .Select(.Extend(-1)))
+    v.key(.Up, shift, .Select(.Extend(-1)))
+    v.key(.Char { ch: 'x' }, ui.Mods {}, .Select(.Toggle(.None)))
+    if s.select.is_empty() { return }
+    fax.draw.typed(mut v, 'e', .Select(.Act(.Archive)))
+    fax.draw.typed(mut v, 'E', .Select(.Act(.MoveToInbox)))
+    fax.draw.typed(mut v, '#', .Select(.Act(.Delete)))
+    fax.draw.typed(mut v, '!', .Select(.Act(.Spam)))
+    fax.draw.typed(mut v, 'U', .Select(.Act(.MarkUnread)))
+    fax.draw.typed(mut v, 'I', .Select(.Act(.MarkRead)))
+    fax.draw.typed(mut v, 's', .Select(.Act(.Star)))
+    fax.draw.typed(mut v, 'l', if s.select.whole is .None { .Labels(.Open) } else { .Nothing })
+    let answers: [u32; 4] = ['r', 'a', 'f', 'v']
+    for ch in answers { fax.draw.typed(mut v, ch, .Nothing) }
+}
+
+/// The checkbox of a row. It takes the place of the unread dot.
+pub fn row_check(mut v: ui.View<fax.app.Msg>, p: fax.theme.Palette, id: str, on: bool) {
+    let style = v.style(ui.Style { bg: .Some(if on { p.primary } else { p.panel }), border: .Some(if on { p.primary } else { p.control_border }), border_w: 1.0, radius: 4.0 })
+    v.row("check", ui.Box { style, ..fax.draw.slot(14.0, 14.0) }) { mut v =>
+        v.on_click(.Select(.Toggle(.Some(id.clone()))))
+        v.describe_click_label("Select")
+        if on { fax.draw.icon(mut v, "icon", "check", 10.0, p.primary_text) }
+    }
+}
+
+/// A row of the panel. `off` says why the action changes nothing.
+fn line(mut v: ui.View<fax.app.Msg>, p: fax.theme.Palette, name: str, icon: str, color: ui.Color, key: str, off: Option<str>, msg: fax.app.Msg) {
+    let on = off is .None
+    let style = v.style(ui.Style { hover_bg: if on { .Some(p.hover) } else { .None }, radius: fax.theme.RADIUS_6 })
+    v.row(name, ui.Box { w: .Fill, h: .Fixed(32.0), gap: 10.0, align: .Center, style, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+        if on {
+            v.on_click(msg.clone())
+            v.describe_click_label(name)
+        }
+        fax.draw.icon(mut v, "icon", icon, fax.draw.ICON, if on { color } else { p.text_quaternary })
+        v.row("name", ui.Box { w: .Fill, h: .Hug }) { mut v => fax.draw.text(mut v, "text", name, fax.draw.Ink { color: if on { p.text } else { p.text_quaternary } }) }
+        if off is .Some(why) { fax.draw.text(mut v, "why", why, fax.draw.Ink { color: p.text_quaternary, pt: 12.0 }) }
+        else if !key.is_empty() { fax.draw.kbd(mut v, p, key) }
+    }
+}
+
+/// The panel of the selection takes the place of the thread: the count and the actions with their
+/// keys. The result is false without a selection.
+pub fn panel(s: fax.app.State, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) -> bool {
+    if s.select.is_empty() { return false }
+    let title = fax.smart_ui.title(s, s.view)
+    let more = fax.sweep.source(s) is .Some(_)
+    let n = s.select.ids.len()
+    let (count, about, choices): (u64, str, Vec<fax.bulk.Choice>) = match s.select.whole {
+        .Some(.Finding(f)) => (n, "Finding all in $title… ${f.count} messages so far", [])
+        .Some(.Found(f)) => (f.threads.len(), "All in $title, also those that did not load.", fax.bulk.whole_choices(f))
+        .None => {
+            let text = if more { "Only the loaded rows. There can be more." } else if n == 1 { "Each key acts on it." } else { "Each key acts on all of them." }
+            (n, text, fax.bulk.choices(threads(s), !s.labels.is_empty()))
+        }
+    }
+    // `⌘A` selects the loaded rows first, so the key shows when it does the same as the row.
+    let loaded = order(s).all({ id => s.select.ids.contains(id) })
+    v.col("selection", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        v.col("box", ui.Box { w: .Fixed(360.0), h: .Hug, gap: 2.0 }) { mut v =>
+            v.row("count", ui.Box { w: .Fill, h: .Fixed(20.0), align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+                fax.draw.text(mut v, "text", "$count ${if count == 1 { "conversation" } else { "conversations" }} selected", fax.draw.Ink { color: p.text, face: ui.FACE_SEMIBOLD })
+            }
+            v.row("about", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 12.0, right: 12.0, top: 1.5, bottom: 13.5 } }) { mut v => fax.control.paragraph(mut v, "text", about, p.text_tertiary) }
+            if more && s.select.whole is .None {
+                let ink = fax.draw.Ink { color: p.text }
+                line(mut v, p, fax.draw.fit(mut v, "Select all in $title", ink, 270.0), "list-checks", p.primary, if loaded { "⌘A" } else { "" }, .None, .Select(.Whole))
+            }
+            for i in 0..choices.len() {
+                let c = choices[i]
+                let msg: fax.app.Msg = if c.kind is .Some(kind) { .Select(.Act(kind.clone())) } else { .Labels(.Open) }
+                // Two rows can have the same name.
+                v.row_ix(i, ui.Box { w: .Fill, h: .Hug }) { mut v => line(mut v, p, c.name, c.icon, p.text_tertiary, c.key, c.off, msg) }
+            }
+            v.col("rule", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(12.0, 6.0) }) { mut v => fax.draw.hline(mut v, p) }
+            line(mut v, p, "Clear selection", "x", p.text_tertiary, "Esc", .None, .Select(.Close))
+        }
+    }
+    true
+}

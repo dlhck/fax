@@ -1,0 +1,125 @@
+/// The open and closed messages of a thread, and the open quotes. As in Gmail web, a thread opens
+/// with its newest message, its unread messages and its drafts open, and the other messages closed.
+/// The state lasts for the session. No file keeps it.
+///
+/// The mail view has no script, so its controls are links with the token of the page. A click loads
+/// the page again, and the page then shows the message or the quote control of the click at the top.
+namespace fax.fold
+
+struct Fold {
+    /// The messages of the thread when it opened first. A message that arrived later is open.
+    known: Vec<str> = []
+    open: Vec<str> = []
+    quotes: Vec<str> = []
+    /// The messages that show each recipient with the address.
+    recipients: Vec<str> = []
+}
+
+pub struct Part {
+    threads: std.Map<str, Fold> = []
+    /// The id of the element that the next page shows at the top: a message or a quote control.
+    pub anchor: str = ""
+}
+
+fn ids(t: fax.gmail.Thread) -> Vec<str> { t.messages.map({ m => m.id.clone() }) }
+
+/// The sender or the text of a message contains each word of a search, without its operator. The
+/// subject is the same in each message, so it does not count.
+fn matches(m: fax.gmail.Message, query: str) -> bool {
+    let text = fax.text.lower("${m.from_name} ${m.from_email} ${m.body}")
+    let some = false
+    for term in query.split(" ") {
+        let word: str = ""
+        for part in term.split(":") { word = part.replace("\"", "") }
+        if word.is_empty() { continue }
+        some = true
+        if !text.contains(fax.text.lower(word)) { return false }
+    }
+    some
+}
+
+/// The messages that are open when the thread opens: the newest message, the newest of all
+/// including a draft, each unread message, each draft, and in the results of a search each message
+/// that matches.
+fn defaults(t: fax.gmail.Thread, query: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..t.messages.len() {
+        let m = t.messages[i]
+        if m.unread || m.is_draft() || i == t.last_index() || i + 1 == t.messages.len() || matches(m, query) { out.push(m.id.clone()) }
+    }
+    out
+}
+
+/// The open messages of the thread.
+pub fn expanded(s: fax.app.State, t: fax.gmail.Thread) -> Vec<str> {
+    let all = ids(t)
+    if s.fold.threads.get_view(t.id) is .Some(f) { all.retain({ id => f.open.contains(id) || !f.known.contains(id) }) }
+    all
+}
+
+/// The messages that show their quote, and those that show each recipient.
+pub fn shown(s: fax.app.State, thread: str) -> (Vec<str>, Vec<str>) {
+    if s.fold.threads.get_view(thread) is .Some(f) { (f.quotes.clone(), f.recipients.clone()) } else { ([], []) }
+}
+
+/// The thread opens. The first time in the session, it gets its open messages. The page shows the
+/// first open message that is unread, or else the newest message. Call it before the thread is
+/// marked as read.
+pub fn open(mut s: fax.app.State, t: fax.gmail.Thread) {
+    let query: str = if s.view is .Search(q) { q.clone() } else { "" }
+    if !s.fold.threads.contains(t.id) { s.fold.threads.insert(t.id.clone(), Fold { known: ids(t), open: defaults(t, query) }) }
+    let open = expanded(s, t)
+    let first = t.last().id.clone()
+    for m in t.messages { if m.unread && open.contains(m.id) { first = m.id.clone(); break } }
+    s.fold.anchor = "m-$first"
+}
+
+/// Put `id` in the list, or take it out.
+fn toggle(mut list: Vec<str>, id: str) {
+    if list.contains(id) { list.retain({ x => x != id }) } else { list.push(id.clone()) }
+}
+
+/// A control of the page: `fax:<token>/<kind>/<message id>`. A link of the mail itself and a link of
+/// an older page have another token and do nothing.
+pub fn link(mut s: fax.app.State, url: str) {
+    let .Some(rest) = fax.text.strip_prefix(url, "fax:") else { return }
+    let .Some((token, target)) = fax.text.split_once(rest, "/") else { return }
+    let .Some((kind, id)) = fax.text.split_once(target, "/") else { return }
+    if s.token.len() < 16 || token != s.token { return }
+    let .Some(t) = s.thread() else { return }
+    if !t.messages.any({ m => m.id == id }) { return }
+    let open = expanded(s, t)
+    let .Some(f) = s.fold.threads.get_cloned(t.id) else { return }
+    match kind {
+        "expand" => if !f.open.contains(id) { f.open.push(id.clone()) }
+        "collapse" => {
+            // The only open message stays open.
+            if open.len() < 2 { return }
+            f.open.retain({ x => x != id })
+            if !f.known.contains(id) { f.known.push(id.clone()) }
+        }
+        "quote" => toggle(mut f.quotes, id)
+        "recipients" => toggle(mut f.recipients, id)
+        _ => return
+    }
+    s.fold.threads.insert(t.id.clone(), f)
+    s.fold.anchor = if kind == "quote" { "q-$id" } else { "m-$id" }
+    s.page += 1
+}
+
+/// Each message of the open thread is open.
+pub fn all_open(s: fax.app.State) -> bool { s.thread() is .Some(t) && expanded(s, t).len() == t.messages.len() }
+
+/// `;`: open each message of the open thread, or, when each one is open, close all but the newest.
+pub fn toggle_all(mut s: fax.app.State) {
+    let .Some(t) = s.thread() else { return }
+    if t.messages.len() < 2 { return }
+    let newest = t.last().id.clone()
+    let all = all_open(s)
+    let f = s.fold.threads.get_cloned(t.id) ?? Fold {}
+    f.known = ids(t)
+    f.open = if all { [newest.clone()] } else { ids(t) }
+    s.fold.threads.insert(t.id.clone(), f)
+    s.fold.anchor = "m-$newest"
+    s.page += 1
+}

@@ -1,0 +1,88 @@
+namespace fax.signature_ui
+
+fn id_of(s: fax.app.State, name: str) -> str {
+    for x in s.signatures.store.list() { if x.name == name { return x.id.clone() } }
+    ""
+}
+
+/// The page of the editor answers a request for the parts.
+fn answer(mut s: fax.app.State, html: str) needs { fax.app.World } {
+    if s.signatures.edit is .Some(e) { assert e.editor.asked.len() == 1 } else { assert false }
+    fax.app.play(mut s, [.Editor { kind: .Signature, text: "{\"t\":\"output\",\"text\":\"x\",\"empty\":false,\"html\":${fax.editor.js_string(html)}}" }])
+}
+
+test "the editor adds, renames and deletes a Fax signature" {
+    provide { fax.app.Fake } {
+        let s = fax.app.State.demo()
+        fax.app.play(mut s, [.Settings(.Toggle), .Signatures(.New)])
+        assert covers(s) && s.dialog_open() && frame(s) is .Some(_)
+        // Without a name, the store refuses it, and the dialog says why.
+        fax.app.play(mut s, [.Signatures(.Save)])
+        answer(mut s, "<p>Kind regards</p>")
+        assert s.signatures.edit is .Some(e) && e.note is .Some(_)
+        fax.app.play(mut s, [.Signatures(.Name("Formal")), .Signatures(.Save)])
+        answer(mut s, "<p>Kind regards</p>")
+        assert !covers(s) && s.settings is .Some(_)
+        let id = id_of(s, "Formal")
+        assert s.signatures.store.get(id) is .Some(x) && x.html == "<p>Kind regards</p>"
+
+        // Escape saves nothing.
+        fax.app.play(mut s, [.Signatures(.Edit(id.clone())), .Signatures(.Name("Other")), .Escape])
+        assert !covers(s) && s.settings is .Some(_) && id_of(s, "Other") == ""
+        fax.app.play(mut s, [.Signatures(.Edit(id.clone())), .Signatures(.Name("Short")), .Signatures(.Save)])
+        answer(mut s, "<p>K</p>")
+        assert id_of(s, "Short") == id && s.signatures.store.list().len() == 1
+
+        // A delete asks first. A default that used it is the Gmail signature again.
+        fax.app.play(mut s, [.Signatures(.Default { email: "", kind: .Reply, key: "fax:$id" })])
+        assert s.signatures.store.default_choice("", .Reply) == .Fax(id.clone())
+        fax.app.play(mut s, [.Signatures(.Delete(id.clone())), .Signatures(.Keep)])
+        assert s.signatures.delete is .None && s.signatures.store.list().len() == 1
+        fax.app.play(mut s, [.Signatures(.Delete(id.clone())), .Signatures(.Remove(id.clone()))])
+        assert s.signatures.store.list().is_empty() && s.signatures.store.default_choice("", .Reply) == .Gmail("")
+    }
+}
+
+test "the settings choose the defaults and the place of the signature" {
+    provide { fax.app.Fake } {
+        let s = fax.app.State.demo()
+        s.signatures.store = fax.demo.signatures("fixture")
+        fax.app.play(mut s, [.Settings(.Toggle), .Signatures(.List("", .New))])
+        assert s.signatures.list == .Some(("", .New))
+        // The other list replaces it, and a second click closes it.
+        fax.app.play(mut s, [.Signatures(.List("", .Reply))])
+        assert s.signatures.list == .Some(("", .Reply))
+        fax.app.play(mut s, [.Signatures(.List("", .Reply))])
+        assert s.signatures.list is .None
+        fax.app.play(mut s, [.Signatures(.List("", .New)), .Signatures(.Default { email: "", kind: .New, key: "none" })])
+        assert s.signatures.list is .None && s.signatures.store.default_choice("", .New) == .None && s.signatures.store.default_choice("", .Reply) == .Gmail("")
+        // A new message uses the default.
+        fax.app.play(mut s, [.Settings(.Toggle), .Composer(.Open)])
+        assert s.composer.composer is .Some(c) && c.editor.key is .None
+        fax.app.play(mut s, [.Signatures(.Below(true))])
+        assert s.signatures.store.below_quote()
+    }
+}
+
+test "the page of the editor saves with its key, and Escape in it closes" {
+    provide { fax.app.Fake } {
+        let s = fax.app.State.demo()
+        s.signatures.store = fax.demo.signatures("fixture")
+        fax.app.play(mut s, [.Settings(.Toggle), .Signatures(.Edit("formal"))])
+        assert s.editors.keys == .Some(.Signature)
+        fax.app.play(mut s, [.Signatures(.NameFocus)])
+        assert s.editors.keys is .None
+        fax.app.play(mut s, [.Signatures(.ToBody)])
+        assert s.editors.keys == .Some(.Signature)
+        let cmds = ui.Cmds.new<fax.app.Msg>()
+        told(mut s, .Command { key: "enter", shift: false }, mut cmds)
+        answer(mut s, "<p>New</p>")
+        assert s.signatures.store.get("formal") is .Some(x) && x.name == "Formal" && x.html == "<p>New</p>"
+        fax.app.play(mut s, [.Signatures(.Edit("formal"))])
+        told(mut s, .Escape, mut cmds)
+        assert !covers(s) && s.editors.keys is .None
+        // An id that is gone opens nothing.
+        fax.app.play(mut s, [.Signatures(.Edit("gone"))])
+        assert !covers(s)
+    }
+}

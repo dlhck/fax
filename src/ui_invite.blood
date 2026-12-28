@@ -1,0 +1,211 @@
+/// What the invite card shows, without the drawing: the answer control, the guests and the agenda of
+/// the day of the event.
+namespace fax.ui_invite
+
+/// The search for the event of an invite in the calendar of the user.
+@derive(Eq, Show)
+pub enum Lookup { Looking, Found(fax.calendar.Found), Failed(fax.calendar.Failure) }
+
+/// What the card shows below the event.
+@derive(Eq, Show)
+pub enum Answering {
+    /// The buttons, with the answer of the user marked.
+    Buttons(fax.ics.Answer),
+    /// A note instead of the buttons.
+    Note(str),
+}
+
+pub const SIGN_IN: str = "To answer here, sign in again. Fax needs the new permission for Google Calendar."
+pub const MISSING: str = "This event is not in your Google Calendar, so Fax cannot answer it."
+pub const CANCELLED: str = "The organizer cancelled this event."
+pub const NOT_REACHED: str = "Fax could not reach Google Calendar. Open the thread again to try again."
+pub const API_OFF: str = "The Google Calendar API is off for this Google client. Turn it on in Google Cloud, then open the thread again."
+
+/// The most guests that the card names. A chip counts the others.
+const GUESTS_SHOWN: u64 = 6
+const DAY: i64 = 86_400
+
+/// The time with the instant of Google Calendar, when the part has a zone without rules. The part
+/// gives the time in the zone of the event, and Google gives the instant.
+pub fn placed(time: Option<fax.ics.When>, at: Option<i64>) -> Option<fax.ics.When> {
+    if time is .Some(.Local { wall, zone: .Some(zone) }) && at is .Some(instant) {
+        return .Some(.Zoned { at: instant, wall, zone: zone.clone() })
+    }
+    time.clone()
+}
+
+/// A row of the agenda.
+@derive(Eq, Show)
+pub struct Row {
+    /// "All day", or the start in the local zone, such as "09:30".
+    pub time: str
+    pub title: str
+    pub kind: Kind
+}
+
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    /// The event of the invite.
+    Invite,
+    /// An event that blocks a part of the time of the invite.
+    Conflict,
+    Other,
+}
+
+/// The first instant with this local time. `.None` in the gap of a change of the clock.
+fn instant(wall: std.time.DateTime) -> Option<i64> needs { std.sys.Clock } {
+    let s = fax.ics.seconds(wall)
+    let first: Option<i64> = .None
+    for near in [s - DAY, s + DAY] {
+        let at = s - fax.ics.zone_offset(near)
+        if at + fax.ics.zone_offset(at) == s && (first is .None || first is .Some(f) && at < f) { first = .Some(at) }
+    }
+    first
+}
+
+fn instant_of(time: fax.ics.When) -> Option<i64> needs { std.sys.Clock } {
+    match time {
+        .Utc(at) => .Some(at)
+        .Zoned { at, .. } => .Some(at)
+        .Local { wall, zone } => if zone is .None { instant(wall) } else { .None }
+        .Date(_) => .None
+    }
+}
+
+/// The time of the invite. A floating time is in the local zone. `.None` when a time has a zone
+/// without a known offset.
+pub fn invite_span(start: Option<fax.ics.When>, end: Option<fax.ics.When>) -> Option<fax.calendar.Span> needs { std.sys.Clock } {
+    let .Some(first) = start else { return .None }
+    if first is .Date(day) {
+        if end is .Some(.Date(after)) && after > day { return .Some(.Days(day, after)) }
+        return .Some(.Days(day, std.time.add_days_checked(day, 1)?))
+    }
+    let from = instant_of(first)?
+    let to: Option<i64> = if end is .Some(e) { instant_of(e) } else { .None }
+    .Some(.Time(from, std.num.max(to ?? from, from)))
+}
+
+/// The local date and time of an instant.
+fn local(at: i64) -> std.time.DateTime needs { std.sys.Clock } { fax.ics.utc(at + fax.ics.zone_offset(at)) }
+
+/// The day of the agenda: the first day of the invite.
+pub fn agenda_day(span: fax.calendar.Span) -> std.time.Date needs { std.sys.Clock } {
+    match span { .Days(first, _) => first, .Time(from, _) => local(from).date }
+}
+
+/// The start of the day and the start of the next day. A midnight in the gap of a change of the
+/// clock takes the offset of UTC.
+pub fn day_bounds(day: std.time.Date) -> (i64, i64) needs { std.sys.Clock } {
+    let first = fax.ics.clock(day, 0, 0, 0)
+    let next = fax.ics.clock(std.time.add_days(day, 1), 0, 0, 0)
+    (instant(first) ?? fax.ics.seconds(first), instant(next) ?? fax.ics.seconds(next))
+}
+
+/// True when two times overlap. A time without length is one instant. Times that only touch do not
+/// overlap.
+fn overlaps(a: (i64, i64), b: (i64, i64)) -> bool { a.0 < std.num.max(b.1, b.0 + 1) && b.0 < std.num.max(a.1, a.0 + 1) }
+
+/// The agenda of the day of the invite `span`: the events of whole days first, then the events in
+/// the order of their start. The invite is one of the rows. A free event is never a conflict, and an
+/// invite of whole days has none.
+pub fn rows(items: Vec<fax.calendar.Item>, uid: str, title: str, span: fax.calendar.Span) -> Vec<Row> needs { std.sys.Clock } {
+    let day = agenda_day(span)
+    let (from, to) = day_bounds(day)
+    let out: Vec<Row> = []
+    // The key keeps the invite before an event with the same start.
+    let times: Vec<((i64, i64), Row)> = []
+    match span {
+        .Days(_, _) => out.push(Row { time: "All day", title: title.clone(), kind: .Invite })
+        .Time(start, _) => times.push(((start, 0), Row { time: clock(start, from), title: title.clone(), kind: .Invite }))
+    }
+    for item in items {
+        if !uid.is_empty() && item.uid == uid { continue }
+        match item.span {
+            .Days(first, after) => if first <= day && day < after { out.push(Row { time: "All day", title: item.title.clone(), kind: .Other }) }
+            .Time(start, end) => {
+                if start >= to || !(end > from || start >= from) { continue }
+                let conflict = !item.free && span is .Time(a, b) && overlaps((start, end), (a, b))
+                times.push(((start, 1), Row { time: clock(start, from), title: item.title.clone(), kind: if conflict { .Conflict } else { .Other } }))
+            }
+        }
+    }
+    times.sort_by_key({ t => t.0 })
+    for t in times { out.push(t.1.clone()) }
+    out
+}
+
+fn clock(at: i64, from: i64) -> str needs { std.sys.Clock } { fax.ics.minutes(local(std.num.max(at, from))) }
+
+/// The answer control of the card, or `.None` for no card.
+pub fn answering(invite: fax.ics.Invite, scope_on: Option<bool>, lookup: Option<Lookup>) -> Option<Answering> {
+    match invite.method {
+        .Request => ()
+        .Cancel => return .Some(.Note(CANCELLED.clone()))
+        _ => return .None
+    }
+    if invite.instance { return .Some(.Note("This changes one event of a series. Answer it in Google Calendar.")) }
+    if invite.uid.is_empty() { return .Some(.Note("This invite has no event ID, so Fax cannot answer it.")) }
+    if scope_on == .Some(false) { return .Some(.Note(SIGN_IN.clone())) }
+    let .Some(found) = lookup else { return .Some(.Note("Looking for the event in Google Calendar…")) }
+    .Some(match found {
+        .Looking => .Note("Looking for the event in Google Calendar…")
+        .Failed(failure) => .Note(if failure.api_off() { API_OFF.clone() } else { NOT_REACHED.clone() })
+        .Found(.Missing) => .Note(MISSING.clone())
+        .Found(.NotInvited) => .Note("Your calendar has this event, but not as an invite to you.")
+        .Found(.Event(event)) => .Buttons(event.answer)
+    })
+}
+
+/// The newest message of the thread with a calendar part, and the part. A `text/calendar` part comes
+/// before an `.ics` file.
+pub fn invite_part(t: fax.gmail.Thread) -> Option<(str, fax.gmail.Attachment)> {
+    let i = t.messages.len()
+    while i > 0 {
+        i -= 1
+        if t.messages[i].is_draft() { continue }
+        let first: Option<fax.gmail.Attachment> = .None
+        for a in t.messages[i].attachments {
+            if !fax.attachments.is_calendar(a) { continue }
+            if a.mime_type == "text/calendar" { first = .Some(a.clone()); break }
+            if first is .None { first = .Some(a.clone()) }
+        }
+        if first is .Some(a) { return .Some((t.messages[i].id.clone(), a.clone())) }
+    }
+    .None
+}
+
+pub fn label(answer: fax.ics.Answer) -> str {
+    match answer { .Accepted => "Accepted", .Tentative => "Maybe", .Declined => "Declined", .NeedsAction => "No answer" }
+}
+
+@derive(Eq, Show)
+pub struct Guest { pub name: str, pub answer: fax.ics.Answer, pub organizer: bool = false }
+
+fn same(a: str, b: str) -> bool { !b.is_empty() && fax.text.lower(a) == fax.text.lower(b) }
+
+fn answer_of(person: fax.ics.Person, me: str, mine: Option<fax.ics.Answer>) -> fax.ics.Answer {
+    if same(me, person.email) { mine ?? person.answer } else { person.answer }
+}
+
+/// The organizer first, then the guests, each with the answer of the invite. The answer of the user
+/// comes from the calendar (`mine`). The second value counts the guests after `GUESTS_SHOWN`.
+pub fn guests(invite: fax.ics.Invite, me: str, mine: Option<fax.ics.Answer>) -> (Vec<Guest>, u64) {
+    let out: Vec<Guest> = []
+    let host: Option<str> = .None
+    let room = GUESTS_SHOWN
+    if invite.organizer is .Some(o) {
+        if !o.label().is_empty() {
+            let answer: fax.ics.Answer = .Accepted
+            for a in invite.attendees { if same(a.email, o.email) { answer = answer_of(a, me, mine); break } }
+            out.push(Guest { name: o.label(), answer, organizer: true })
+            host = .Some(o.email.clone())
+            room += 1
+        }
+    }
+    let more = invite.more
+    for a in invite.attendees {
+        if a.label().is_empty() || same(a.email, host ?? "") { continue }
+        if out.len() < room { out.push(Guest { name: a.label(), answer: answer_of(a, me, mine) }) } else { more += 1 }
+    }
+    (out, more)
+}

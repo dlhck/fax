@@ -1,0 +1,69 @@
+namespace fax.jev
+
+fn contract() -> fax.gmail.Message {
+    fax.gmail.Message { id: "m1", from_name: "Ann Lee", from_email: "ann@example.com", to: "me@example.com",
+        subject: "Contract", body: std.text.repeat("x", BODY_CHARS + 100), unread: true }
+}
+
+fn json(text: str) -> std.json.Value { std.json.Value.parse(text) ?? .Null }
+
+test "builds the request" {
+    let body = request(state("me@example.com", contract()), questions())
+    assert at(body, ["model"]) == .Some(string("jev-latest"))
+    assert at(body, ["state", "mailbox_owner"]) == .Some(string("me@example.com"))
+    assert at(body, ["state", "from"]) == .Some(string("Ann Lee <ann@example.com>"))
+    assert at(body, ["state", "body"]) == .Some(string(std.text.repeat("x", BODY_CHARS)))
+    assert at(body, ["questions", "action", "type"]) == .Some(string("noul"))
+    assert at(body, ["questions", "category", "type"]) == .Some(string("choice"))
+    let criteria = at(body, ["questions", "category", "criteria"]) ?? .Null
+    assert criteria.len() == ALL.len()
+    assert at(criteria, ["newsletter"]) is .Some(_)
+}
+
+test "parses the response" {
+    let triage = parse_response(json(r#"{
+        "model": "jev-1.14.0",
+        "answers": {
+            "action": {"type": "noul", "noul": 0.93},
+            "category": {"type": "choice", "choice": "update", "confidence": 0.81,
+                "probabilities": {"update": 0.81, "notification": 0.19}}
+        },
+        "usage": {"input_tokens": 428, "output_tokens": 73}
+    }"#))?
+    assert triage.category == .Update
+    assert triage.needs_action()
+    assert !(Triage { action: 0.04, category: .Newsletter }).needs_action()
+}
+
+test "rejects an unknown category" {
+    let answer = try parse_response(json(r#"{"answers": {
+        "action": {"type": "noul", "noul": 0.1}, "category": {"type": "choice", "choice": "spam"}}}"#))
+    assert answer is .Err(_)
+}
+
+test "asks again while Jev is busy" {
+    provide { fax.os.Http.Script, std.sys.Clock.Test } {
+        let start = std.sys.Clock.now()
+        fax.os.HttpTape.push(.Some(fax.os.Reply { status: 429 }))
+        fax.os.HttpTape.push(.Some(fax.os.Reply { status: 529 }))
+        fax.os.HttpTape.push(.Some(fax.os.Reply { status: 200, body: std.bytes.of_str("{\"answers\":{}}") }))
+        assert (try ask("invented", json("{\"a\":1}"))) == .Ok(json("{\"answers\":{}}"))
+        let sent = fax.os.HttpTape.requests()
+        assert sent.len() == 3
+        assert sent[2].headers[0] == ("Authorization", "Bearer invented")
+        assert fax.os.HttpTape.sent()[2] == "POST $URL\n{\"a\":1}"
+        // 1 s, then 2 s.
+        assert std.sys.Clock.now() - start == 3_000_000_000
+    }
+}
+
+test "gives up when Jev stays busy, and at once on another error" {
+    provide { fax.os.Http.Script, std.sys.Clock.Test } {
+        for _ in 0..5 { fax.os.HttpTape.push(.Some(fax.os.Reply { status: 429, body: std.bytes.of_str(" busy\n") })) }
+        assert (try ask("invented", .Null)) == .Err(.Other("HTTP 429: busy"))
+        assert fax.os.HttpTape.sent().len() == 5
+        fax.os.HttpTape.push(.Some(fax.os.Reply { status: 401, body: std.bytes.of_str("no key") }))
+        assert (try ask("invented", .Null)) == .Err(.Other("HTTP 401: no key"))
+        assert fax.os.HttpTape.sent().len() == 6
+    }
+}

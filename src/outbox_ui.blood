@@ -1,0 +1,423 @@
+/// The outbox: the messages whose send did not reach Gmail. See `waits`. The local mail store has
+/// the complete text of each message with its files, its thread and the id of its Gmail draft.
+///
+/// The outbox goes to Gmail with the trigger of the offline queue, one message after the other,
+/// always through a Gmail draft. A message without a known draft first gets one. Fax looks for a
+/// draft with the `X-Fax-Draft` token of the message before it makes one, so a create that Gmail may
+/// have done makes no second draft.
+///
+/// No double send: the store marks a message as sending before its request. When Fax does not know
+/// the result, the message stays, and the next try sends the same draft again. Gmail deletes a draft
+/// that it sent, so HTTP 404 then means that the message went.
+///
+/// A message that Gmail refused stays and is not sent again. A message that the user takes back to
+/// edit stays, also after a quit, until the composer saved, sent or discarded it.
+namespace fax.outbox_ui
+
+const W: f32 = 560.0
+const ROW: f32 = 52.0
+/// The error of a message whose draft went away before Fax sent it.
+const GONE: str = "the draft changed in another app"
+
+pub struct Part {
+    /// The account of `list`. Empty while no outbox is loaded.
+    account: str = ""
+    /// The messages, in their order. The store has the same rows.
+    pub list: Vec<fax.mail_store.Unsent> = []
+    /// The outbox goes to Gmail now.
+    pub sending: bool = false
+    /// The message whose requests go now, and its `sending` before them.
+    flight: Option<(i64, bool)> = .None
+    /// The message that is open in the composer, and the job of that composer.
+    editing: Option<(i64, u64)> = .None
+    /// The highlighted row of the list, while it is open.
+    pub view: Option<u64> = .None
+    /// What the open list shows of each message.
+    rows: Vec<Row> = []
+    report: Report = Report {}
+}
+
+struct Row { subject: str, to: str, date: str }
+
+/// The counts of one send of the outbox, for the status line and the log.
+struct Report { sent: u64 = 0, refused: u64 = 0, error: Option<str> = .None }
+
+pub enum Msg {
+    Open,
+    Close,
+    /// Move the highlight.
+    Move(i64),
+    /// Take this message back into the composer.
+    Edit(u64),
+    /// A step of a scene.
+    Demo(Step),
+}
+
+pub enum Step {
+    /// Put the messages of `fax.demo.outbox` into the outbox.
+    Waiting,
+    /// Gmail refuses the first message, and the connection breaks before the second one.
+    Refused,
+    /// The first message was open in the composer, which closed before a save worked.
+    Edited,
+}
+
+pub fn update(mut s: fax.app.State, m: Msg, mut cmds: ui.Cmds<fax.app.Msg>) needs { fax.app.World } {
+    match m {
+        .Open => { s.outbox.view = .Some(0); describe(mut s) }
+        .Close => { let _ = close(mut s) }
+        .Move(by) => if s.outbox.view is .Some(at) {
+            let last = std.num.max(s.outbox.list.len().to_i64() - 1, 0)
+            s.outbox.view = .Some(std.num.clamp(at.to_i64() + by, 0, last).to_u64())
+        }
+        .Edit(at) => edit(mut s, at, mut cmds)
+        .Demo(step) => play_step(mut s, step)
+    }
+}
+
+fn play_step(mut s: fax.app.State, step: Step) needs { fax.app.World } {
+    match step {
+        .Waiting => for (thread, raw) in fax.demo.outbox() { let _ = add_unsent(mut s, .None, .None, thread, raw, false) }
+        .Refused => {
+            s.outbox.sending = true
+            for e in [fax.net.Error.Other("HTTP 400 invalidArgument: Invalid To header"), fax.net.Error.NotReached("host not found")] {
+                if next_unsent(mut s) is .Some(u) { let _ = attempted(mut s, .Some("r-out-${u.id}"), .Some(e.clone())) }
+            }
+            outbox_end(mut s)
+        }
+        .Edited => if !s.outbox.list.is_empty() { s.outbox.list[0].edited = true }
+    }
+}
+
+// ---- the messages ----
+
+/// Load the outbox of the account from the store.
+pub fn load(mut s: fax.app.State, account: str) needs { fax.app.World } {
+    if account.is_empty() || account == s.outbox.account { return }
+    let list: Vec<fax.mail_store.Unsent> = []
+    fax.disk.Disk.with(s.session.account) { mut d => list = d.unsent(account) }
+    s.outbox = Part { account: account.clone(), list }
+}
+
+/// Put a message at the end of the outbox. `expect` is the id of the message of the draft after the
+/// last save of Fax, and `sending` says that Gmail may have sent it. False when the outbox did not
+/// take it, such as without an account or when the store did not write it.
+pub fn add_unsent(mut s: fax.app.State, draft: Option<str>, expect: Option<str>, thread: Option<str>, raw: str, sending: bool) -> bool needs { fax.app.World } {
+    let account = s.outbox.account.clone()
+    if account.is_empty() { return false }
+    let u = fax.mail_store.Unsent { draft: draft.clone(), thread: thread.clone(), raw: raw.clone(), at: fax.mail_store.now(), sending, expect: expect.clone() }
+    let id: Option<i64> = .None
+    fax.disk.Disk.with(s.session.account) { mut d => id = d.put_unsent(account, u) }
+    let .Some(own) = id else { return false }
+    u.id = own
+    s.outbox.list.push(u)
+    if s.outbox.view is .Some(_) { describe(mut s) }
+    std.sys.Stdio.eprintln("fax: outbox queued messages=${s.outbox.list.len()}")
+    true
+}
+
+fn index(s: fax.app.State, id: i64) -> Option<u64> { s.outbox.list.find_index({ u => u.id == id }) }
+
+fn drop_unsent(mut s: fax.app.State, id: i64) needs { fax.app.World } {
+    s.outbox.list.retain({ u => u.id != id })
+    let account = s.outbox.account.clone()
+    fax.disk.Disk.with(s.session.account) { mut d => d.remove_unsent(account, id) }
+    if s.outbox.view is .Some(at) {
+        s.outbox.view = .Some(std.num.min(at, std.num.max(s.outbox.list.len(), 1) - 1))
+        describe(mut s)
+    }
+}
+
+/// Write the message at `at` into the store.
+fn write(mut s: fax.app.State, at: u64) needs { fax.app.World } {
+    let (account, u) = (s.outbox.account.clone(), s.outbox.list[at].clone())
+    fax.disk.Disk.with(s.session.account) { mut d => d.update_unsent(account, u) }
+}
+
+/// Write the outbox into a new store after "Clear local mail". The messages are not in Gmail yet.
+pub fn keep(s: fax.app.State, mut store: fax.mail_store.MailStore) needs { std.sys.Fs, std.sys.Stdio } {
+    for u in s.outbox.list { let _ = store.put_unsent(s.outbox.account, u) }
+}
+
+/// The value of the header `name` of a raw message, with its encoded words decoded.
+fn header(raw: str, name: str) -> str {
+    let end = fax.text.find(raw, "\r\n\r\n", 0) ?? raw.len()
+    fax.attachments.decode_words(fax.gmail.raw_header(raw[0..end], name))
+}
+
+/// Get the texts of the rows. The messages can be large, so the drawing does not read them.
+fn describe(mut s: fax.app.State) needs { fax.app.World } {
+    let now = fax.dates.now()
+    let rows: Vec<Row> = []
+    for u in s.outbox.list {
+        let subject = header(u.raw, "Subject")
+        let to = fax.reply.addresses(header(u.raw, "To")).map({ r => if r.name.is_empty() { r.email.clone() } else { r.name.clone() } })
+        rows.push(Row {
+            subject: if subject.is_empty() { "No subject" } else { subject }
+            to: if to.is_empty() { "No recipients" } else { std.text.join(to, ", ") }
+            date: fax.dates.short(u.at * 1000, now)
+        })
+    }
+    s.outbox.rows = rows
+}
+
+/// The outbox sends this message: Gmail did not refuse it, and the user did not take it back.
+fn due(u: fax.mail_store.Unsent) -> bool { u.refused is .None && !u.edited }
+
+/// "1 message" or "3 messages".
+pub fn messages(count: u64) -> str { if count == 1 { "1 message" } else { "$count messages" } }
+
+// ---- the send ----
+
+/// Whether the message of a failed send waits in the outbox, and whether Gmail may have sent it. A
+/// send that did not leave the Mac waits. A send that may have reached Gmail waits only when it went
+/// through a known draft: a second send of that draft cannot send it again. An answer of Gmail does
+/// not wait: the send fails as before.
+pub fn waits(e: fax.net.Error, has_draft: bool) -> Option<bool> {
+    if e is .NotReached(_) { return .Some(false) }
+    if has_draft && e.not_reached() { .Some(true) } else { .None }
+}
+
+/// Gmail cannot take a request now: a limit, or a server error after the retries.
+fn later(e: fax.net.Error) -> bool {
+    let text = e.text()
+    e is .Limited(_) || text.starts_with("HTTP 5") || text.contains("Gmail asks to wait")
+}
+
+/// The id of the draft of a message. A message without a known draft gets one: the draft with its
+/// token, or else a new draft. A known draft that changed in another app is an error: the send would
+/// replace that change.
+pub fn draft_of(u: fax.mail_store.Unsent) -> str needs { fax.autosave.Store } fails { fax.net.Error } {
+    if u.draft is .Some(id) {
+        if u.expect is .Some(e) {
+            if fax.autosave.Store.get(id, false)? is .Some(now) && now.message_id != e { fail .Other(GONE.clone()) }
+        }
+        return id.clone()
+    }
+    if fax.drafts.token_of(header(u.raw, fax.gmail.MARKER)) is .Some(token) {
+        if fax.autosave.Store.find(token, false)? is .Some(d) { return d.id.clone() }
+    }
+    fax.autosave.Store.create_raw(u.raw, u.thread)?.id
+}
+
+/// Send the outbox to Gmail, one message after the other. Demo mode sends nothing.
+pub fn send(mut s: fax.app.State) needs { fax.app.World } {
+    if s.outbox.sending || !s.session.on || !s.outbox.list.any({ u => due(u) }) { return }
+    s.outbox.sending = true
+    s.outbox.report = Report {}
+    go(mut s, true)
+}
+
+/// Send the next message, or stop.
+fn go(mut s: fax.app.State, on: bool) needs { fax.app.World } {
+    if on { if next_unsent(mut s) is .Some(u) { s.work.push(.Draft(.Prepare(u))); return } }
+    outbox_end(mut s)
+}
+
+/// The first message that the outbox sends, as it was before this try. The store marks it as sending
+/// before its requests go.
+fn next_unsent(mut s: fax.app.State) -> Option<fax.mail_store.Unsent> needs { fax.app.World } {
+    let at = s.outbox.list.find_index({ u => due(u) })?
+    let before = s.outbox.list[at].clone()
+    s.outbox.list[at].sending = true
+    s.outbox.flight = .Some((before.id, before.sending))
+    write(mut s, at)
+    .Some(before)
+}
+
+/// Fax has the draft of a message, or an error. The store gets the draft before the send. So the try
+/// after a quit sends this draft again, and makes no second one.
+pub fn prepared(mut s: fax.app.State, id: i64, result: Result<str, fax.net.Error>) needs { fax.app.World } {
+    match result {
+        .Err(e) => { let on = attempted(mut s, .None, .Some(e.clone())); go(mut s, on) }
+        .Ok(draft) => {
+            let .Some(at) = index(s, id) else { go(mut s, true); return }
+            s.outbox.list[at].draft = .Some(draft.clone())
+            write(mut s, at)
+            s.work.push(.Draft(.Post { unsent: s.outbox.list[at].clone(), draft: draft.clone() }))
+        }
+    }
+}
+
+/// Gmail answered the send of a message.
+pub fn posted(mut s: fax.app.State, draft: str, error: Option<fax.net.Error>) needs { fax.app.World } {
+    let on = attempted(mut s, .Some(draft.clone()), error)
+    go(mut s, on)
+}
+
+/// Take the result of one try. With `draft`, the error is that of the send. True when the send goes
+/// on with the next message.
+fn attempted(mut s: fax.app.State, draft: Option<str>, error: Option<fax.net.Error>) -> bool needs { fax.app.World } {
+    let .Some((id, before)) = s.outbox.flight.take() else { return false }
+    // After a send that Gmail may have done, a draft that is gone was sent.
+    let gone = if error is .Some(e) { draft is .Some(_) && e is .NotFound(_) } else { false }
+    if error is .None || (gone && before) {
+        drop_unsent(mut s, id)
+        s.outbox.report.sent += 1
+        return true
+    }
+    let (.Some(e), .Some(at)) = (error.clone(), index(s, id)) else { return true }
+    if draft is .Some(d) { s.outbox.list[at].draft = .Some(d.clone()) }
+    let unsure = e.not_reached() || e is .Unsure { .. }
+    // The send of the draft may have reached Gmail. The message stays marked as sending, and waits
+    // for the next try.
+    if draft is .Some(_) && unsure && !(e is .NotReached(_)) { write(mut s, at); return false }
+    // Gmail did not send it: no request left the Mac, Google ended the session, or Gmail asks to wait.
+    if unsure || later(e) || fax.offline.session_ended(e) {
+        s.outbox.list[at].sending = before
+        write(mut s, at)
+        return false
+    }
+    // Gmail refused the message. It stays, and is not sent again.
+    let text = if gone { GONE.clone() } else { e.text() }
+    s.outbox.list[at].sending = false
+    s.outbox.list[at].refused = .Some(text.clone())
+    write(mut s, at)
+    s.outbox.report.refused += 1
+    if s.outbox.report.error is .None { s.outbox.report.error = .Some(text) }
+    true
+}
+
+/// The send stopped: no message is due, the connection is gone, or the session ended.
+fn outbox_end(mut s: fax.app.State) needs { fax.app.World } {
+    s.outbox.sending = false
+    s.outbox.flight = .None
+    let r = std.mem.replace(mut s.outbox.report, Report {})
+    std.sys.Stdio.eprintln("fax: outbox send sent=${r.sent} refused=${r.refused} left=${s.outbox.list.len()}")
+    if r.sent > 0 { fax.draft_ui.went(mut s, r.sent) }
+    if r.error is .Some(e) { s.mail.status = "${messages(r.refused)} refused by Gmail: $e" }
+}
+
+// ---- the edit ----
+
+/// Open a message in the composer, with its draft. The outbox does not send it. It leaves the outbox
+/// when the composer saved, sent or discarded it. Not while its requests go.
+fn edit(mut s: fax.app.State, at: u64, mut cmds: ui.Cmds<fax.app.Msg>) needs { fax.app.World } {
+    if at >= s.outbox.list.len() { return }
+    let u = s.outbox.list[at].clone()
+    if s.outbox.flight is .Some(f) && f.0 == u.id { s.mail.status = "This message is sending now"; return }
+    if s.composer.composer is .Some(_) { s.mail.status = "Close the open message first"; return }
+    s.outbox.view = .None
+    let reference = fax.gmail.DraftRef { id: u.draft.clone() ?? "", message_id: "", thread_id: u.thread.clone() ?? "" }
+    let known = fax.autosave.Known { draft: if u.draft is .Some(_) { .Some(reference.clone()) } else { .None }, unsure: u.draft is .None }
+    let .Some(job) = fax.draft_ui.show_opened(mut s, fax.gmail.open_raw(reference, u.raw), known, false, mut cmds) else { return }
+    s.outbox.list[at].edited = true
+    write(mut s, at)
+    s.outbox.editing = .Some((u.id, job))
+    if u.sending { s.mail.status = "Gmail may have sent this message. Check the Sent folder before you send it again" }
+}
+
+/// The message that the job `job` edits is safe: its composer saved or sent it, put it into the
+/// outbox again, or the user discarded it. The message leaves the outbox.
+pub fn edit_done(mut s: fax.app.State, job: u64) needs { fax.app.World } {
+    let .Some((id, own)) = s.outbox.editing else { return }
+    if own != job { return }
+    s.outbox.editing = .None
+    drop_unsent(mut s, id)
+}
+
+// ---- the list ----
+
+/// Escape. The result is true when something closed.
+pub fn close(mut s: fax.app.State) -> bool { s.outbox.view.take() is .Some(_) }
+
+/// The keys while no dialog is open and a list shows.
+pub fn keys(_s: fax.app.State, mut v: ui.View<fax.app.Msg>) { v.key(.Char { ch: 'o' }, ui.Mods { shift: true }, .Outbox(.Open)) }
+
+pub fn covers(s: fax.app.State) -> bool { s.outbox.view is .Some(_) }
+
+/// The icon and the state of a message.
+fn state(s: fax.app.State, u: fax.mail_store.Unsent) -> (str, str) {
+    if u.refused is .Some(e) { return ("mail-warning", "Not sent: ${fax.net.plain(e) ?? e}") }
+    if s.outbox.editing is .Some(x) && x.0 == u.id && fax.draft_ui.has_job(s, x.1) { return ("square-pen", "Open in the composer") }
+    if u.edited { return ("square-pen", "Not sent: opened to edit") }
+    if s.outbox.flight is .Some(f) && f.0 == u.id { return ("refresh-cw", "Sending…") }
+    ("send-horizontal", "Waits for the connection")
+}
+
+pub fn draw(s: fax.app.State, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    let .Some(highlight) = s.outbox.view else { return }
+    let quiet = fax.draw.Ink { color: p.text_tertiary, pt: 12.0 }
+    fax.control.dialog(mut v, p, "outbox", "Outbox", fax.control.Frame { w: W, top: 96.0, radius: 16.0, subtle: true }, .Outbox(.Close), { mut v, p =>
+        v.key(.Char { ch: 'j' }, ui.Mods {}, .Outbox(.Move(1)))
+        v.key(.Char { ch: 'k' }, ui.Mods {}, .Outbox(.Move(-1)))
+        v.key(.Down, ui.Mods {}, .Outbox(.Move(1)))
+        v.key(.Up, ui.Mods {}, .Outbox(.Move(-1)))
+        v.key(.Enter, ui.Mods {}, .Outbox(.Edit(highlight)))
+        v.row("head", ui.Box { w: .Fill, h: .Fixed(43.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+            fax.draw.icon(mut v, "icon", "send-horizontal", fax.draw.ICON, p.text_tertiary)
+            v.row("title", ui.Box { w: .Fill, h: .Hug }) { mut v => fax.draw.text(mut v, "text", "Outbox", fax.draw.Ink { color: p.text }) }
+            v.row("hint", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                fax.draw.text(mut v, "text", "Take back to edit", quiet)
+                fax.draw.kbd(mut v, p, "↵")
+            }
+        }
+        fax.draw.hline(mut v, p)
+        if s.outbox.list.is_empty() {
+            v.row("none", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(16.0, 20.0) }) { mut v =>
+                fax.control.paragraph(mut v, "text", "No message waits. A message that you send without a connection waits here.", p.text_tertiary)
+            }
+            return
+        }
+        // The dialog is 520 points high at the most.
+        let h = std.num.min(s.outbox.list.len().to_f32() * ROW + 8.0, 474.0)
+        v.scroll("list", ui.Box { w: .Fill, h: .Fixed(h), pad: ui.Insets.all(4.0) }) { mut v =>
+            for i in 0..std.num.min(s.outbox.list.len(), s.outbox.rows.len()) { row(s, i, i == highlight, p, mut v) }
+        }
+    })
+}
+
+fn row(s: fax.app.State, i: u64, on: bool, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    let (u, x) = (s.outbox.list[i].clone(), s.outbox.rows[i].clone())
+    let (symbol, words) = state(s, u)
+    let quiet = fax.draw.Ink { color: p.text_tertiary, pt: 12.0 }
+    let small = fax.draw.Ink { color: p.text_secondary, pt: 12.0 }
+    let ink = fax.draw.Ink { color: p.text }
+    let style = v.style(ui.Style { bg: if on { .Some(p.selected) } else { .None }, radius: fax.theme.RADIUS_6 })
+    v.row("message ${u.id}", ui.Box { w: .Fill, h: .Fixed(ROW), gap: 10.0, align: .Center, style, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+        fax.draw.icon(mut v, "icon", symbol, fax.draw.ICON, p.text_tertiary)
+        let room = W - 2.0 - 8.0 - 24.0 - fax.draw.ICON - 3.0 * 10.0 - v.measure_text(x.date, fax.draw.font(quiet)) - EDIT
+        v.col("text", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+            fax.draw.text(mut v, "subject", fax.draw.fit(mut v, x.subject, ink, room), ink)
+            v.row("line", ui.Box { w: .Fill, h: .Hug, gap: 3.25 }) { mut v =>
+                let to = fax.draw.fit(mut v, "To ${x.to}", small, 200.0)
+                fax.draw.text(mut v, "to", to, small)
+                fax.draw.text(mut v, "dot", "·", small)
+                let rest = room - v.measure_text("$to·", fax.draw.font(small)) - 6.5
+                fax.draw.text(mut v, "state", fax.draw.fit(mut v, words, small, rest), fax.draw.Ink { color: if u.refused is .Some(_) { p.destructive_text } else { p.text_secondary }, pt: 12.0 })
+            }
+        }
+        fax.draw.text(mut v, "date", x.date, quiet)
+        fax.control.button(mut v, p, "edit", fax.control.Button { label: "Edit", look: .Ghost, small: true, icon: "square-pen", color: .Some(p.text) }, .Outbox(.Edit(i)))
+    }
+}
+
+/// The width of the button "Edit", for the texts beside it.
+const EDIT: f32 = 70.0
+
+/// The lines of the sidebar about a missing connection and about mail that waits.
+pub fn line(s: fax.app.State, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
+    fax.storage.line(s, p, mut v)
+    let count = s.outbox.list.len()
+    if count == 0 { return }
+    let waiting = s.outbox.list.count({ u => due(u) })
+    let refused = count - waiting
+    let verb = if waiting == 1 { "waits" } else { "wait" }
+    let (symbol, words) = if s.outbox.sending && waiting > 0 { ("refresh-cw", "Sending ${messages(waiting)}…") }
+        else if refused == 0 { ("send-horizontal", "Outbox: ${messages(waiting)} $verb") }
+        else if waiting == 0 { ("mail-warning", "Outbox: ${messages(refused)} not sent") }
+        else { ("mail-warning", "Outbox: $waiting $verb, $refused not sent") }
+    v.row("outbox", ui.Box { w: .Fill, h: .Fixed(26.0), pad: ui.Insets.xy(6.5, 0.0) }) { mut v =>
+        let style = v.style(ui.Style { hover_bg: .Some(p.hover), radius: fax.theme.RADIUS_6 })
+        v.row("open", ui.Box { w: .Fill, h: .Fill, gap: 6.5, align: .Center, style, pad: ui.Insets.xy(6.5, 0.0) }) { mut v =>
+            v.on_click(.Outbox(.Open))
+            v.describe_click_label("Outbox")
+            let small = fax.draw.Ink { color: p.text_tertiary, pt: 12.0 }
+            let key = fax.draw.Ink { face: ui.FACE_MEDIUM, ..small }
+            fax.draw.icon(mut v, "icon", symbol, fax.draw.ICON, p.text_tertiary)
+            let room = fax.app.SIDEBAR - 26.0 - fax.draw.ICON - 13.0 - v.measure_text("⇧O", fax.draw.font(key))
+            v.row("text", ui.Box { w: .Fill, h: .Hug }) { mut v => fax.draw.text(mut v, "text", fax.draw.fit(mut v, words, small, room), small) }
+            fax.draw.text(mut v, "key", "⇧O", key)
+        }
+    }
+}

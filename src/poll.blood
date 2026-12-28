@@ -1,0 +1,164 @@
+/// The check for new mail. Gmail push needs Cloud Pub/Sub and a server, and Fax has no server. So
+/// Fax asks Gmail at each tick for the history id of the mailbox (`users.getProfile`, 1 quota
+/// unit). A new id starts the same sync as the refresh button. While the IMAP signal of
+/// `fax.imap_idle` runs, the check runs less often.
+namespace fax.poll
+
+/// The time between two ticks. While the window is active, a check runs at each tick.
+pub const TICK: std.time.Duration = std.time.Duration { ns: 60_000_000_000 }
+/// The wait after a change in the inbox before the check. More changes in this time start no more
+/// checks.
+pub const DEBOUNCE: std.time.Duration = std.time.Duration { ns: 2_000_000_000 }
+const TICK_S: i64 = 60
+/// While the window is not active, a check runs at each 5th tick.
+const IDLE_TICKS: u32 = 5
+/// While the IMAP signal runs, a check runs at each 10th tick. It finds the changes that the signal
+/// of the inbox does not see, such as mail that skips the inbox.
+const INSTANT_TICKS: u32 = 10
+/// After failed checks, the ticks between two checks double, up to this many.
+const MAX_TICKS: u32 = 16
+
+pub struct Poll {
+    /// The timer of the ticks runs.
+    pub started: bool = false
+    /// The history id of the mailbox at the last check that started a sync.
+    pub history_id: str = ""
+    /// Ticks since the last check.
+    ticks: u32 = 0
+    /// A check waits for Gmail.
+    pub checking: bool = false
+    /// Failed checks in a row.
+    pub failures: u32 = 0
+    /// The wall clock time of the last tick, in seconds. Timers stop while the Mac sleeps, the wall
+    /// clock does not.
+    last_tick: Option<i64> = .None
+    /// The start of the last check, the time since the one before it, and if the window was active.
+    started_at: Option<i64> = .None
+    elapsed: Option<i64> = .None
+    was_active: bool = false
+}
+
+/// The IMAP signal of a session.
+pub struct Instant {
+    /// `.None` while no connection runs, for example in demo mode.
+    pub state: Option<fax.imap_idle.State> = .None
+    /// The window loop must start the connection.
+    pub asks: bool = false
+    /// Changes since the last check.
+    changes: u32 = 0
+    /// A check waits for `DEBOUNCE`, and its timer runs.
+    waiting: bool = false
+    timer: bool = false
+}
+
+/// The ticks from one check to the next.
+fn Poll.every(b: Poll, instant: bool, active: bool) -> u32 {
+    let pace = if instant { INSTANT_TICKS } else if active { 1 } else { IDLE_TICKS }
+    std.num.max(pace, std.num.min(1u32 << std.num.min(b.failures, 4), MAX_TICKS))
+}
+
+/// A tick at `now`. True when a check must start. After a wake from sleep, it must start at once.
+fn Poll.tick(mut b: Poll, now: i64, instant: bool, active: bool) -> bool {
+    let woke = if b.last_tick is .Some(last) { now - last > 2 * TICK_S } else { false }
+    b.last_tick = .Some(now)
+    b.ticks += 1
+    !b.checking && (woke || b.ticks >= b.every(instant, active))
+}
+
+/// The window became active: a check must start when a tick passed since the last one.
+fn Poll.due(b: Poll) -> bool { b.started && !b.checking && b.ticks > 0 }
+
+fn Poll.log(b: Poll, instant: bool, active: bool, outcome: str) needs { std.sys.Stdio } {
+    let elapsed = if b.elapsed is .Some(t) { "${t}s" } else { "-" }
+    std.sys.Stdio.eprintln("fax: check outcome=$outcome elapsed=$elapsed active=${b.was_active} failures=${b.failures} next=${b.every(instant, active).to_i64() * TICK_S}s")
+}
+
+fn is_on(i: Instant) -> bool { i.state == .Some(.On) }
+
+/// Ask Gmail for the history id of the mailbox.
+fn check(mut s: fax.app.State) needs { std.sys.Clock } {
+    let now = fax.dates.now()
+    let active = s.accounts.hub.desk.active
+    let b = s.notify.poll.clone()
+    b.elapsed = if b.started_at is .Some(last) { .Some(now - last) } else { .None }
+    b.started_at = .Some(now)
+    b.was_active = active
+    b.checking = true
+    b.ticks = 0
+    s.notify.poll = b
+    s.work.push(.Check)
+}
+
+/// A tick of the session.
+pub fn tick(mut s: fax.app.State) needs { std.sys.Clock } {
+    let instant = is_on(s.notify.instant)
+    let active = s.accounts.hub.desk.active
+    if s.notify.poll.tick(fax.dates.now(), instant, active) { check(mut s) }
+}
+
+/// The window became active: the session checks at once.
+pub fn activated(mut s: fax.app.State) needs { std.sys.Clock } { if s.notify.poll.due() { check(mut s) } }
+
+/// Take the answer of a check. A new history id starts the sync of the open view, unless a sync
+/// runs. Then the next check finds the change again. A failure shows nothing and makes the next
+/// check wait longer. The result is the error that ends the session.
+pub fn checked(mut s: fax.app.State, id: Option<str>, error: Option<fax.net.Error>) -> Option<fax.net.Error> needs { std.sys.Clock, std.sys.Stdio } {
+    s.notify.poll.checking = false
+    let ended = if error is .Some(e) { fax.offline.session_ended(e) } else { false }
+    let outcome = "failed"
+    if id is .Some(new) {
+        s.notify.poll.failures = 0
+        outcome = if new == s.notify.poll.history_id { "same" } else if s.mail.run is .Some(_) { "busy" } else { "changed" }
+        if outcome == "changed" { s.notify.poll.history_id = new.clone() }
+    } else if ended { outcome = "session_ended" } else { s.notify.poll.failures += 1 }
+    s.notify.poll.log(is_on(s.notify.instant), s.accounts.hub.desk.active, outcome)
+    if outcome == "changed" { s.sync() }
+    if ended { error.clone() } else { .None }
+}
+
+/// An event of the IMAP connection of the session.
+pub fn event(mut s: fax.app.State, e: fax.imap_idle.Event) {
+    match e {
+        .State(state) => {
+            s.notify.instant.state = .Some(state)
+            // Mail can have come while the connection was down.
+            if state == .On { s.notify.instant.waiting = true }
+        }
+        .Change => { s.notify.instant.changes += 1; s.notify.instant.waiting = true }
+    }
+}
+
+/// `DEBOUNCE` ended. While a check or a sync runs, it waits once more, because that check or sync
+/// can have started before the change.
+pub fn due(mut s: fax.app.State) needs { std.sys.Clock, std.sys.Stdio } {
+    s.notify.instant.timer = false
+    if !s.notify.instant.waiting || s.mail.run is .Some(_) || s.notify.poll.checking { return }
+    std.sys.Stdio.eprintln("fax: imap signal changes=${s.notify.instant.changes}")
+    s.notify.instant.waiting = false
+    s.notify.instant.changes = 0
+    check(mut s)
+}
+
+/// Start the timers and the connection that the session needs. It runs after each message. Demo
+/// mode has none of them.
+pub fn arm(mut s: fax.app.State, mut cmds: ui.Cmds<fax.app.Msg>) {
+    if s.is_demo() || !s.session.on { return }
+    let session = s.session.number
+    if !s.notify.poll.started {
+        s.notify.poll.started = true
+        cmds.after(TICK, .Notify(.Tick(session)))
+    }
+    if s.notify.instant.state is .None && !s.me.is_empty() {
+        s.notify.instant.state = .Some(.Connecting)
+        s.notify.instant.asks = true
+    }
+    if s.notify.instant.waiting && !s.notify.instant.timer {
+        s.notify.instant.timer = true
+        cmds.after(DEBOUNCE, .Notify(.Due(session)))
+    }
+}
+
+/// A session runs while the window is not active: macOS must not slow the timers down.
+pub fn needs_activity(s: fax.app.State) -> bool {
+    !s.accounts.hub.desk.active && ((s.session.on && !s.is_demo()) || s.accounts.hub.others.any({ o => o.session.on && !o.is_demo() }))
+}

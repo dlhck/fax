@@ -1,0 +1,90 @@
+/// The invites of demo mode and their agenda. The scenes of `invite` add them.
+namespace fax.demo
+
+/// The calendar part of an invite from Theo, as Google Calendar sends it. Gmail gives the part
+/// without a file name the name `attachment.ics` (`attachments.fallback_name`).
+const INVITE: [str; 33] = [
+    "BEGIN:VCALENDAR", "PRODID:-//Example//Calendar 1.0//EN", "VERSION:2.0", "METHOD:REQUEST"
+    "BEGIN:VTIMEZONE", "TZID:Europe/Berlin", "BEGIN:STANDARD", "DTSTART:19701025T030000", "TZOFFSETFROM:+0200", "TZOFFSETTO:+0100", "END:STANDARD", "END:VTIMEZONE"
+    "BEGIN:VEVENT", "DTSTART;TZID=Europe/Berlin:20270114T100000", "DTEND;TZID=Europe/Berlin:20270114T113000"
+    "UID:spring-workshop-planning@example.com", "ORGANIZER;CN=Theo Brandt:mailto:theo.brandt@example.com"
+    "ATTENDEE;CUTYPE=INDIVIDUAL;ROLE=REQ-PARTICIPANT;PARTSTAT=ACCEPTED;CN=Theo Brandt:", " mailto:theo.brandt@example.com"
+    "ATTENDEE;CUTYPE=INDIVIDUAL;ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=TRUE", " ;CN=Alex Morgan:mailto:alex.morgan@example.com"
+    "ATTENDEE;PARTSTAT=ACCEPTED;CN=Maya Okafor:mailto:maya.okafor@example.com", "ATTENDEE;PARTSTAT=TENTATIVE;CN=Lena Fischer:mailto:lena.fischer@example.com"
+    "ATTENDEE;PARTSTAT=NEEDS-ACTION;CN=Priya Shah:mailto:priya.shah@example.com", "ATTENDEE;PARTSTAT=NEEDS-ACTION;CN=Marco Anand:mailto:marco.anand@example.com"
+    "SUMMARY:Spring workshop planning", "LOCATION:Old library\\, room 2\\, Harbor Street 12"
+    "DESCRIPTION:<b>Agenda</b>: venues\\, catering and the breakout groups. <a href=\"https://example.com/join\">Join</a>"
+    "SEQUENCE:0", "STATUS:CONFIRMED", "END:VEVENT", "END:VCALENDAR", ""
+]
+
+const WHEN: str = "Invitation: Spring workshop planning @ Thu 14 Jan 2027 10:00 – 11:30 (CET)"
+const ABOUT: str = "Theo Brandt has invited you to an event.\n\nSpring workshop planning\nThursday 14 January 2027, 10:00 – 11:30 (Central European Time - Berlin)\nOld library, room 2, Harbor Street 12"
+
+fn invite_text() -> str {
+    let lines: Vec<str> = []
+    for l in INVITE { lines.push(l.clone()) }
+    std.text.join(lines, "\r\n")
+}
+
+fn data(part: u32, name: str, mime_type: str, body: str) -> fax.gmail.Attachment {
+    fax.gmail.Attachment { size: body.len(), body: .Data(std.bytes.of_str(body)), ..file("$part", name, mime_type, 0) }
+}
+
+fn calendar_thread(id: str, part: str, now: i64, subject: str, body: str) -> fax.gmail.Thread needs { std.sys.Clock } {
+    // Gmail gives both parts. `gmail.parse_message` drops the copy, as here.
+    let files: Vec<fax.gmail.Attachment> = [data(1, "attachment.ics", "text/calendar", part), data(2, "invite.ics", "application/ics", part)]
+    fax.attachments.drop_calendar_copies(mut files)
+    thread(id, "INBOX", [fax.gmail.Message { to: "$ALEX, $MAYA", attachments: files, ..mail(THEO, subject, (0, 8, 40), body, now) }])
+}
+
+/// An invite to an event.
+pub fn invite(now: i64) -> fax.gmail.Thread needs { std.sys.Clock } { calendar_thread("invite", invite_text(), now, WHEN, ABOUT) }
+
+/// An invite with a second calendar file that has other content: the file list shows `invite.ics`
+/// and `agenda.ics`.
+pub fn invite_with_agenda(now: i64) -> fax.gmail.Thread needs { std.sys.Clock } {
+    let t = calendar_thread("invite-agenda", invite_text(), now, WHEN, ABOUT)
+    t.messages[0].attachments.push(data(3, "agenda.ics", "text/calendar", "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:agenda-day@example.com\r\nSUMMARY:Agenda day\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"))
+    t
+}
+
+/// An invite from an organizer in New York, as Outlook and Zoom send it: a `VTIMEZONE` with a Windows
+/// name and yearly rules.
+pub fn invite_other_zone(now: i64) -> fax.gmail.Thread needs { std.sys.Clock } {
+    let zone: Vec<str> = [
+        "BEGIN:VTIMEZONE", "TZID:Eastern Standard Time"
+        "BEGIN:STANDARD", "DTSTART:16010101T020000", "TZOFFSETFROM:-0400", "TZOFFSETTO:-0500", "RRULE:FREQ=YEARLY;INTERVAL=1;BYDAY=1SU;BYMONTH=11", "END:STANDARD"
+        "BEGIN:DAYLIGHT", "DTSTART:16010101T020000", "TZOFFSETFROM:-0500", "TZOFFSETTO:-0400", "RRULE:FREQ=YEARLY;INTERVAL=1;BYDAY=2SU;BYMONTH=3", "END:DAYLIGHT"
+        "END:VTIMEZONE", ""
+    ]
+    let all = invite_text()
+    let start = fax.text.find(all, "BEGIN:VTIMEZONE", 0) ?? 0
+    let end = fax.text.find(all, "BEGIN:VEVENT", 0) ?? 0
+    let part = "${all[..start]}${std.text.join(zone, "\r\n")}${all[end..]}"
+        .replace("DTSTART;TZID=Europe/Berlin:20270114T100000", "DTSTART;TZID=Eastern Standard Time:20261210T083000")
+        .replace("DTEND;TZID=Europe/Berlin:20270114T113000", "DTEND;TZID=Eastern Standard Time:20261210T090000")
+        .replace("UID:spring-workshop-planning@example.com", "UID:vendor-call@example.com")
+        .replace("SUMMARY:Spring workshop planning", "SUMMARY:Vendor call")
+        .replace("LOCATION:Old library\\, room 2\\, Harbor Street 12", "LOCATION:Video call")
+    calendar_thread("invite-other-zone", part, now, "Invitation: Vendor call @ Thu 10 Dec 2026 08:30 – 09:00 (EST)", "Theo Brandt has invited you to an event.\n\nVendor call\nThursday 10 December 2026, 08:30 – 09:00 (Eastern Standard Time)\nVideo call")
+}
+
+/// The organizer cancelled the event of `invite`.
+pub fn cancelled_invite(now: i64) -> fax.gmail.Thread needs { std.sys.Clock } {
+    calendar_thread("invite-cancelled", invite_text().replace("METHOD:REQUEST", "METHOD:CANCEL"), now, "Cancelled event: Spring workshop planning @ Thu 14 Jan 2027 10:00 – 11:30 (CET)", "This event has been cancelled and removed from your calendar.\n\nSpring workshop planning\nThursday 14 January 2027, 10:00 – 11:30 (Central European Time - Berlin)")
+}
+
+/// The events of the user on the day of a demo invite at `span`, as `calendar.day` gives them: an
+/// event of the whole day, an event before the invite, an event that overlaps its end, and a free
+/// event after it. The times are relative to the invite, so the rows do not depend on the zone of
+/// the Mac.
+pub fn agenda(span: fax.calendar.Span) -> Vec<fax.calendar.Item> needs { std.sys.Clock } {
+    let day = fax.ui_invite.agenda_day(span)
+    let start = match span { .Time(from, _) => from, .Days(first, _) => fax.ui_invite.instant(fax.ics.clock(first, 10, 0, 0)) ?? fax.dates.now() }
+    [
+        fax.calendar.Item { uid: "freeze@example.com", title: "Release freeze", span: .Days(day, std.time.add_days(day, 1)), free: false }
+        fax.calendar.Item { uid: "standup@example.com", title: "Daily standup", span: .Time(start - 5400, start - 4500), free: false }
+        fax.calendar.Item { uid: "review@example.com", title: "Design review with Maya", span: .Time(start + 3600, start + 7200), free: false }
+        fax.calendar.Item { uid: "walk@example.com", title: "Lunch walk", span: .Time(start + 9000, start + 10_800), free: true }
+    ]
+}

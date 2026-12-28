@@ -1,57 +1,12 @@
 # Third-party notices
 
-Fax is under the Apache License 2.0 (`LICENSE`). The release binary contains the
-Rust crates below and the assets below. This file lists them and their licenses.
-Each crate is from crates.io. The build uses no local path and no private
-registry.
+Fax is under the Apache License 2.0 (`LICENSE`). The release binary contains parts of
+the standard library and the packages of Blood (`package.lock` lists the packages and their
+commit) and the assets below. Fax has no other dependency.
 
-## Direct dependencies
-
-| Crate | Version | License | Compatible with Apache-2.0 |
-| --- | --- | --- | --- |
-| anyhow | 1.0.105 | MIT OR Apache-2.0 | Yes |
-| base64 | 0.23.1 | MIT OR Apache-2.0 | Yes |
-| chrono | 0.4.45 | MIT OR Apache-2.0 | Yes |
-| dirs | 7.0.0 | MIT OR Apache-2.0 | Yes |
-| gpui-kit, its family (`gpui-component`, `gpui-base`, `gpui-fast*`, `gpui-pre*`) and `gpui-kit-assets` | 0.11.0, 0.1.19, 0.3.14 | Apache-2.0 | Yes |
-| gpui-webview | 0.11.0 | Apache-2.0 | Yes |
-| lb-wry | 0.53.3 | Apache-2.0 OR MIT | Yes |
-| html2text | 0.17.4 | MIT | Yes |
-| keyring | 4.2.0 | MIT OR Apache-2.0 | Yes |
-| markdown | 1.0.0 | MIT | Yes |
-| objc2 | 0.6.5 | MIT | Yes |
-| rand | 0.10.4 | MIT OR Apache-2.0 | Yes |
-| raw-window-handle | 0.6.2 | MIT OR Apache-2.0 OR Zlib | Yes |
-| serde, serde_json | 1.0.229, 1.0.154 | MIT OR Apache-2.0 | Yes |
-| sha2 | 0.11.2 | MIT OR Apache-2.0 | Yes |
-| ureq | 3.5.2 | MIT OR Apache-2.0 | Yes |
-
-## All crates in the binary
-
-The macOS binary links 528 crates. The counts are from `cargo metadata` for
-`aarch64-apple-darwin`, without build and test dependencies.
-
-| License | Crates |
-| --- | --- |
-| MIT OR Apache-2.0, in one of its spellings | 311 |
-| MIT | 85 |
-| Apache-2.0 | 34 |
-| Other combinations that include MIT or Apache-2.0 (for example Zlib OR Apache-2.0 OR MIT) | 39 |
-| Unicode-3.0 (the ICU data crates: `icu_*`, `zerovec`, `yoke`, `tinystr` and others), also with MIT OR Apache-2.0 | 24 |
-| BSD-3-Clause | 9: avif-serialize, exr, instant, lebe, ravif, sha1_smol, subtle, tiny-skia, tiny-skia-path |
-| BSD-2-Clause | 4: arrayref, av1-grain, rav1e, v_frame |
-| Unlicense OR MIT | 11: aho-corasick, byteorder, byteorder-lite, globset, ignore, jiff, jiff-core, jiff-static, memchr, same-file, walkdir |
-| Zlib | 3: foldhash, slotmap, zlib-rs |
-| ISC | 2: rustls-webpki, untrusted |
-| Apache-2.0 AND ISC | 1: ring |
-| 0BSD | 2: enum-iterator, enum-iterator-derive |
-| CC0-1.0 | 1: notify |
-| CDLA-Permissive-2.0 | 1: webpki-roots |
-| MPL-2.0 | 1: option-ext |
-
-Each of these licenses permits a release under Apache-2.0. MPL-2.0 is a
-copyleft license per file: the files of `option-ext` stay under MPL-2.0, and
-their source is on crates.io unchanged. No crate is under GPL or LGPL.
+Blood is under the MIT License. It contains works of other projects.
+`scripts/build-app` copies the license of Blood, its `THIRD-PARTY-NOTICES.md` and
+`UNICODE-LICENSE.txt` from the toolchain into `Contents/Resources/Blood` of the app.
 
 ## Bundled assets
 
@@ -59,8 +14,8 @@ their source is on crates.io unchanged. No crate is under GPL or LGPL.
 | --- | --- | --- | --- |
 | Geist Mono font, Regular | `assets/fonts`, compiled into the binary | SIL Open Font License 1.1 (`assets/fonts/GeistMono-OFL.txt`) | Yes. The font must not be sold alone. |
 | Inter, Geist Mono and Handjet fonts, Latin subset | `site/fonts`, only on the website | SIL Open Font License 1.1 (`site/fonts/*-OFL.txt`) | Yes. The fonts must not be sold alone. |
-| Lucide icons | `gpui-kit-assets`, compiled into the binary | ISC. Icons derived from Feather: MIT | Yes |
-| Logos of Claude, Codex and Antigravity, from Lobe Icons 1.107.0 | `assets/agents`, compiled into the binary | MIT (`assets/agents/LICENSE`) | Yes. The logos are trademarks of Anthropic, OpenAI and Google. |
+| Lucide icons | `src/icons_mac.m`, compiled into the binary | ISC. Icons derived from Feather: MIT | Yes |
+| Logos of Claude, Codex and Antigravity, from Lobe Icons 1.107.0 | `assets/agents`, as paths in `src/agents.blood` | MIT (`assets/agents/LICENSE`) | Yes. The logos are trademarks of Anthropic, OpenAI and Google. |
 
 ## Lobe Icons
 
