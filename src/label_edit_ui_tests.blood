@@ -50,6 +50,22 @@ test "the dialog refuses a taken name and creates a nested label" {
     }
 }
 
+test "the labels are hidden until the user shows them or makes one" {
+    provide { fax.app.Fake } {
+        let s = fax.session.signed_in(["a"])
+        assert !s.label_edit.shown
+        fax.app.play(mut s, [.LabelEdit(.Toggle)])
+        assert s.label_edit.shown
+        fax.app.play(mut s, [.LabelEdit(.Toggle)])
+        assert !s.label_edit.shown
+        // A label for a thread does not open the section. A label from the dialog does.
+        created(mut s, user("8", "Pets"), .Some(.Thread("a")))
+        assert !s.label_edit.shown
+        created(mut s, user("9", "Zoo/Bears"), .None)
+        assert s.label_edit.shown
+    }
+}
+
 test "a rename takes the nested labels with it" {
     provide { fax.app.Fake } {
         let s = fax.session.signed_in(["a"])

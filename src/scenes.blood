@@ -4,7 +4,7 @@
 namespace fax.scenes
 
 /// Add a scene here, sorted, and its steps below.
-pub const NAMES: [str; 204] = [
+pub const NAMES: [str; 205] = [
     "accounts",
     "accounts-add",
     "accounts-client",
@@ -67,6 +67,7 @@ pub const NAMES: [str; 204] = [
     "label-created",
     "label-delete",
     "label-deleted",
+    "label-list",
     "label-nested",
     "label-new",
     "label-rename",
@@ -288,6 +289,7 @@ pub fn steps(name: str) -> Vec<fax.app.Msg> {
         "label-created" => [.Open("contract"), .Labels(.Open), .Labels(.Filter("Pending review")), .Labels(.Choose)]
         "label-delete" => [.Show(.Label("L-clients")), .LabelEdit(.Edit(.Delete("L-clients")))]
         "label-deleted" => [.Show(.Label("L-clients")), .LabelEdit(.Edit(.Delete("L-clients"))), .LabelEdit(.Submit)]
+        "label-list" => [.LabelEdit(.Toggle), .Show(.Label("L-clients"))]
         "label-nested" => [.Stage(.Label("Clients/Acme")), .Stage(.Label("Clients/Acme/2026")), .Show(.Label("L-clients"))]
         "label-new" => [.LabelEdit(.Open), .LabelEdit(.Name("Clients/Acme"))]
         "label-rename" => [.Show(.Label("L-clients")), .LabelEdit(.Edit(.Rename("L-clients")))]

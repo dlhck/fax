@@ -10,7 +10,7 @@ The list has the full width of the window at first. Each mail is one line: the s
 
 ## Gmail labels
 
-The sidebar shows Starred, Sent, Trash, Spam and All Mail below the inbox group. All Mail has each thread except spam and trash, as in Gmail. The sidebar lists your own Gmail labels under "Labels", with the colors from Gmail. A click on a label loads its 50 newest threads, archived mail included. Jev does not sort these threads. An open thread shows its labels as pills. Fax reads the label list at each sync, at the same time as the thread list.
+The sidebar shows Starred, Sent, Trash, Spam and All Mail below the inbox group. All Mail has each thread except spam and trash, as in Gmail. The sidebar lists your own Gmail labels under "Labels", with the colors from Gmail. The labels are hidden at the start. Click "Labels" to show or hide them. The label of the open view always shows. A click on a label loads its 50 newest threads, archived mail included. Jev does not sort these threads. An open thread shows its labels as pills. Fax reads the label list at each sync, at the same time as the thread list.
 
 - **Create.** Click `+` at "Labels" or press `⇧L`. Type a name, pick a color if you want one, and press Enter. A slash nests a label: `Clients/Acme` shows as "Acme" below "Clients". In the label picker (`l`), type a name that no label has, and the last row creates the label and adds it to the open thread or to the selection, as in Gmail web.
 - **Rename.** Point at a label in the sidebar and click the pencil, or open the label and press `⇧R`. You can also change its color. The nested labels get the new name too, as in Gmail web. The new name shows at once. If Gmail refuses it, the old name comes back and the status line says why.
