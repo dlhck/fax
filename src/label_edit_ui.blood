@@ -53,11 +53,15 @@ enum Pending {
 pub struct Part {
     pub dialog: Option<Dialog> = .None
     pending: std.Map<u64, Pending> = []
+    /// The sidebar shows all labels.
+    pub shown: bool = false
 }
 
 pub enum Msg {
     /// The dialog for a new label.
     Open, Close,
+    /// Show or hide the labels in the sidebar.
+    Toggle,
     Edit(Mode),
     Name(str),
     Color(Option<u64>),
@@ -70,6 +74,7 @@ pub fn update(mut s: fax.app.State, m: Msg, mut cmds: ui.Cmds<fax.app.Msg>) need
     match m {
         .Open => open(mut s, .Create, mut cmds)
         .Close => { let _ = close(mut s) }
+        .Toggle => s.label_edit.shown = !s.label_edit.shown
         .Edit(mode) => open(mut s, mode, mut cmds)
         .Name(name) => if s.label_edit.dialog.take() is .Some(d) { s.label_edit.dialog = .Some(Dialog { error: if name == d.name { d.error.clone() } else { "" }, name: name.clone(), ..d }) }
         .Color(color) => if s.label_edit.dialog.take() is .Some(d) { s.label_edit.dialog = .Some(Dialog { color, ..d }) }
@@ -161,6 +166,8 @@ pub fn create(mut s: fax.app.State, name: str, color: Option<(str, str)>, apply:
 
 fn created(mut s: fax.app.State, l: fax.gmail.Label, apply: Option<Apply>) needs { fax.app.World } {
     add(mut s, l)
+    // A label from the dialog shows in the sidebar.
+    if apply is .None { s.label_edit.shown = true }
     let _ = close(mut s)
     if apply is .Some(.Thread(thread)) { s.act(.Label(l.id.clone()), thread); return }
     if apply is .Some(.Selection) && !s.select.is_empty() { fax.bulk.act(mut s, .Label(l.id.clone())); return }

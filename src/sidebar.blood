@@ -48,9 +48,7 @@ fn sidebar(s: fax.app.State, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) 
             title(mut v, p, "Categories") { mut _v => () }
             for c in fax.jev.ALL { item(mut v, s, p, .Category(c), "") }
             fax.smart_ui.nav(s, p, mut v)
-            title(mut v, p, "Labels") { mut v => icon_button(mut v, p, "plus", "New label", "⇧L", p.text_tertiary, .LabelEdit(.Open), 16.25) }
-            let tree = fax.views.tree(s.labels)
-            for i in 0..tree.len() { label(mut v, s, p, s.labels[i], tree[i]) }
+            labels(mut v, s, p)
         }
         fax.notify_ui.demo_mail(s, p, mut v)
         fax.update_ui.line(s, p, mut v)
@@ -88,10 +86,16 @@ fn status(s: fax.app.State, p: fax.theme.Palette, mut v: ui.View<fax.app.Msg>) {
 
 /// The title of a section. `more` is at the right of it.
 pub fn title(mut v: ui.View<fax.app.Msg>, p: fax.theme.Palette, name: str, more: (mut ui.View<fax.app.Msg>) -> ()) {
-    v.row(name, ui.Box { w: .Fill, h: .Fixed(36.6), align: .Center, pad: ui.Insets { left: 6.5, top: 16.25, bottom: 3.25 } }) { mut v =>
-        v.row("name", ui.Box { w: .Fill, h: .Hug }) { mut v => text(mut v, "title", name, Ink { color: p.text_tertiary, pt: 12.0, face: ui.FACE_SEMIBOLD }) }
+    v.row(name, title_box()) { mut v =>
+        v.row("name", ui.Box { w: .Fill, h: .Hug }) { mut v => title_text(mut v, p, name) }
         more(mut v)
     }
+}
+
+fn title_box() -> ui.Box { ui.Box { w: .Fill, h: .Fixed(36.6), align: .Center, pad: ui.Insets { left: 6.5, top: 16.25, bottom: 3.25 } } }
+
+fn title_text(mut v: ui.View<fax.app.Msg>, p: fax.theme.Palette, name: str) {
+    text(mut v, "title", name, Ink { color: p.text_tertiary, pt: 12.0, face: ui.FACE_SEMIBOLD })
 }
 
 /// A view in the sidebar. A category has no symbol but a dot in its color.
@@ -111,6 +115,26 @@ fn item(mut v: ui.View<fax.app.Msg>, s: fax.app.State, p: fax.theme.Palette, vie
     }
 }
 
+/// The section of the labels. The click on its title shows or hides them. While they are hidden, the
+/// label of the open view stays.
+fn labels(mut v: ui.View<fax.app.Msg>, s: fax.app.State, p: fax.theme.Palette) {
+    let open = s.label_edit.shown
+    v.row("Labels", title_box()) { mut v =>
+        v.row("name", ui.Box { w: .Fill, h: .Hug, gap: 3.25, align: .Center }) { mut v =>
+            v.on_click(.LabelEdit(.Toggle))
+            v.describe_click_label(if open { "Hide labels" } else { "Show labels" })
+            title_text(mut v, p, "Labels")
+            icon(mut v, "fold", if open { "chevron-down" } else { "chevron-right" }, 12.0, p.text_tertiary)
+        }
+        icon_button(mut v, p, "plus", "New label", "⇧L", p.text_tertiary, .LabelEdit(.Open), 16.25)
+    }
+    let tree = fax.views.tree(s.labels)
+    for i in 0..tree.len() {
+        let l = s.labels[i]
+        if open { label(mut v, s, p, l, tree[i]) } else if s.view == .Label(l.id.clone()) { label(mut v, s, p, l, (0, l.name.clone())) }
+    }
+}
+
 /// A label of the user. A nested label shows its last part, to the right of its parent.
 fn label(mut v: ui.View<fax.app.Msg>, s: fax.app.State, p: fax.theme.Palette, l: fax.gmail.Label, place: (u64, str)) {
     let active = s.settings is .None && s.view == .Label(l.id.clone())
@@ -120,9 +144,9 @@ fn label(mut v: ui.View<fax.app.Msg>, s: fax.app.State, p: fax.theme.Palette, l:
         v.describe_click_label(l.name)
         v.row("icon", slot(ICON, ICON)) { mut v => dot(mut v, "dot", label_color(p, l)) }
         let hot = active || v.hover_within(v.scope_id())
-        nav_text(mut v, p, place.1, active, (if hot { 157.5 } else { 190.0 }) - left)
+        nav_text(mut v, p, place.1, active, (if hot { 151.0 } else { 190.0 }) - left)
         if hot {
-            v.row("controls", ui.Box { w: .Hug, h: .Hug }) { mut v =>
+            v.row("controls", ui.Box { w: .Hug, h: .Hug, gap: 6.5 }) { mut v =>
                 icon_button(mut v, p, "pencil", "Rename label", "⇧R", p.text_tertiary, .LabelEdit(.Edit(.Rename(l.id.clone()))), 16.25)
                 icon_button(mut v, p, "trash", "Delete label", "⇧D", p.text_tertiary, .LabelEdit(.Edit(.Delete(l.id.clone()))), 16.25)
             }

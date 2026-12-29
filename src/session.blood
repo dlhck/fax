@@ -125,7 +125,7 @@ pub fn end(mut s: fax.app.State, how: End) needs { World } {
     s.select = fax.select_ui.Part {}
     s.search = fax.search_ui.Part {}
     s.labels_of = fax.label_ui.Part {}
-    s.label_edit = fax.label_edit_ui.Part {}
+    s.label_edit = fax.label_edit_ui.Part { shown: s.label_edit.shown }
     s.fold = fax.fold.Part {}
     s.inbox_zero = false
     s.context = fax.context_ui.Part {}
