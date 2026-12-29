@@ -1,0 +1,65 @@
+# The parts of the checks that need macOS: the tests of macOS code, a release
+# build and the share extension. It runs on each push to main, and on a pull
+# request only when it changes macOS code or the build. GitHub has too few macOS
+# runners, so keep this in one job. retry.yml starts a run again that got no runner.
+name: macOS
+
+on:
+  pull_request:
+    paths:
+      - src/*_mac.*
+      - share-extension/**
+      - package.blood
+      - package.lock
+      - scripts/**
+      - .github/workflows/macos.yml
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Blood
+        run: |
+          scripts/install-blood "$RUNNER_TEMP/blood"
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/blood/blood" pkg fetch
+      - name: test
+        run: |
+          blood test $(grep -l '^@target(os: "macos")' src/*_tests.blood)
+      # Each check runs also when a check before it failed.
+      - name: release-build
+        id: build
+        if: ${{ !cancelled() }}
+        run: scripts/build-app
+      # A release adds the share extension when it signs the app. Build it here
+      # too, so that an error shows in the pull request.
+      - name: share-extension
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          mkdir "$RUNNER_TEMP/share"
+          scripts/add-share-extension dist/Fax.app TESTTEAM00 "$RUNNER_TEMP/share"
+      # The update key tool signs a release and reads it back. An error must show before a tag.
+      - name: update-key
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          cd "$RUNNER_TEMP" && mkdir extracted
+          tool="$GITHUB_WORKSPACE/scripts/update-key"
+          version=$(plutil -extract CFBundleShortVersionString raw "$GITHUB_WORKSPACE/dist/Fax.app/Contents/Info.plist")
+          public=$("$tool" new test-key)
+          COPYFILE_DISABLE=1 tar --format ustar -czf Fax.tar.gz -C "$GITHUB_WORKSPACE/dist" Fax.app
+          FAX_UPDATE_PRIVATE_KEY=$(cat test-key) "$tool" sign "$version" Fax.tar.gz > Fax.tar.gz.sig
+          "$tool" check "$version" Fax.tar.gz Fax.tar.gz.sig "$public" extracted

@@ -7,16 +7,20 @@
 # On your Mac, `blood toolchain install <version>` does the same.
 set -eu
 version=0.0.25
-sha256=d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566
+case "$(uname -s)-$(uname -m)" in
+    Darwin-arm64) platform=macos-arm64 sha256=d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566 ;;
+    Linux-aarch64) platform=linux-arm64 sha256=68a0dd09f4386ee8a39c4120857e015fc94afa1830ca98341bb7a0fb294b2249 ;;
+    *) echo "scripts/install-blood has no archive for $(uname -sm)." >&2; exit 1 ;;
+esac
 [ $# -eq 1 ] || { echo "usage: scripts/install-blood <dir>" >&2; exit 2; }
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-name="blood-$version-macos-arm64.tar.gz"
+name="blood-$version-$platform.tar.gz"
 curl -fsSL --proto '=https' --retry 3 -o "$work/$name" \
     "https://github.com/anomalyco/blood/releases/download/v$version/$name"
 echo "$sha256  $work/$name" | shasum -a 256 -c -
 mkdir "$work/blood" "$1"
 tar -xzf "$work/$name" -C "$work/blood"
-blood=$(find "$work/blood" -type f -name blood -perm +111 | head -n 1)
+blood=$(find "$work/blood" -type f -name blood -perm -u+x | head -n 1)
 cp -Rp "$(dirname "$blood")/." "$1"
 "$1/blood" --version

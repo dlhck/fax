@@ -94,6 +94,7 @@ test "the workers answer each job and stop" {
     }
 }
 
+@target(os: "macos")
 test "the thread of the imap signal tells its state and ends with the session" {
     provide { fax.os.Http.Offline, std.sys.Clock.Live, NoRandom, std.sys.Stdio.Null, std.tasks.PoolTasks, std.sys.SystemFs, NoWake, std.sys.Threads.Live, std.sys.Net.Live, fax.os.LimitedHttp.Offline, fax.os.Desktop.None, Tls, std.sys.Process.Test, fax.update.Access.None, fax.native.Native.None } {
         let p = Pool.start()
