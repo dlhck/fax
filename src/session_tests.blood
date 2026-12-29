@@ -209,3 +209,16 @@ test "a failed history sync logs the category without mail data" {
         }
     }
 }
+
+test "a check retries a failed sync even if the history id did not change" {
+    provide { fax.app.Fake } {
+        let s = signed_in(["a"])
+        let check: fax.jobs.Event = .Checked { id: .Some("5"), error: .None }
+        take(mut s, check)
+        let .Some(r) = s.mail.run else { assert false; return }
+        take(mut s, .ListFailed { run: r.id, error: .NotReached("No network") })
+        assert s.mail.run is .None
+        take(mut s, check)
+        assert s.mail.run is .Some(_)
+    }
+}

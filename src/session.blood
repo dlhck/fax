@@ -224,6 +224,8 @@ pub fn take(mut s: fax.app.State, e: fax.jobs.Event) needs { World } {
             .Failed(x) => {
                 let path = if history { "history" } else { "list" }
                 std.sys.Stdio.eprintln("fax: sync path=$path outcome=failed reason=${fax.net.reason(x)}")
+                // The next check must retry even if no more mail arrives.
+                s.notify.poll.history_id = ""
                 s.sync_ended(false)
                 fax.search_ui.synced(mut s, x.text())
                 ended(mut s, x)
