@@ -187,3 +187,25 @@ test "a list of the inbox drops the answers of the threads that left it" {
         assert s.session.cache.get("c", "c-1") is .None
     }
 }
+
+test "a failed history sync logs the category without mail data" {
+    provide { fax.app.Fake } {
+        let s = signed_in(["a"])
+        s.mail.base = .Some("1")
+        let errors: Vec<(fax.net.Error, str)> = [
+            (.Other("HTTP 403 forbidden: me@example.com"), "http-403-forbidden"),
+            (.Parse, "parse"), (.Unauthorized("me@example.com"), "auth"), (.NotReached("me@example.com"), "network")
+        ]
+        for (error, reason) in errors {
+            s.mail.sync()
+            let .Some(r) = s.mail.run else { assert false; return }
+            let run = r.id
+            provide { std.sys.Stdio.Capture } {
+                take(mut s, .ListFailed { run, error: error.clone() })
+                let log = std.sys.Stdio.Capture.stderr_text()?
+                assert log.contains("fax: sync path=history outcome=failed reason=$reason")
+                assert !log.contains("me@example.com")
+            }
+        }
+    }
+}

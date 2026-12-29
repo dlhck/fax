@@ -141,6 +141,7 @@ pub fn end(mut s: fax.app.State, how: End) needs { World } {
 pub fn take(mut s: fax.app.State, e: fax.jobs.Event) needs { World } {
     // The sync can end with this answer.
     let ticket = if s.mail.run is .Some(run) { run.ticket } else { 0 }
+    let history = s.mail.run is .Some(r) && r.start is .Some(_)
     fax.storage.take(mut s, e)
     match e {
         .Listed { run, listed, next } => {
@@ -220,7 +221,13 @@ pub fn take(mut s: fax.app.State, e: fax.jobs.Event) needs { World } {
                 fax.search_ui.synced(mut s, "")
                 s.sync_ended(true)
             }
-            .Failed(x) => { s.sync_ended(false); fax.search_ui.synced(mut s, x.text()); ended(mut s, x) }
+            .Failed(x) => {
+                let path = if history { "history" } else { "list" }
+                std.sys.Stdio.eprintln("fax: sync path=$path outcome=failed reason=${fax.net.reason(x)}")
+                s.sync_ended(false)
+                fax.search_ui.synced(mut s, x.text())
+                ended(mut s, x)
+            }
         }
     }
     s.sort()
