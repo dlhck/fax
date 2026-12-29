@@ -247,3 +247,13 @@ test "the history sync of another view alerts once for new inbox mail, and the c
         assert s.accounts.hub.desk.asks.count({ a => a is .Post(_) }) == 1 && s.mail.new_inbox.is_empty()
     }
 }
+
+test "a successful check retries offline changes even without new mail" {
+    provide { fax.app.Fake } {
+        let s = signed_in(["a"])
+        s.notify.poll.history_id = "5"
+        archive_offline(mut s, "a")
+        send(mut s, .Checked { id: .Some("5"), error: .None })
+        assert s.mail.run is .None && work(mut s) == "replay a"
+    }
+}

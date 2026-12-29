@@ -155,3 +155,14 @@ test "the change of an account that does not show starts its own check" {
         assert needs_activity(s)
     }
 }
+
+test "the first full sync after a check gives the next sync its history id" {
+    provide { fax.app.Fake } {
+        let s = ready()
+        tell(mut s, found("5"))
+        let .Some(r) = s.mail.run else { assert false; return }
+        tell(mut s, .Listed { run: r.id, listed: [], next: .None })
+        tell(mut s, found("6"))
+        assert s.mail.run is .Some(r) && r.start == .Some("5")
+    }
+}
