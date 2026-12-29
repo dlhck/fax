@@ -108,6 +108,7 @@ pub fn checked(mut s: fax.app.State, id: Option<str>, error: Option<fax.net.Erro
     let outcome = "failed"
     if id is .Some(new) {
         s.notify.poll.failures = 0
+        s.mail.known = new.clone()
         outcome = if new == s.notify.poll.history_id { "same" } else if s.mail.run is .Some(_) { "busy" } else { "changed" }
         if outcome == "changed" { s.notify.poll.history_id = new.clone() }
     } else if ended { outcome = "session_ended" } else { s.notify.poll.failures += 1 }
