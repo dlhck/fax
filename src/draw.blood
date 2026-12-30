@@ -45,24 +45,26 @@ pub fn icon(mut v: ui.View<fax.app.Msg>, key: str, name: str, size: f32, color: 
 pub const ICON: f32 = 13.0
 
 /// Shows the name and the key of the thing just drawn while the pointer is on it. Call it directly
-/// after the container of the thing.
-pub fn tip(mut v: ui.View<fax.app.Msg>, text: str, key: str) {
+/// after the container of the thing. `in_list`: the thing is in a row of the thread list, so the
+/// wheel scrolls the list. Blood gives the wheel to the top handler only.
+pub fn tip(mut v: ui.View<fax.app.Msg>, text: str, key: str, in_list: bool = false) {
     v.on_input { move e => match e.kind {
         .Move => .Send(.Tip(.Some(fax.app.Tip { text: text.clone(), key: key.clone(), x: e.rect.x, y: e.rect.y, w: e.rect.w, h: e.rect.h })))
         .Leave => .Send(.Tip(.None))
+        .Wheel { dy, .. } => if in_list { .Send(.Wheel(dy)) } else { .Pass }
         _ => .Pass
     } }
 }
 
 /// A button with one icon. `key` shows in its tooltip only.
-pub fn icon_button(mut v: ui.View<fax.app.Msg>, p: fax.theme.Palette, name: str, label: str, key: str, color: ui.Color, msg: fax.app.Msg, size: f32 = 28.0, on: bool = false) {
+pub fn icon_button(mut v: ui.View<fax.app.Msg>, p: fax.theme.Palette, name: str, label: str, key: str, color: ui.Color, msg: fax.app.Msg, size: f32 = 28.0, on: bool = false, in_list: bool = false) {
     let style = v.style(ui.Style { bg: if on { .Some(p.selected) } else { .None }, radius: fax.theme.RADIUS_6, hover_bg: .Some(p.selected), pressed_bg: .Some(p.accent) })
     v.row(label, ui.Box { style, ..slot(size, size) }) { mut v =>
         v.on_click(msg.clone())
         v.describe_click_label(label)
         icon(mut v, "icon", name, ICON, color)
     }
-    tip(mut v, label, key)
+    tip(mut v, label, key, in_list)
 }
 
 /// A key: in a menu row, a footer or a tooltip.

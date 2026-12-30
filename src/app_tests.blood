@@ -164,6 +164,25 @@ pub fn Screen.click(mut x: Screen, mut s: State, id: str, dx: f32) needs { World
     x.send(mut s, .Up { x: at_x, y })
 }
 
+test "the wheel scrolls the list over a row and over its buttons" {
+    provide { Fake } {
+        let s = State.demo()
+        play(mut s, [.Size { w: 1280.0, h: 800.0 }, .Stage(.Older(100))])
+        let x = Screen.open(s)
+        let y = INSET + HEADER + 120.0
+        // The middle of a row, and its last button, which shows while the pointer is on the row.
+        for at_x in [SIDEBAR + 300.0, SIDEBAR + s.list_w() - 27.0] {
+            let _ = s.list.scroll_to(0)
+            x.draw(s)
+            x.send(mut s, .Move { x: at_x, y })
+            x.send(mut s, .Move { x: at_x, y })
+            x.send(mut s, .Wheel { x: at_x, y, dy: 60.0 })
+            assert s.list.offset() == ui.engine.units(60.0)
+        }
+        assert s.tip is .Some(_)
+    }
+}
+
 test "the keys answer a question" {
     provide { Fake } {
         let s = fax.session.signed_in(["a"])

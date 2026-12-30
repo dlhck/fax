@@ -186,6 +186,8 @@ fn row(s: fax.app.State, i: u64, id: str, line: fax.views.Line, p: fax.theme.Pal
         v.on_input { move e => match e.kind {
             .Down { button: .Left, .. } => if !selects { .Pass } else if e.mods.cmd { .Send(.Select(.Toggle(.Some(id.clone())))) } else if e.mods.shift { .Send(.Select(.Range(id.clone()))) } else { .Pass }
             .Down { button: .Right, .. } => .Send(.Context(.Row { id: id.clone(), x: e.rect.x + e.x, y: e.rect.y + e.y }))
+            // Blood does not give the wheel to the handler of the list when the row passes it.
+            .Wheel { dy, .. } => .Send(.Wheel(dy))
             _ => .Pass
         } }
     }
@@ -226,14 +228,17 @@ fn marks_of(mut v: ui.View<fax.app.Msg>, p: fax.theme.Palette, line: fax.views.L
 /// The buttons of the row under the pointer.
 fn tools(mut v: ui.View<fax.app.Msg>, s: fax.app.State, p: fax.theme.Palette, id: str, line: fax.views.Line) {
     let one: Option<str> = .Some(id.clone())
-    if line.draft { icon_button(mut v, p, "trash", "Discard draft", "#", p.text_tertiary, .Drafts(.AskDiscard([id.clone()]))); return }
+    if line.draft { tool(mut v, p, "trash", "Discard draft", "#", .Drafts(.AskDiscard([id.clone()]))); return }
     v.row("tools", ui.Box { w: .Hug, h: .Fixed(28.0), gap: 2.0, align: .Center }) { mut v =>
         let .Some(t) = fax.unified.thread(s, id) else { return }
-        if t.has_label(fax.gmail.INBOX) { icon_button(mut v, p, "archive", "Archive", "E", p.text_tertiary, act(.Archive, one)) }
-        if t.has_label(fax.gmail.TRASH) { icon_button(mut v, p, "inbox", "Move to inbox", "#", p.text_tertiary, act(.Restore, one)) }
-        else { icon_button(mut v, p, "trash", "Delete", "#", p.text_tertiary, act(.Delete, one)) }
-        if line.unread { icon_button(mut v, p, "mail-open", "Mark as read", "⇧I", p.text_tertiary, act(.MarkRead, one)) }
-        else { icon_button(mut v, p, "mail", "Mark as unread", "⇧U", p.text_tertiary, act(.MarkUnread, one)) }
+        if t.has_label(fax.gmail.INBOX) { tool(mut v, p, "archive", "Archive", "E", act(.Archive, one)) }
+        if t.has_label(fax.gmail.TRASH) { tool(mut v, p, "inbox", "Move to inbox", "#", act(.Restore, one)) }
+        else { tool(mut v, p, "trash", "Delete", "#", act(.Delete, one)) }
+        if line.unread { tool(mut v, p, "mail-open", "Mark as read", "⇧I", act(.MarkRead, one)) }
+        else { tool(mut v, p, "mail", "Mark as unread", "⇧U", act(.MarkUnread, one)) }
     }
 }
 
+fn tool(mut v: ui.View<fax.app.Msg>, p: fax.theme.Palette, name: str, label: str, key: str, msg: fax.app.Msg) {
+    icon_button(mut v, p, name, label, key, p.text_tertiary, msg, 28.0, false, true)
+}
