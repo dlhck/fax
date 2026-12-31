@@ -1,0 +1,125 @@
+#!/bin/sh
+# Make a release of Fax on your Mac, from a tag on GitHub. See RELEASING.md.
+#
+#   scripts/release <version>
+#
+# The script clones the tag v<version> from GitHub into a temporary directory, so
+# local changes are never in a release. It does the steps of the workflow
+# "Release" (.github/workflows/release.yml), asks you, and then publishes. Before
+# your answer, it changes nothing on GitHub. If you change a step here, change it
+# in the workflow too.
+#
+# It needs Xcode, `gh` with a login, and three items in the keychain:
+# the "Developer ID Application" certificate, the profile "fax-notary" of
+# notarytool, and the release key "fax-update-key".
+set -eu
+
+repo=dlhck/fax
+team=RMYW9SN552 # The apps in use refuse an update of another team.
+stop() { echo "$1" >&2; exit 1; }
+
+[ $# -eq 1 ] || { echo "usage: scripts/release <version>" >&2; exit 2; }
+version=${1#v}
+tag="v$version"
+# The app reads only these versions (`Version.parse` in src/update.blood).
+n='(0|[1-9][0-9]*)'
+echo "$version" | grep -Eq "^$n\.$n\.$n(-preview\.$n)?\$" ||
+    stop "The version $version is not MAJOR.MINOR.PATCH or MAJOR.MINOR.PATCH-preview.N."
+[ -t 0 ] || stop "Run this script in a terminal. It asks you before it publishes."
+
+# A build for a private client, another bundle or another version must not go into a release.
+unset FAX_GOOGLE_CLIENT_ID FAX_GOOGLE_CLIENT_SECRET FAX_BUNDLE_ID FAX_VERSION \
+    FAX_SIGN_IDENTITY FAX_NOTARY_KEY FAX_UPDATE_PRIVATE_KEY
+
+echo "== Check the credentials"
+gh auth status --active > /dev/null || stop "Log in with: gh auth login"
+identity=$(security find-identity -v -p codesigning |
+    sed -n "s/^.*) \([0-9A-F]\{40\}\) \"Developer ID Application: .*($team)\"\$/\1/p" | head -n 1)
+[ -n "$identity" ] || stop "The keychain has no valid \"Developer ID Application\" certificate of the team $team."
+# Without -w, this does not read the key.
+security find-generic-password -s fax-update-key > /dev/null 2>&1 ||
+    stop "The keychain has no release key \"fax-update-key\". See RELEASING.md."
+xcrun notarytool history --keychain-profile fax-notary > /dev/null ||
+    stop "The notary profile \"fax-notary\" does not work. See RELEASING.md."
+public_key=$(gh variable get FAX_UPDATE_PUBLIC_KEY --repo "$repo")
+# Build all parts with the SDK of Xcode, not with the SDK of the Command Line Tools.
+SDKROOT=$(env -u SDKROOT xcrun --sdk macosx --show-sdk-path)
+export SDKROOT
+echo "SDK: $SDKROOT"
+
+echo "== Check the tag $tag"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+trap 'exit 1' HUP INT TERM
+git -c advice.detachedHead=false clone -q --depth 1 --branch "$tag" "https://github.com/$repo.git" "$work/fax"
+cd "$work/fax"
+commit=$(git rev-parse HEAD)
+found=$(sed -n 's/^pub const VERSION: str = "\(.*\)"/\1/p' src/update.blood)
+[ "$found" = "$version" ] || stop "The tag $tag has the version $found in src/update.blood."
+case $(gh api "repos/$repo/compare/main...$commit" --jq .status) in
+    identical | behind) ;;
+    *) stop "The commit $commit of $tag is not on main." ;;
+esac
+# Also before the upload, because the build takes some minutes.
+check_free() {
+    releases=$(gh api --paginate "repos/$repo/releases" --jq '.[].tag_name')
+    if echo "$releases" | grep -Fxq "$tag"; then stop "GitHub has a release or a draft $tag."; fi
+    runs=$(gh run list --repo "$repo" --workflow release.yml --branch "$tag" \
+        --json status,url --jq '.[] | select(.status != "completed") | .url')
+    [ -z "$runs" ] || stop "The workflow makes the same release. Cancel it first: $runs"
+}
+check_free
+echo "Commit: $commit"
+
+echo "== Build Fax.app"
+scripts/install-blood "$work/blood"
+PATH="$work/blood:$PATH"
+blood pkg fetch
+FAX_UPDATE_PUBLIC_KEY=$public_key scripts/build-app --out dist
+# The source has neither text outside the tests.
+if grep -r -a -F -q -e '.apps.googleusercontent.com' -e 'GOCSPX-' dist/Fax.app/Contents; then
+    stop "The app contains a Google client. A release must not contain one."
+fi
+
+echo "== Sign and notarize the app"
+FAX_SIGN_IDENTITY=$identity FAX_NOTARY_PROFILE=fax-notary scripts/sign-app dist/Fax.app
+
+echo "== Make and sign the archive"
+COPYFILE_DISABLE=1 tar --format ustar -czf dist/Fax.tar.gz -C dist Fax.app
+echo "macOS asks for access to \"fax-update-key\". Click Allow, not Always Allow."
+private_key=$(security find-generic-password -s fax-update-key -w)
+FAX_UPDATE_PRIVATE_KEY=$private_key scripts/update-key sign "$version" dist/Fax.tar.gz > dist/Fax.tar.gz.sig
+unset private_key
+
+echo "== Check the release as the app does"
+mkdir "$work/check"
+app=$(scripts/update-key check "$version" dist/Fax.tar.gz dist/Fax.tar.gz.sig "$public_key" "$work/check")
+codesign --verify --strict --deep --verbose=2 -R=notarized --check-notarization "$app"
+xcrun stapler validate "$app"
+
+echo "== Make the disk image"
+dmg="dist/Fax-$version.dmg"
+mkdir "$work/dmg"
+ditto dist/Fax.app "$work/dmg/Fax.app"
+ln -s /Applications "$work/dmg/Applications"
+hdiutil create -volname Fax -srcfolder "$work/dmg" -fs HFS+ -format UDZO "$dmg"
+hdiutil verify "$dmg"
+(cd dist && shasum -a 256 Fax.tar.gz "Fax-$version.dmg" > SHA256SUMS)
+
+echo
+cat dist/SHA256SUMS
+echo "To look at the app before you publish, quit Fax and run in another terminal:"
+echo "    open '$app'"
+printf 'To publish Fax %s to all users of its channel, type the version: ' "$version"
+read -r answer || answer=
+[ "$answer" = "$version" ] || stop "Not published."
+
+check_free
+# The notes of a full release start at the last full release, so that they also
+# have the changes of its previews.
+case $version in
+    *-*) set -- --prerelease ;;
+    *) set -- --notes-start-tag "$(gh release view --repo "$repo" --json tagName --jq .tagName)" ;;
+esac
+gh release create "$tag" --repo "$repo" --verify-tag --title "Fax $version" --generate-notes "$@" \
+    dist/Fax.tar.gz dist/Fax.tar.gz.sig "$dmg" dist/SHA256SUMS

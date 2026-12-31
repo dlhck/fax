@@ -163,7 +163,7 @@ The script puts the two values into the `Info.plist` of the app. It prints only 
 
 With `FAX_SIGN_IDENTITY`, the script calls `scripts/sign-app`, which signs and notarizes. You can also run `scripts/sign-app <app>` on an app that you built before. It also adds the [share extension](writing.md#share-from-another-app) (`scripts/add-share-extension`, source in `share-extension/`), which needs the Swift compiler of Xcode. An app with an ad-hoc signature has no share extension, because macOS gives an App Group only to code of a signing team.
 
-The workflow "Release" (`.github/workflows/release.yml`) runs the script for a tag `v<version>` and publishes the app on a GitHub Release. See [RELEASING.md](../RELEASING.md). The workflow "Build app" (`.github/workflows/build-app.yml`) is for a test build of any branch without a release. It uploads `Fax.zip` for 1 day. Both workflows build without a Google client, and both stop when the app contains one.
+`scripts/release` runs the script for a tag `v<version>` and publishes the app on a GitHub Release. The workflow "Release" (`.github/workflows/release.yml`) is its fallback. See [RELEASING.md](../RELEASING.md). The workflow "Build app" (`.github/workflows/build-app.yml`) is for a test build of any branch without a release. It uploads `Fax.zip` for 1 day. All of them build without a Google client, and stop when the app contains one.
 
 The app needs no file next to the binary. The fonts, the icons and the editor script are part of the binary. `scripts/build-app` puts the app icon `assets/icon/Fax.icns` into the bundle.
 

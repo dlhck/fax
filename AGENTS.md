@@ -96,6 +96,7 @@ A capture never uses the general pasteboard of the developer. It has no menu bar
 ## Builds and CI
 
 - `scripts/build-app` builds and signs `dist/Fax.app`. `docs/setup.md` lists its variables. Do not run the bundle in an agent session: it opens a visible window. Check it with `codesign --verify`, `plutil -lint` and a listing.
+- `scripts/release` makes and publishes a release on the Mac of the maintainer. Only a person runs it. `.github/workflows/release.yml` has the same steps as a fallback: change both.
 - `scripts/sign-app` adds the share extension (`share-extension/`, Swift) to the app and signs both. An ad-hoc build has none. `src/share.blood` reads what it shares.
 - A build can carry a Google client from `FAX_GOOGLE_CLIENT_ID` and `FAX_GOOGLE_CLIENT_SECRET` (`scripts/build-app` puts it into the `Info.plist`). Never print these values, and never put a Jev key into a build.
 - `.github/workflows/ci.yml` runs `blood check` and `scripts/test` on Linux, on each pull request and each push to `main`. A test that calls a C function of a `*_mac.m` file needs `@target(os: "macos")`. Without it, the link fails on Linux.
