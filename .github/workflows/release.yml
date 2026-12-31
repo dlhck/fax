@@ -1,4 +1,7 @@
 # Release Fax for a tag `v<version>`. See RELEASING.md.
+# This is the fallback for scripts/release, which makes a release on a Mac. If you
+# change a step here, change it in the script too. Start the workflow by hand, on
+# the tag: gh workflow run release.yml --ref v<version>
 # The tag must be the version in src/update.blood. The workflow builds Fax.app with
 # scripts/build-app, without a Google client and with the public release key.
 # scripts/sign-app signs the app with the Developer ID, and Apple notarizes it.
@@ -20,9 +23,7 @@
 name: Release
 
 on:
-  push:
-    tags:
-      - "v*"
+  workflow_dispatch:
 
 permissions: {}
 
